@@ -74,6 +74,9 @@ impl Evaluator<'_> {
             Interior(p) => resolve(p)?.interior()?,
             RelInt(p) => resolve(p)?.rel_int()?,
             Closure(p) => resolve(p)?.closure()?,
+            Boundary(p) => resolve(p)?.boundary()?,
+            ConvexHull(p) => resolve(p)?.convex_hull()?,
+            Polar(p) => resolve(p)?.polar()?,
             Complement(p) => resolve(p)?.complement()?,
             Intersect(a, b) => resolve(a)?.intersect(&resolve(b)?)?,
             Union(a, b) => resolve(a)?.union(&resolve(b)?)?,
@@ -134,18 +137,28 @@ impl Evaluator<'_> {
             }
         })
     }
-    pub(super) fn fourier(&mut self, expr: &PolyExpr, params: &Params) -> EvalResult<&PolyFourier> {
+    pub(super) fn fourier(
+        &mut self,
+        expr: &PolyExpr,
+        intrinsic: bool,
+        params: &Params,
+    ) -> EvalResult<&PolyFourier> {
         if let Some(i) = self
             .fourier_cache
             .iter()
-            .position(|(e, p, _)| e == expr && p == params)
+            .position(|(e, mode, p, _)| e == expr && *mode == intrinsic && p == params)
         {
-            return Ok(&self.fourier_cache[i].2);
+            return Ok(&self.fourier_cache[i].3);
         }
-        let compiled = PolyFourier::compile(&self.resolve_poly(expr, params)?)?;
+        let poly = self.resolve_poly(expr, params)?;
+        let compiled = if intrinsic {
+            PolyFourier::compile_hausdorff(&poly)?
+        } else {
+            PolyFourier::compile(&poly)?
+        };
         self.fourier_cache
-            .push((expr.clone(), params.clone(), compiled));
-        Ok(&self.fourier_cache.last().unwrap().2)
+            .push((expr.clone(), intrinsic, params.clone(), compiled));
+        Ok(&self.fourier_cache.last().unwrap().3)
     }
     pub(super) fn brion(&mut self, expr: &DomExpr, params: &Params) -> EvalResult<&DiscreteBrion> {
         if let Some(i) = self

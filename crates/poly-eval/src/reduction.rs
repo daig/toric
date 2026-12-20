@@ -3,6 +3,8 @@ use super::{
     ExprKind, Params, Ty, UnaryOp, Value, bind, invalid, lookup, mismatch, param, points, scalar,
 };
 use isl::{PwQPolynomial, QPolynomial, SetDim};
+use poly_geom::{ConstraintRel, NncPoly, ParamHalfSpace, Rat, RatVec};
+use poly_ir::{PolyExpr, PolyId, SpaceId};
 
 pub(super) fn eval_poly(poly: &PwQPolynomial) -> EvalResult<isl::Val> {
     let space = poly
@@ -17,6 +19,69 @@ pub(super) fn eval_poly(poly: &PwQPolynomial) -> EvalResult<isl::Val> {
 }
 
 impl Evaluator<'_> {
+    pub(super) fn facet_sum(
+        &mut self,
+        poly: &PolyExpr,
+        facet_poly: PolyId,
+        normal_var: &str,
+        body: &Expr,
+        params: &Params,
+        env: &Env,
+    ) -> EvalResult<Value> {
+        let p = self.resolve_poly(poly, params)?;
+        let space = SpaceId(
+            self.program
+                .spaces
+                .iter()
+                .position(|s| &s.space == p.space())
+                .ok_or_else(|| invalid("unknown ambient space"))?,
+        );
+        let mut acc = None;
+        for (facet, coords) in p.oriented_facets()? {
+            let arm_body = body.substitute_poly_ref(facet_poly, &facet_expr(&facet, space)?);
+            let mut arm_env = env.clone();
+            bind(&mut arm_env, normal_var, Value::VecR { space, coords });
+            let val = self.eval(&arm_body, params, &arm_env)?;
+            acc = Some(match acc {
+                None => val,
+                Some(sum) => scalar::binary(self.program, BinaryOp::Add, sum, val)?,
+            });
+        }
+        if let Some(total) = acc {
+            return Ok(total);
+        }
+        zero_ty(
+            &self
+                .facet_body_ty(space, facet_poly, normal_var, body, env)
+                .ok_or_else(|| mismatch("empty facet reduction element type"))?,
+        )
+    }
+
+    fn facet_body_ty(
+        &self,
+        space: SpaceId,
+        facet_poly: PolyId,
+        normal_var: &str,
+        body: &Expr,
+        env: &Env,
+    ) -> Option<Ty> {
+        let dim = self.program.space(space).space.dim();
+        let mut inner = env.clone();
+        bind(
+            &mut inner,
+            normal_var,
+            Value::VecR {
+                space,
+                coords: vec![0.; dim],
+            },
+        );
+        // Nested sums can use the facet as their domain. Only its space matters here.
+        self.expr_ty(
+            &body.substitute_poly_ref(facet_poly, &PolyExpr::Empty(space)),
+            &inner,
+        )
+    }
+
     pub(super) fn sum(
         &mut self,
         var: &str,
@@ -213,13 +278,50 @@ impl Evaluator<'_> {
         }))
     }
 
+    fn poly_space(&self, poly: &PolyExpr) -> Option<SpaceId> {
+        use PolyExpr::*;
+        Some(match poly {
+            Ref { id, .. } => self.program.polys.get(id.0)?.space,
+            Voronoi(id) => self.program.lattices.get(id.0)?.space,
+            Universe(space)
+            | Empty(space)
+            | HalfSpaces { space, .. }
+            | Vertices { space, .. }
+            | BoxClosed { space, .. }
+            | BoxHalfOpen { space, .. }
+            | ParamBox { space, .. } => *space,
+            Interior(p)
+            | RelInt(p)
+            | Closure(p)
+            | Boundary(p)
+            | ConvexHull(p)
+            | Polar(p)
+            | Complement(p)
+            | Intersect(p, _)
+            | Union(p, _)
+            | Subtract(p, _)
+            | MinkowskiSum(p, _)
+            | MinkowskiDiff(p, _)
+            | Translate { poly: p, .. }
+            | Scale { poly: p, .. }
+            | DilateParam { poly: p, .. } => self.poly_space(p)?,
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(super) fn expr_ty(&self, expr: &Expr, env: &Env) -> Option<Ty> {
         use ExprKind::*;
         Some(match &expr.kind {
-            IntLit(_) | ParamRef(_) | LatticeCoord { .. } | Card(_) => Ty::Int,
-            FloatLit(_) | Vol(_) | LatticeDet(_) | Binary(BinaryOp::Dot, _, _) => Ty::Float,
-            ComplexLit(_) | FourierEval { .. } | BandlimitedEval { .. } => Ty::Complex,
+            IntLit(_) | ParamRef(_) | LatticeCoord { .. } | Card(_) | PolyDim(_) => Ty::Int,
+            FloatLit(_)
+            | Vol(_)
+            | HausdorffVol(_)
+            | LatticeDet(_)
+            | Binary(BinaryOp::Dot, _, _) => Ty::Float,
+            ComplexLit(_)
+            | HausdorffFourierEval { .. }
+            | FourierEval { .. }
+            | BandlimitedEval { .. } => Ty::Complex,
             VecLit { space, elements } => Ty::VecR {
                 space: *space,
                 dim: elements.len(),
@@ -262,6 +364,12 @@ impl Evaluator<'_> {
             Binary(_, a, _) => self.expr_ty(a, env)?,
             If { then_br, .. } => self.expr_ty(then_br, env)?,
             Sum { body, .. } | ClosedSum { body, .. } => self.expr_ty(body, env)?,
+            FacetSum {
+                poly,
+                normal_var,
+                facet_poly,
+                body,
+            } => self.facet_body_ty(self.poly_space(poly)?, *facet_poly, normal_var, body, env)?,
             Call { func, .. } => self.program.function(func)?.ret_ty.clone(),
             Var(n) => binding_ty(env.get(n)?)?,
             Let {
@@ -369,6 +477,40 @@ impl Evaluator<'_> {
         })
     }
 }
+fn facet_expr(facet: &NncPoly, space: SpaceId) -> EvalResult<PolyExpr> {
+    let mut pieces = Vec::new();
+    for basic in facet.closure_rational_set()?.basic_sets() {
+        let mut halfspaces = Vec::new();
+        for constraint in basic.constraints() {
+            // ISL rows encode c + a.x = 0 or c + a.x >= 0.
+            let row = constraint.coefficients();
+            let coeff = |i| {
+                Rat::from_isl_val(&row.element(i))
+                    .ok_or_else(|| invalid("nonfinite facet coefficient"))
+            };
+            halfspaces.push(ParamHalfSpace::new(
+                RatVec::new((1..row.len()).map(coeff).collect::<EvalResult<_>>()?),
+                RatVec::zeros(0),
+                if constraint.is_equality() {
+                    ConstraintRel::Eq
+                } else {
+                    ConstraintRel::Ge
+                },
+                -coeff(0)?,
+            ));
+        }
+        pieces.push(PolyExpr::HalfSpaces {
+            space,
+            param_names: vec![],
+            halfspaces,
+        });
+    }
+    Ok(pieces
+        .into_iter()
+        .reduce(|a, b| PolyExpr::Union(Box::new(a), Box::new(b)))
+        .unwrap_or(PolyExpr::Empty(space)))
+}
+
 fn zero_ty(ty: &Ty) -> EvalResult<Value> {
     match ty {
         Ty::VecR { space, dim } => Ok(Value::VecR {
