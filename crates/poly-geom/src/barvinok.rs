@@ -11,6 +11,9 @@ use crate::{
     AmbientSpace, Complex, Dom, GeomError, GeomResult, Lattice, NncPoly, Rat, RatMat, RatVec,
 };
 
+/// Maximum total degree supported by the monomial exponential sums.
+pub const MAX_OSCILLATORY_DEGREE: usize = 12;
+
 /// A signed unimodular cone in integer lattice coordinates. Extra coordinates,
 /// when present, are uniquely determined lifted local divisions.
 #[derive(Clone, Debug)]
@@ -1090,74 +1093,130 @@ impl FixedComplex {
     }
 }
 
+/// Coefficients for t = c ε before applying the direction-dependent powers
+/// of c. At a pole expand t/(1-exp(t)) = -1 + t/2 - t²/12 + ...
+fn ray_series(phase: &Rat, n: usize, precision: &Precision) -> Vec<FixedComplex> {
+    if phase.is_zero() {
+        return todd(n).iter().map(|b| precision.real(&(-b))).collect();
+    }
+    let q = precision.exp_phase(phase);
+    let one = precision.real(&Rat::one());
+    let mut divisor = one.clone();
+    divisor.re -= &q.re;
+    divisor.im -= &q.im;
+    let mut factor = vec![precision.div(&one, &divisor)];
+    let mut coefficients = Vec::new();
+    for i in 1..=n {
+        // Invert (1-q) - q sum_{j>=1} t^j/j! by convolution.
+        let f = factorial(i);
+        coefficients.push(FixedComplex {
+            re: &q.re / f.num(),
+            im: &q.im / f.num(),
+        });
+        let mut sum = FixedComplex::default();
+        for j in 1..=i {
+            sum.add(&precision.mul(&factor[i - j], &coefficients[j - 1]));
+        }
+        factor.push(precision.div(&sum, &divisor));
+    }
+    factor
+}
+
+/// Mixed finite differences. The degree! from differentiating the series
+/// cancels the polarization divisor, so only signed binomials remain.
+fn shifts(
+    direction: &mut [Rat],
+    powers: &[usize],
+    i: usize,
+    weight: i64,
+    visit: &mut impl FnMut(&[Rat], i64),
+) {
+    if i == powers.len() {
+        visit(direction, weight);
+        return;
+    }
+    let original = direction[i].clone();
+    let exponent = powers[i];
+    // Absolute weights are bounded by 2^MAX_OSCILLATORY_DEGREE.
+    let mut binomial = weight;
+    for j in 0..=exponent {
+        direction[i] = &original + &Rat::from_int(j);
+        let signed = if (exponent - j).is_multiple_of(2) {
+            binomial
+        } else {
+            -binomial
+        };
+        shifts(direction, powers, i + 1, signed, visit);
+        binomial = binomial * (exponent - j) as i64 / (j + 1) as i64;
+    }
+    direction[i] = original;
+}
+
 fn precise_cone(
     cone: &UnimodularCone,
     point: &Point,
     eta: &[Rat],
-    direction: &[Rat],
+    direction: &mut [Rat],
+    powers: &[usize],
     precision: &Precision,
 ) -> FixedComplex {
-    let apex = RatVec::new(cone.apex.iter().map(|a| rational(&a.eval(point))).collect());
+    let apex: Vec<_> = cone.apex.iter().map(|a| rational(&a.eval(point))).collect();
+    let project = |v: &[Rat]| apex.iter().zip(v).fold(Rat::zero(), |s, (a, b)| s + a * b);
+    let exp_apex = precision.exp_phase(&project(eta));
     let phases: Vec<_> = cone.rays.iter().map(|r| centered(&dot(r, eta))).collect();
-    let n = phases.iter().filter(|p| p.is_zero()).count();
-    let mut series = vec![FixedComplex::default(); n + 1];
-    series[0] = precision.real(&Rat::from(i32::from(cone.sign)));
-    for (ray, phase) in cone.rays.iter().zip(phases) {
-        let c = dot(ray, direction);
-        let mut factor = vec![FixedComplex::default(); n + 1];
-        if phase.is_zero() {
-            let mut power = -c.inv().expect("generic direction");
-            for (entry, b) in factor.iter_mut().zip(todd(n)) {
-                *entry = precision.real(&(&power * &b));
-                power = &power * &c;
-            }
-        } else {
-            let q = precision.exp_phase(&phase);
-            let mut divisor = precision.real(&Rat::one());
-            divisor.re -= &q.re;
-            divisor.im -= &q.im;
-            factor[0] = precision.div(&precision.real(&Rat::one()), &divisor);
+    let n = phases.iter().filter(|p| p.is_zero()).count() + powers.iter().sum::<usize>();
+    let factors: Vec<_> = phases
+        .iter()
+        .map(|p| (p.is_zero(), ray_series(p, n, precision)))
+        .collect();
+    let mut total = FixedComplex::default();
+    shifts(
+        direction,
+        powers,
+        0,
+        i64::from(cone.sign),
+        &mut |direction, weight| {
+            // Start with exp(<apex,direction> ε), then multiply by each
+            // regularized ray. All shifted directions are integral.
+            let l = project(direction);
             let mut power = Rat::one();
-            let mut coefficients = Vec::new();
-            for j in 1..=n {
-                power = &power * &c;
-                coefficients.push(precision.mul(&q, &precision.real(&(&power / &factorial(j)))));
+            let mut series = Vec::with_capacity(n + 1);
+            for i in 0..=n {
+                series.push(precision.real(&power));
+                power = &power * &l / Rat::from_int(i + 1);
             }
-            for i in 1..=n {
-                let mut sum = FixedComplex::default();
-                for j in 1..=i {
-                    sum.add(&precision.mul(&factor[i - j], &coefficients[j - 1]));
+            for (ray, (pole, coefficients)) in cone.rays.iter().zip(&factors) {
+                let c = dot(ray, direction);
+                debug_assert!(c.den().is_one() && !c.is_zero());
+                let c = c.num();
+                let mut power = BigInt::one();
+                let mut product = vec![FixedComplex::default(); n + 1];
+                for (j, b) in coefficients.iter().enumerate() {
+                    // ε/(1-exp(c ε)) needs c^(j-1), regular rays need c^j.
+                    let term = if *pole && j == 0 {
+                        FixedComplex {
+                            re: &b.re / c,
+                            im: BigInt::zero(),
+                        }
+                    } else {
+                        let term = FixedComplex {
+                            re: &b.re * &power,
+                            im: &b.im * &power,
+                        };
+                        power *= c;
+                        term
+                    };
+                    for (out, a) in product[j..].iter_mut().zip(&series) {
+                        out.add(&precision.mul(a, &term));
+                    }
                 }
-                factor[i] = precision.div(&sum, &divisor);
+                series = product;
             }
-        }
-        series = (0..=n)
-            .map(|i| {
-                let mut sum = FixedComplex::default();
-                for j in 0..=i {
-                    sum.add(&precision.mul(&series[j], &factor[i - j]));
-                }
-                sum
-            })
-            .collect();
-    }
-    let l = apex
-        .as_slice()
-        .iter()
-        .zip(direction)
-        .fold(Rat::zero(), |s, (a, b)| s + a * b);
-    let phase = apex
-        .as_slice()
-        .iter()
-        .zip(eta)
-        .fold(Rat::zero(), |s, (a, b)| s + a * b);
-    let mut power = Rat::one();
-    let mut sum = FixedComplex::default();
-    for i in 0..=n {
-        sum.add(&precision.mul(&series[n - i], &precision.real(&(&power / &factorial(i)))));
-        power = &power * &l;
-    }
-    precision.mul(&sum, &precision.exp_phase(&phase))
+            total.re += &series[n].re * weight;
+            total.im += &series[n].im * weight;
+        },
+    );
+    precision.mul(&total, &exp_apex)
 }
 
 /// Overestimate lost bits from small nonzero factors and large Laurent
@@ -1167,7 +1226,14 @@ fn precision_bits(
     eta: &[Rat],
     point: &Point,
     direction: &[Rat],
+    powers: &[usize],
 ) -> usize {
+    let degree = powers.iter().sum::<usize>();
+    let max_direction: Vec<_> = direction
+        .iter()
+        .enumerate()
+        .map(|(i, x)| x + &Rat::from_int(powers.get(i).copied().unwrap_or(0)))
+        .collect();
     let magnitude_bits =
         |value: &Rat| value.num().bits().saturating_sub(value.den().bits()) as usize + 1;
     let mut bits = 128usize;
@@ -1182,48 +1248,97 @@ fn precision_bits(
             } else {
                 loss += phase.den().bits().saturating_sub(phase.num().bits()) as usize;
             }
-            size = size.max(magnitude_bits(&dot(ray, direction)));
+            // Bound all shifts even when signed coordinates cancel.
+            let bound = ray
+                .iter()
+                .zip(&max_direction)
+                .fold(Rat::zero(), |s, (a, b)| {
+                    s + Rat::from_int(a.abs()) * b.clone()
+                });
+            size = size.max(magnitude_bits(&bound));
         }
         let l = cone
             .apex
             .iter()
-            .zip(direction)
+            .zip(&max_direction)
             .fold(Rat::zero(), |sum, (a, b)| {
-                sum + rational(&a.eval(point)) * b.clone()
+                sum + rational(&a.eval(point)).abs() * b.clone()
             });
         size = size.max(magnitude_bits(&l));
-        // Laurent differentiation can raise a nonzero denominator to the
-        // (poles+1)th power and introduce large powers of the apex and rays.
+        let order = poles + degree;
         bits =
-            bits.max(128 + 2 * (poles + 3) * loss + 2 * (poles + 1) * size + 16 * cone.rays.len());
+            bits.max(128 + 2 * (order + 3) * loss + 2 * (order + 1) * size + 16 * cone.rays.len());
     }
-    bits
+    bits + 2 * degree
 }
 
 impl DiscreteBrion {
     pub fn eval_exp_sum(&self, params: &[i64], xi_ambient: &[f64]) -> GeomResult<Complex> {
-        for (expected, actual) in [
-            (self.dom.n_params(), params.len()),
-            (self.dom.dim(), xi_ambient.len()),
-        ] {
-            if expected != actual {
-                return Err(GeomError::DimensionMismatch { expected, actual });
-            }
-        }
-        if xi_ambient.iter().any(|x| !x.is_finite()) {
-            return Err(GeomError::InvalidInput("nonfinite frequency".into()));
-        }
+        self.eval_monomial_exp_sum(params, &vec![0; self.dom.dim()], xi_ambient)
+    }
+
+    /// Sum `k^powers exp(2πi <Bk, xi_ambient>_G)` over lattice coordinates `k`.
+    pub fn eval_monomial_exp_sum(
+        &self,
+        params: &[i64],
+        powers: &[usize],
+        xi_ambient: &[f64],
+    ) -> GeomResult<Complex> {
+        let xi = self.frequency(params, powers, xi_ambient)?;
         let metric = self
             .dom
             .lattice()
             .basis()
             .transpose()
             .mul_mat(self.dom.space().gram())?;
-        let eta = metric
-            .mul_vec(&RatVec::new(
-                xi_ambient.iter().copied().map(binary_rational).collect(),
-            ))?
-            .into_vec();
+        let eta = metric.mul_vec(&RatVec::new(xi))?;
+        self.eval_monomial_exp_raw(params, powers, eta.as_slice())
+    }
+
+    /// Sum `k^powers exp(2πi k·eta_lattice)` over lattice coordinates `k`.
+    pub fn eval_monomial_exp_sum_eta(
+        &self,
+        params: &[i64],
+        powers: &[usize],
+        eta_lattice: &[f64],
+    ) -> GeomResult<Complex> {
+        let eta = self.frequency(params, powers, eta_lattice)?;
+        self.eval_monomial_exp_raw(params, powers, &eta)
+    }
+
+    fn frequency(
+        &self,
+        params: &[i64],
+        powers: &[usize],
+        frequency: &[f64],
+    ) -> GeomResult<Vec<Rat>> {
+        for (expected, actual) in [
+            (self.dom.n_params(), params.len()),
+            (self.dom.dim(), powers.len()),
+            (self.dom.dim(), frequency.len()),
+        ] {
+            if expected != actual {
+                return Err(GeomError::DimensionMismatch { expected, actual });
+            }
+        }
+        if frequency.iter().any(|x| !x.is_finite()) {
+            return Err(GeomError::InvalidInput("nonfinite frequency".into()));
+        }
+        if powers.iter().copied().fold(0, usize::saturating_add) > MAX_OSCILLATORY_DEGREE {
+            return Err(GeomError::InvalidInput(format!(
+                "total degree exceeds {MAX_OSCILLATORY_DEGREE}"
+            )));
+        }
+        Ok(frequency.iter().copied().map(binary_rational).collect())
+    }
+
+    fn eval_monomial_exp_raw(
+        &self,
+        params: &[i64],
+        powers: &[usize],
+        eta: &[Rat],
+    ) -> GeomResult<Complex> {
+        let degree = powers.iter().sum::<usize>();
         let point = Point::new(
             self.dom
                 .raw_coords()
@@ -1245,33 +1360,52 @@ impl DiscreteBrion {
                 .map(|c| c.apex.iter().len())
                 .max()
                 .unwrap_or(self.dom.dim());
-            let direction = generic(cones, d);
-            // Estimate the accumulated magnitudes to detect significant
-            // cancellation even when no individual denominator is tiny.
-            let mut magnitude = 0.0;
-            let mut near = false;
-            for cone in cones {
-                let mut size = 1.0;
-                for ray in &cone.rays {
-                    let phase = centered(&dot(ray, &eta)).to_f64();
-                    let denominator = 2.0 * (std::f64::consts::PI * phase).sin().abs();
-                    near |= denominator < 1e-4;
-                    size /= denominator;
-                }
-                magnitude += size;
-            }
-            if near || magnitude > 100.0 {
-                let precision = Precision::new(precision_bits(cones, &eta, &point, &direction));
-                let mut sum = FixedComplex::default();
+            if degree == 0 {
+                // Estimate the accumulated magnitudes to detect significant
+                // cancellation even when no individual denominator is tiny.
+                let mut magnitude = 0.0;
+                let mut near = false;
                 for cone in cones {
-                    sum.add(&precise_cone(cone, &point, &eta, &direction, &precision));
+                    let mut size = 1.0;
+                    for ray in &cone.rays {
+                        let phase = centered(&dot(ray, eta)).to_f64();
+                        let denominator = 2.0 * (std::f64::consts::PI * phase).sin().abs();
+                        near |= denominator < 1e-4;
+                        size /= denominator;
+                    }
+                    magnitude += size;
                 }
-                return Ok(precision.complex(sum));
+                if !near && magnitude <= 100.0 {
+                    return Ok(cones.iter().fold(Complex::ZERO, |sum, cone| {
+                        sum + exponential_cone(cone, &point, eta)
+                    }));
+                }
             }
-            let result = cones.iter().fold(Complex::ZERO, |sum, cone| {
-                sum + exponential_cone(cone, &point, &eta)
-            });
-            return Ok(result);
+            let mut direction = generic(cones, d);
+            if degree > 0 {
+                let bound = cones
+                    .iter()
+                    .flat_map(|c| &c.rays)
+                    .flatten()
+                    .fold(BigInt::one(), |s, r| s + r.abs());
+                let scale = Rat::from_int(bound * (degree + 1));
+                for x in &mut direction {
+                    *x = &*x * &scale;
+                }
+            }
+            let precision = Precision::new(precision_bits(cones, eta, &point, &direction, powers));
+            let mut sum = FixedComplex::default();
+            for cone in cones {
+                sum.add(&precise_cone(
+                    cone,
+                    &point,
+                    eta,
+                    &mut direction,
+                    powers,
+                    &precision,
+                ));
+            }
+            return Ok(precision.complex(sum));
         }
         Ok(Complex::ZERO)
     }
@@ -1510,6 +1644,150 @@ mod tests {
         }
     }
 
+    fn brute_monomial(points: &[RatVec], powers: &[usize], eta: &[f64]) -> Complex {
+        points.iter().fold(Complex::ZERO, |sum, k| {
+            let k = k.to_f64_vec();
+            let phase = k.iter().zip(eta).map(|(x, y)| x * y).sum::<f64>();
+            let weight = k
+                .iter()
+                .zip(powers)
+                .map(|(x, &p)| x.powi(p as i32))
+                .product::<f64>();
+            sum + Complex::exp_i(std::f64::consts::TAU * phase) * weight
+        })
+    }
+
+    fn check_monomials(dom: &Dom, params: &[i64], weights: &[&[usize]]) {
+        let brion = DiscreteBrion::compile(dom).unwrap();
+        let fixed = params
+            .iter()
+            .fold(dom.clone(), |d, &t| d.fix_param(0, t).unwrap());
+        let points = fixed.points().unwrap();
+        for &powers in weights {
+            for freq in [
+                [0.; 3],
+                [1., -2., 1.],
+                [0.25, 0., 0.],
+                [0.5, 0.5, 0.],
+                [1e-9, 1e-12, 0.],
+                [1e-12, 0., 0.],
+                [1. + 1e-12, 0., 0.],
+                [1. - 1e-9, 0., 0.],
+                [0.13, -0.27, 0.41],
+            ] {
+                let eta = &freq[..dom.dim()];
+                let expected = brute_monomial(&points, powers, eta);
+                let actual = brion
+                    .eval_monomial_exp_sum_eta(params, powers, eta)
+                    .unwrap();
+                assert_eq!(
+                    actual,
+                    brion.eval_monomial_exp_sum(params, powers, eta).unwrap()
+                );
+                assert!(
+                    (actual - expected).norm() < 1e-10,
+                    "{params:?} {powers:?} {eta:?}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oscillatory_moments() {
+        let line = domain("[t] -> { [k] : 0 <= k <= t }", &["t"], 1);
+        check_monomials(&line, &[6], &[&[1], &[2], &[3]]);
+        let triangle = domain("[t] -> { [x,y] : x>=0 and y>=0 and 2x+2y<=t }", &["t"], 2);
+        for t in [6, 7] {
+            check_monomials(&triangle, &[t], &[&[1, 0], &[0, 2], &[1, 1], &[2, 1]]);
+        }
+        let pyramid = domain(
+            "[t] -> { [x,y,z] : x>=0 and y>=0 and z>=0 and x+z<=t and y+z<=t }",
+            &["t"],
+            3,
+        );
+        let perm = domain(
+            "{ [x,y,z] : x+y+z=6 and 1<=x<=3 and 1<=y<=3 and 1<=z<=3 }",
+            &[],
+            3,
+        );
+        let weights: &[&[usize]] = &[&[1, 1, 1], &[2, 0, 2]];
+        check_monomials(&pyramid, &[3], weights);
+        check_monomials(&perm, &[], weights);
+    }
+
+    #[test]
+    fn oscillatory_inputs() {
+        let ctx = isl::Context::new();
+        let lattice = Lattice::from_int_cols(AmbientSpace::euclidean(1), &[&[2]]).unwrap();
+        let dom =
+            Dom::from_lattice_coords(lattice, vec![], ctx.read_set("{ [k] : 0<=k<=2 }").unwrap())
+                .unwrap();
+        let b = DiscreteBrion::compile(&dom).unwrap();
+        for eval in [
+            DiscreteBrion::eval_monomial_exp_sum,
+            DiscreteBrion::eval_monomial_exp_sum_eta,
+        ] {
+            for degree in [13, usize::MAX] {
+                assert!(matches!(
+                    eval(&b, &[], &[degree], &[0.]),
+                    Err(GeomError::InvalidInput(_))
+                ));
+            }
+            assert!(eval(&b, &[1], &[1], &[0.]).is_err());
+            assert!(eval(&b, &[], &[], &[0.]).is_err());
+            assert!(eval(&b, &[], &[1], &[]).is_err());
+            assert!(eval(&b, &[], &[1], &[f64::NAN]).is_err());
+        }
+        let ambient = b.eval_monomial_exp_sum(&[], &[12], &[0.125]).unwrap();
+        assert_eq!(
+            ambient,
+            b.eval_monomial_exp_sum_eta(&[], &[12], &[0.25]).unwrap()
+        );
+        assert!((ambient - Complex::new(-4096., 1.)).norm() < 1e-10);
+    }
+
+    #[test]
+    fn million_point_line() {
+        let brion = DiscreteBrion::compile(&domain("[t] -> { [k] : 0<=k<t }", &["t"], 1)).unwrap();
+        let t = 1_000_000;
+        let n = t as f64;
+        let s1 = n * (n - 1.) / 2.;
+        let s2 = s1 * (2. * n - 1.) / 3.;
+        let s3 = s1 * s1;
+        let s4 = s2 * (3. * n * n - 3. * n - 1.) / 5.;
+        for eta in [0., 1e-12, 0.137] {
+            let theta = std::f64::consts::TAU * eta;
+            let expected = if eta < 1e-10 {
+                // Taylor expansion of the geometric derivatives avoids subtracting
+                // nearly equal terms. The relative remainder is < (nθ)^3/6.
+                [
+                    Complex::new(s1 - theta * theta * s3 / 2., theta * s2),
+                    Complex::new(s2 - theta * theta * s4 / 2., theta * s3),
+                ]
+            } else {
+                // Apply q d/dq twice to (1-q) S0 = 1-q^n.
+                let q = Complex::exp_i(theta);
+                let qn = Complex::exp_i(std::f64::consts::TAU * eta.mul_add(n, -(eta * n).round()));
+                let d = Complex::ONE - q;
+                let zero = (Complex::ONE - qn) / d;
+                let first = (q * zero - qn * n) / d;
+                [first, (q * (zero + first * 2.) - qn * n * n) / d]
+            };
+            for (i, value) in expected.into_iter().enumerate() {
+                let start = std::time::Instant::now();
+                let actual = brion
+                    .eval_monomial_exp_sum_eta(&[t], &[i + 1], &[eta])
+                    .unwrap();
+                assert!(start.elapsed() < std::time::Duration::from_millis(50));
+                let tolerance = if eta == 0. { 1e-14 } else { 1e-10 };
+                assert!(
+                    (actual - value).norm() < tolerance * value.norm(),
+                    "{eta} {i}: {actual} != {value}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn mixed_and_floor_moments() {
         let dom = domain("[N] -> { [i,j] : 0<=j<=i<N }", &["N"], 2);
@@ -1592,6 +1870,14 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn signed_moments(t in 0i64..5, powers in [0usize..3, 0usize..3], eta in [-0.5f64..0.5, -0.5f64..0.5]) {
+            let dom = domain("[t] -> { [x,y] : x>=-2 and y>=-1 and x+y<=t }",&["t"],2);
+            let points = dom.fix_param(0,t).unwrap().points().unwrap();
+            let expected = brute_monomial(&points,&powers,&eta);
+            let actual = DiscreteBrion::compile(&dom).unwrap().eval_monomial_exp_sum_eta(&[t],&powers,&eta).unwrap();
+            prop_assert!((actual-expected).norm()<1e-10);
+        }
         #[test]
         fn rational_polytopes(a in 1i64..12, b in 1i64..12, c in 1i64..8, d in 1i64..8, quad in any::<bool>()) {
             let input = if quad {

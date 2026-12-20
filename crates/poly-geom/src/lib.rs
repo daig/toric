@@ -13,7 +13,10 @@ pub mod rat;
 pub mod space;
 pub mod verify;
 
-pub use barvinok::{ChamberGenFn, DiscreteBrion, UnimodularCone, ehrhart_card, ehrhart_lex_rank};
+pub use barvinok::{
+    ChamberGenFn, DiscreteBrion, MAX_OSCILLATORY_DEGREE, UnimodularCone, ehrhart_card,
+    ehrhart_lex_rank,
+};
 pub use complex::Complex;
 pub use constraint::{ConstraintRel, HalfSpace, ParamHalfSpace};
 pub use dom::{CoverageError, Dom};
