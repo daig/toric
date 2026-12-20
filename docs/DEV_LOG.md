@@ -31,19 +31,36 @@ This log captures notable engineering choices, subtle mathematical discoveries, 
 
 ---
 
-## 2. Known v1 Limitations & High-Leverage v2 Candidates
+## 2. v1.1 Stabilization & Architecture Cleanup (Completed)
 
-1. **Declaration-Level Parameter Preconditions in `poly-ir`:**
-   Currently `FuncDef` carries `param_constraints`, while `PolyDef`, `DomDef`, and `GeoPredicate` (`static_assert!`) do not yet carry their own parameter binders/preconditions. As a result:
-   - `dom Tri[t: Int | t >= 1] = (t * P) @ Z^2;` currently needs explicit halfspaces (`2*x + 2*y <= t`) if declared top-level outside a function guard (seen in `examples/03_robins_ehrhart_brion.poly`), because top-level `DilateParam` checks `t >= 1` against an empty context.
-   - Parameterized `static_assert!`s lower through synthetic function proof obligations in `poly-syntax`.
-   - **v2 fix:** Add `params: Vec<ParamDecl>` and `param_constraints: Vec<ParamConstraint>` uniformly to `PolyDef`, `DomDef`, and `GeoPredicate`.
+Stress-testing `poly` across all 15 chapters of Sinai Robins' *Fourier Analysis on Polytopes and the Geometry of Numbers* (`arXiv:2104.06407v7`) uncovered 11 concrete bugs and 4 geometric/codegen scaling bottlenecks, all resolved in the `v1.1` stabilization pass:
 
-2. **Target-Independent Imperative LIR (`poly-codegen`):**
-   `LoweredModule` currently keeps layouts, schedule ASTs, and Fourier geometry target-independent, while lowered imperative expression bodies are formatted as Rust fragments. Extracting a small target-neutral expression/statement LIR will make adding a direct native backend (Cranelift or LLVM/MLIR) straightforward without touching layout or schedule lowering.
+1. **Uniform Declaration Preconditions & Parametric Static Assertions (`poly-ir`, `poly-typeck`, `poly-syntax`):**
+   - `PolyDef`, `DomDef`, and `ParamStaticAssert` now carry first-class `param_constraints: Vec<ParamConstraint>` (allowing native `dom Tri[t: Int | t >= 1] = (t * P) @ Z^2;` in `examples/03_robins_ehrhart_brion.poly` and eliminating synthetic `__poly_static_assert_` leaked `pub fn`s).
+   - Shared `poly_typeck::build_param_context` across `poly-typeck` and `poly-codegen` (`"{ [] : ... }"` 0D set-tuple convention), fixing `t * P` (`DilateParam`) lowering in `poly build`.
+   - Top-level `poly check` now validates all parametric `poly`/`dom` templates even when unreferenced, checks declaration/parameter/argument name uniqueness, and scopes `--max-ops` across `poly-typeck`, `poly-eval`, and `poly-codegen`.
 
-3. **Coset-Split Multi-Buffer Layout Optimization:**
-   `LayoutHint::Affine` currently uses skewed dimension-wise `FixedBox` (already shrinking an $N \times N$ tridiagonal band to $3N$ slots) plus parametric `dim_min`/`dim_max`. Adding automatic coset splitting (e.g., splitting a `BCC` table into two dense Cartesian $\mathbb{Z}^3$ buffers) will further improve SIMD vectorization on non-Cartesian lattices.
+2. **Post-Typecheck Typed-IR Elaboration, Hygienic Codegen, & Euclidean `Int` (`poly-typeck`, `poly-eval`, `poly-codegen`):**
+   - Moved numeric/vector promotions (`Int -> Float -> Complex`, `Int * VecR` / `VecR * Float`, `-VecR`, `exp(Complex)`, and ambient-Gram `norm(VecR)`) out of syntax heuristics into `CheckedProgram.elaborated`.
+   - Standardized Stage-2 `Int` `/` and `%` on checked Euclidean `div_euclid`/`rem_euclid` matching Stage-0/1 Presburger semantics, isolated emitted runtime helpers inside `#[doc(hidden)] pub mod __poly_rt`, and escaped Rust 2024 reserved keywords (`r#gen`, etc.).
+   - Unified recursive exponential `closed_sum` decomposition (`Add`/`Sub`/`Neg`/scalar-`Mul` over `ExpI`) in `poly-eval` with `DiscreteBrion` and cached compiled `PolyFourier` kernels in `CheckedProgram`.
 
-4. **Higher-Order Staging, Polymorphism, & Reverse-Mode AD:**
-   v1 supports first-order parametric functions and first-class affine index expressions. Natural v2 additions from `LANGUAGE_DESIGN.md` are compile-time staging/monomorphization of generic functions over domains/lattices, first-class affine morphisms `Morph<D1, D2>`, and collision-free reverse-mode AD using `Map::is_injective()` + `Map::reverse()`.
+3. **Non-$\mathbb{Z}^d$ Indexing, Rational-Base Sublattices, & $d \ge 5$ Geometric Fast Paths (`poly-geom`, `poly-syntax`, `poly-codegen`):**
+   - Fixed component-mode `IndexExpr` basis left-multiplication $B_{\text{target}}$ on non-$\mathbb{Z}^d$ lattices (`for [i, j] in D => tbl[i, j]`) and added `Lattice::sublattice_from_congruence_set` composing arbitrary rational base lattices (`{ [x] in TwoZ | x % 3 == 0 }`).
+   - Computed `NncPoly::from_vertices` convex hulls in $\mathbb{Q}^d$ before lifting to $\mathbb{Q}^{d+1}$ (with `Resolver` memoization), added a single-`BasicSet` `NncPoly::interior()` + centrally symmetric `verify::packs` fast path (verifying 5D $D_5$ Voronoi packing in milliseconds), made `PolyFourier::face_posets` lazy (`OnceLock`) with metric-consistent ambient-Gram face volumes/normals, added a lazy `count_upto(257)` fast path for small-cardinality high-dimensional `card(...)` (8D `voronoi(E8) @ E8`), and simplified coalesced in-domain `ehrhart_lex_rank` polynomials (collapsing `#[layout(packed)]` on `LowerTri[N]` from 15 `if/else` branches to a single branchless polynomial).
+
+---
+
+## 3. High-Leverage v2 Candidates
+
+1. **Unified Polynomial-Exponential `closed_sum` Algebra ($\sum_j P_j(n)\,e^{2\pi i \langle \alpha_j, n \rangle}$ + `sin`/`cos`):**
+   Generalize `DiscreteBrion`'s polarized directional-moment operator from $\xi = 0$ to $\xi \neq 0$ rational-exponential cone derivatives and desugar `sin`/`cos`, unlocking $O(1)$ spectral derivatives (Robins Ch. 8.9) and character-weighted moments.
+
+2. **Intrinsic Lower-Dimensional Hausdorff Geometry (`vol_k`, `fourier_k`), Face-Poset Queries, & Polar Duality (`polar(P)`):**
+   Expose $k$-dimensional Gram-restricted Hausdorff volume and Fourier kernels on codimension-$\ge 1$ polytopes (e.g., Permutohedron $\wp_3$) and boundary facets $G \subset \partial \mathcal{P}$ (Robins Ch. 12 Stokes vector identities, Ch. 9 surface bounds, and Ch. 8 reflexive polar duality).
+
+3. **First-Class Finite Coset Quotient Index Sets (`L_fine / L_coarse : Ix`), Congruence `Dom`s, & Coset-Split Multi-Buffer Layouts:**
+   Expose `CosetGroup` (`type Coset = Z^2 / L2;`, `g.offset()`, `g.dual_freq()`) in surface syntax alongside discrete congruence domains and automatic coset-split SIMD buffers.
+
+4. **Parametric `fourier(t * P + v)` (Robins Lemmas 3.3–3.4), Stage-2 $\to$ Stage-1 Existential Unpacking, & Full `Bandlimited` Hilbert Space:**
+   Compile dilated/translated continuous Fourier transforms via analytic stretch/modulation, unpack runtime integers into Stage-1 proof contexts, and extend `Bandlimited<P, L, W>` with field addition over NNC spectral unions `P | Q`, Parseval inner products `f.inner(g)` (Robins Thm. 15.2), and exact lattice $\lambda_1(\mathcal{L}), \rho(\mathcal{L})$ invariants.

@@ -230,7 +230,7 @@ where
             program.lattices.len(),
             program.polys.len(),
             program.doms.len(),
-            program.static_asserts.len(),
+            program.total_static_asserts(),
             checked.func_types.len(),
             checked.rec_schedules.len(),
             checked.closed_sums.len(),
@@ -238,7 +238,8 @@ where
         ));
     }
     let name = options.function.as_deref().ok_or("missing function name")?;
-    let function = program
+    let function = checked
+        .elaborated
         .function(name)
         .ok_or_else(|| format!("unknown function {name}"))?;
     let params = list(options.params.as_deref().unwrap_or(""), "integer parameter")?;
@@ -257,7 +258,14 @@ where
             argument(text, &decl.ty).map_err(|e| format!("argument {}: {e}", decl.name))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    poly_eval::eval_function(&ctx, &program, name, &params, &values)
-        .map(|value| format_value(&value))
-        .map_err(|e| e.to_string())
+    poly_eval::eval_function_with_max_ops(
+        &ctx,
+        &checked.elaborated,
+        name,
+        &params,
+        &values,
+        options.typeck.max_operations,
+    )
+    .map(|value| format_value(&value))
+    .map_err(|e| e.to_string())
 }

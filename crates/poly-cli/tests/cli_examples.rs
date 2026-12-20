@@ -263,3 +263,158 @@ fn argument_parsing_and_library_entry() {
             .contains("pub fn identity")
     );
 }
+
+const V1_1_SOURCE: &str = r"
+space Hex2 = Space<2>::with_gram([[1, 1/2], [1/2, 1]]);
+lattice L2 = Lattice::from_cols([[1, 1], [1, 4]]);
+lattice TwoZ = (Z^1).scale(2);
+lattice SixZ = { [x] in TwoZ | x % 3 == 0 };
+lattice D5 = Lattice::checkerboard_d(5);
+
+poly P = { [x, y]: R^2 | x >= 0 and y >= 0 and 2*x + 2*y <= 1 };
+dom Tri[t: Int | t >= 1] = (t * P) @ Z^2;
+dom OpenTri[t: Int | t >= 1] = interior(t * P) @ Z^2;
+static_assert!(subset(OpenTri[t], Tri[t]));
+static_assert!(packs(voronoi(D5), D5));
+
+dom BoxL2 = { [x, y]: R^2 | 0 <= x <= 6 and 0 <= y <= 6 } @ L2;
+dom LowerTri[N: Int | N >= 1] = { [i, j]: R^2 | 0 <= j <= i < N } @ Z^2;
+
+fn mixed_complex_and_exp() -> Complex {
+    let x = { let y = 1; y };
+    let z = (x + 0.0) + 2.0i + complex(1.0, -1.0);
+    exp(z)
+}
+
+fn hex_norm_and_neg(v: VecR(Hex2)) -> Float {
+    norm(-v)
+}
+
+fn scaled_brion[t: Int | t >= 1](xi: R^2) -> Complex {
+    closed_sum n in Tri[t] =>
+        2.0 * exp(2.0 * pi * i * dot(n, xi)) - exp(2.0 * pi * i * dot(n, xi))
+}
+
+fn l2_copy() -> (Int, Int) {
+    let tbl = for [i, j] in BoxL2 => i + 10 * j;
+    let copy = for [i, j] in BoxL2 => tbl[i, j];
+    (
+        sum [i, j] in BoxL2 => copy[i, j],
+        (sum [i, j] in BoxL2 => copy[i, j]) - (sum p in BoxL2 => tbl[p]),
+    )
+}
+
+fn sublattice_det() -> Float {
+    det(SixZ)
+}
+
+fn euclid_mod(a: Int, b: Int) -> Int {
+    (a % b) + 10 * (a / b)
+}
+
+fn packed_tri[N: Int | N >= 1]() -> #[layout(packed)] LowerTri[N] => Int {
+    #[layout(packed)] for [i, j] in LowerTri[N] => i + j
+}
+
+// Runtime prelude & Rust 2024 keyword hygiene checks
+fn dot() -> Int { 11 }
+fn factorial() -> Int { 22 }
+fn determinant() -> Int { 33 }
+fn gen() -> Int { 1 + (if true { 41 } else { 0 }) }
+";
+
+#[test]
+fn v1_1_stabilization_regressions() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("v1_1_suite.poly");
+    fs::write(&file, V1_1_SOURCE).unwrap();
+
+    let report = success(cli("check", &file, &[]));
+    assert!(report.contains("2 static_assert!s"), "{report}");
+    assert!(report.contains("11 functions"), "{report}");
+
+    assert_eq!(success(cli("run", &file, &["--fn", "sublattice_det"])), "6");
+    assert_eq!(success(cli("run", &file, &["--fn", "l2_copy"])), "(51, 0)");
+    assert_eq!(
+        success(cli(
+            "run",
+            &file,
+            &["--fn", "euclid_mod", "--arg", "-1", "--arg", "2"]
+        )),
+        "-9"
+    );
+    near(
+        success(cli(
+            "run",
+            &file,
+            &["--fn", "hex_norm_and_neg", "--arg", "[1, 1]"],
+        ))
+        .parse()
+        .unwrap(),
+        3.0_f64.sqrt(),
+    );
+    real_complex(
+        &success(cli(
+            "run",
+            &file,
+            &[
+                "--fn",
+                "scaled_brion",
+                "--params",
+                "100000",
+                "--arg",
+                "[0, 0]",
+            ],
+        )),
+        1_250_075_001.0,
+    );
+    assert_eq!(success(cli("run", &file, &["--fn", "gen"])), "42");
+
+    let emitted_path = scratch.0.join("v1_1_suite.rs");
+    success(cli("build", &file, &["-o", emitted_path.to_str().unwrap()]));
+    let emitted = fs::read_to_string(&emitted_path).unwrap();
+    assert!(!emitted.contains("__poly_static_assert_"), "{emitted}");
+    let layout_fn = emitted
+        .split("fn __poly_layout_0_index")
+        .nth(1)
+        .and_then(|s| s.split("fn __poly_layout_0_contains").next())
+        .unwrap();
+    assert!(
+        !layout_fn.contains("if "),
+        "packed LowerTri index should be branchless:\n{layout_fn}"
+    );
+
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(compiler)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "lib",
+            "-O",
+            "-D",
+            "warnings",
+        ])
+        .arg(&emitted_path)
+        .arg("-o")
+        .arg(emitted_path.with_extension("rlib"))
+        .output()
+        .unwrap();
+    success(output);
+}
+
+#[test]
+fn v1_1_stabilization_rejections() {
+    let scratch = Scratch::new();
+    let bad_param = scratch.0.join("bad_param.poly");
+    fs::write(
+        &bad_param,
+        "space Hex2 = Space<2>::with_gram([[1,1/2],[1/2,1]]);\npoly Broken[t: Int] = ({ [x,y]: R^2 | 0 <= x <= t and 0 <= y <= t }) + ({ [a,b]: Hex2 | 0 <= a <= 1 and 0 <= b <= 1 });",
+    )
+    .unwrap();
+    assert!(!cli("check", &bad_param, &[]).status.success());
+
+    let dup_fn = scratch.0.join("dup_fn.poly");
+    fs::write(&dup_fn, "fn f() -> Int { 1 }\nfn f() -> Float { 2.0 }").unwrap();
+    assert!(!cli("check", &dup_fn, &[]).status.success());
+}
