@@ -1,6 +1,6 @@
 //! Canonical polynomial and affine-phase weights for closed sums.
 use crate::{BinaryOp as B, DomExpr, Expr, ExprKind as E, LatticeId, Program, Ty, UnaryOp as U};
-use crate::{PolyExpr, SpaceId};
+use crate::{LatticeInvariantOp, PolyExpr, SpaceId};
 use poly_geom::Complex;
 use std::collections::HashMap;
 
@@ -86,9 +86,12 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
     let free = |x: &Expr| contains_free_var(x, target);
     match &expr.kind {
         E::Var(v) | E::IndexToVecR(v) | E::LatticeCoord { var: v, .. } => v == target,
-        E::Unary(_, x) | E::TupleField(x, _) | E::CosetToVecR(x) | E::BandlimitedSamples(x) => {
-            free(x)
-        }
+        E::Unary(_, x)
+        | E::TupleField(x, _)
+        | E::CosetToVecR(x)
+        | E::BandlimitedResample { field: x, .. }
+        | E::BandlimitedModulate { field: x, .. }
+        | E::BandlimitedSamples(x) => free(x),
         E::FourierEval { poly, arg, .. } | E::HausdorffFourierEval { poly, arg, .. } => {
             poly_uses(poly, target) || free(arg)
         }
@@ -104,6 +107,12 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         }
         | E::CosetIndex { table: a, index: b }
         | E::Binary(_, a, b)
+        | E::BandlimitedScale {
+            scalar: a,
+            field: b,
+        }
+        | E::BandlimitedAdd { lhs: a, rhs: b, .. }
+        | E::BandlimitedInner { lhs: a, rhs: b }
         | E::BandlimitedEval { field: a, point: b }
         | E::BandlimitedMulResample { lhs: a, rhs: b, .. } => free(a) || free(b),
         E::If {
@@ -117,6 +126,7 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         E::Index { table, index } => {
             free(table) || index.var_terms.iter().any(|(v, _)| v == target)
         }
+        E::LetParam { name, value, body } => free(value) || (name != target && free(body)),
         E::Let {
             name,
             ty,
@@ -169,6 +179,7 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         | E::ComplexLit(_)
         | E::BoolLit(_)
         | E::ParamRef(_)
+        | E::LatticeInvariant { .. }
         | E::LatticeDet(_) => false,
     }
 }
@@ -279,6 +290,13 @@ impl Normalizer<'_> {
             E::IntLit(_) | E::ParamRef(_) | E::LatticeCoord { .. } | E::Card(_) | E::PolyDim(_) => {
                 Ty::Int
             }
+            E::LatticeInvariant { op, .. } => {
+                if *op == LatticeInvariantOp::KissingNumber {
+                    Ty::Int
+                } else {
+                    Ty::Float
+                }
+            }
             E::FloatLit(_)
             | E::Vol(_)
             | E::HausdorffVol(_)
@@ -288,6 +306,7 @@ impl Normalizer<'_> {
             | E::CosetCharacter { .. }
             | E::FourierEval { .. }
             | E::HausdorffFourierEval { .. }
+            | E::BandlimitedInner { .. }
             | E::BandlimitedEval { .. }
             | E::Unary(U::ExpI | U::Conj | U::FloatToComplex, _) => Ty::Complex,
             E::BoolLit(_)
@@ -360,6 +379,11 @@ impl Normalizer<'_> {
                     space: l.space,
                     dim: l.lattice.dim(),
                 }
+            }
+            E::LetParam { name, body, .. } => {
+                let mut local = vars.clone();
+                local.insert(name.clone(), Ty::Int);
+                self.ty(body, &local)?
             }
             E::Let {
                 name, value, body, ..
@@ -444,6 +468,66 @@ impl Normalizer<'_> {
                 elem: elem_ty.clone(),
                 layout: layout.clone(),
             },
+            E::BandlimitedScale { field, .. } => ty(field)?,
+            E::BandlimitedAdd { lhs, rhs, .. } => {
+                let Ty::Bandlimited {
+                    poly: p,
+                    lattice,
+                    window: w1,
+                } = ty(lhs)?
+                else {
+                    return Err("expected field".into());
+                };
+                let Ty::Bandlimited {
+                    poly: q,
+                    window: w2,
+                    ..
+                } = ty(rhs)?
+                else {
+                    return Err("expected field".into());
+                };
+                Ty::Bandlimited {
+                    poly: if p == q {
+                        p
+                    } else {
+                        PolyExpr::Union(Box::new(p), Box::new(q))
+                    },
+                    lattice,
+                    window: if w1 == w2 {
+                        w1
+                    } else {
+                        PolyExpr::Intersect(Box::new(w1), Box::new(w2))
+                    },
+                }
+            }
+            E::BandlimitedResample { field, out_lattice } => {
+                let Ty::Bandlimited { poly, window, .. } = ty(field)? else {
+                    return Err("expected field".into());
+                };
+                Ty::Bandlimited {
+                    poly,
+                    lattice: *out_lattice,
+                    window,
+                }
+            }
+            E::BandlimitedModulate { field, shift } => {
+                let Ty::Bandlimited {
+                    poly,
+                    lattice,
+                    window,
+                } = ty(field)?
+                else {
+                    return Err("expected field".into());
+                };
+                Ty::Bandlimited {
+                    poly: PolyExpr::Translate {
+                        poly: Box::new(poly),
+                        shift: shift.clone(),
+                    },
+                    lattice,
+                    window,
+                }
+            }
             E::BandlimitedSamples(field) => {
                 let Ty::Bandlimited {
                     window, lattice, ..
@@ -931,6 +1015,51 @@ impl Normalizer<'_> {
 mod tests {
     use super::*;
     use poly_geom::{AmbientSpace, Lattice};
+
+    #[test]
+    fn hoists_field_inner_product_and_lattice_invariant_with_their_scalar_types() {
+        let mut program = Program::new();
+        let space = program.add_space("R", AmbientSpace::euclidean(1));
+        let lattice =
+            program.add_lattice("Z", space, Lattice::standard(AmbientSpace::euclidean(1)));
+        let field = Ty::Bandlimited {
+            poly: PolyExpr::Empty(space),
+            lattice,
+            window: PolyExpr::Universe(space),
+        };
+        let vars = HashMap::from([("f".into(), field)]);
+        let inner = Expr::new(E::BandlimitedInner {
+            lhs: Box::new(Expr::var("f")),
+            rhs: Box::new(Expr::var("f")),
+        });
+        let radius = Expr::new(E::LatticeInvariant {
+            op: LatticeInvariantOp::PackingRadius,
+            lattice,
+        });
+        let k = Expr::unary(
+            U::IntToFloat,
+            Expr::new(E::LatticeCoord {
+                var: "k".into(),
+                axis: 0,
+            }),
+        );
+        let body = mul(
+            inner.clone(),
+            Expr::unary(U::FloatToComplex, mul(k, radius.clone())),
+        );
+        let plan =
+            normalize_oscillatory(&program, "k", lattice, &body, Ty::Complex, &vars).unwrap();
+        assert_eq!(plan.hoisted.len(), 2);
+        for ((name, value, ty), (expected, expected_ty)) in plan
+            .hoisted
+            .iter()
+            .zip([(inner, Ty::Complex), (radius, Ty::Float)])
+        {
+            assert_eq!(value, &expected);
+            assert_eq!(ty, &expected_ty);
+            assert!(contains_free_var(&plan.terms[0].coeff, name));
+        }
+    }
 
     #[test]
     fn hoists_kernels_once_in_source_order_before_cosine_expansion() {
