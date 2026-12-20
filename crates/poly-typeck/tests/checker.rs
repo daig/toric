@@ -611,7 +611,13 @@ fn bandlimited_type_equality_under_fixed_parameter() {
     };
     let mut f = function(field(fixed.clone()), Expr::var("a"));
     f.param_constraints = vec![ParamConstraint::ge("N", 1), ParamConstraint::le("N", 1)];
-    f.args.push(ArgDecl::new("a", field(symbolic.clone())));
+    f.args.push(ArgDecl::new(
+        "a",
+        field(PolyExpr::DilateParam {
+            poly: Box::new(fixed.clone()),
+            param: "N".into(),
+        }),
+    ));
     f.geo_obligations.push(GeoPredicate::Tiles {
         poly: symbolic,
         lattice: LatticeId(0),
@@ -1421,7 +1427,7 @@ fn hfourier(poly: PolyExpr, arg: Expr) -> ExprKind {
 }
 
 #[test]
-fn intrinsic_fourier_requires_static_geometry() {
+fn intrinsic_fourier_scales_by_intrinsic_dimension() {
     let arg = Expr::new(ExprKind::VecLit {
         space: SpaceId(0),
         elements: vec![Expr::float(0.0); 3],
@@ -1435,13 +1441,34 @@ fn intrinsic_fourier_requires_static_geometry() {
     assert_eq!(out.fourier_kernels, 1);
     assert_eq!(out.compiled_fourier[0].intrinsic_dim(), 2);
     assert!((out.compiled_fourier[0].volume() - 3.0 * 3.0_f64.sqrt()).abs() < 1e-10);
-    let err = check(&geometry_program(
-        3,
-        Ty::Complex,
-        hfourier(dilated(perm3()), arg),
-    ))
-    .unwrap_err();
-    assert!(err[0].to_string().contains("hausdorff_fourier requires a non-parametric (Stage-0) polytope, found Stage-1 parameter `t`"));
+    let mut program = geometry_program(3, Ty::Complex, hfourier(dilated(perm3()), arg));
+    let result = check(&program).unwrap();
+    assert_eq!(result.fourier_kernels, 1);
+    let ExprKind::Let { body, .. } = &result.elaborated.functions[0].body.kind else {
+        panic!()
+    };
+    let ExprKind::Binary(BinaryOp::Mul, factor, kernel) = &body.kind else {
+        panic!()
+    };
+    let t = Expr::binary(
+        BinaryOp::Mul,
+        Expr::float(1.0),
+        Expr::unary(UnaryOp::IntToFloat, Expr::param("t")),
+    );
+    assert_eq!(
+        **factor,
+        Expr::unary(
+            UnaryOp::FloatToComplex,
+            Expr::binary(BinaryOp::Mul, t.clone(), t)
+        )
+    );
+    assert!(matches!(kernel.kind, ExprKind::HausdorffFourierEval { .. }));
+    program.functions[0].param_constraints.clear();
+    assert!(
+        check(&program).unwrap_err()[0]
+            .to_string()
+            .contains("positive")
+    );
 }
 
 #[test]
@@ -1817,4 +1844,395 @@ fn coset_vector_conversion_is_elaborated() {
         check(&p).unwrap().elaborated.functions[0].body.kind,
         ExprKind::Binary(BinaryOp::VecAdd, ..)
     ));
+}
+
+#[test]
+fn translated_fourier_binds_frequency_once_after_nested_kernel() {
+    let nested = Expr::new(ExprKind::FourierEval {
+        poly: triangle(),
+        arg: Box::new(Expr::var("__poly_xi_0")),
+        inverse: false,
+    });
+    let frequency = Expr::new(ExprKind::VecLit {
+        space: SpaceId(0),
+        elements: vec![Expr::unary(UnaryOp::Re, nested), Expr::float(0.0)],
+    });
+    for inverse in [false, true] {
+        let mut program = geometry_program(
+            2,
+            Ty::Complex,
+            ExprKind::FourierEval {
+                poly: PolyExpr::Translate {
+                    poly: Box::new(dilated(cube(2, 0))),
+                    shift: RatVec::from_ints(&[1, -1]),
+                },
+                arg: Box::new(frequency.clone()),
+                inverse,
+            },
+        );
+        program.functions[0].args.push(ArgDecl::new(
+            "__poly_xi_0",
+            Ty::VecR {
+                space: SpaceId(0),
+                dim: 2,
+            },
+        ));
+        let out = check(&program).unwrap();
+        assert_eq!(out.fourier_kernels, 2);
+        assert!((out.compiled_fourier[0].volume() - 0.5).abs() < 1e-10);
+        assert!((out.compiled_fourier[1].volume() - 1.0).abs() < 1e-10);
+        let ExprKind::Let {
+            name, value, body, ..
+        } = &out.elaborated.functions[0].body.kind
+        else {
+            panic!()
+        };
+        assert_ne!(name, "__poly_xi_0");
+        assert_eq!(**value, frequency);
+        let ExprKind::Binary(BinaryOp::Mul, phase, scaled) = &body.kind else {
+            panic!()
+        };
+        let tau = std::f64::consts::TAU;
+        let shift = Expr::new(ExprKind::VecLit {
+            space: SpaceId(0),
+            elements: vec![Expr::float(1.0), Expr::float(-1.0)],
+        });
+        assert_eq!(
+            **phase,
+            Expr::unary(
+                UnaryOp::ExpI,
+                Expr::binary(
+                    BinaryOp::Mul,
+                    Expr::float(if inverse { tau } else { -tau }),
+                    Expr::binary(BinaryOp::Dot, shift, Expr::var(name))
+                )
+            )
+        );
+        let ExprKind::Binary(BinaryOp::Mul, _, kernel) = &scaled.kind else {
+            panic!()
+        };
+        let ExprKind::FourierEval {
+            poly,
+            arg,
+            inverse: sign,
+        } = &kernel.kind
+        else {
+            panic!()
+        };
+        assert_eq!(*sign, inverse);
+        assert!(!poly.mentions_param("t"));
+        assert!(matches!(arg.kind, ExprKind::Binary(BinaryOp::VecScale, ..)));
+        check(&out.elaborated).unwrap();
+        program.functions[0].param_constraints.clear();
+        assert!(
+            check(&program).unwrap_err()[0]
+                .to_string()
+                .contains("positive")
+        );
+    }
+}
+
+fn unpack(name: &str, body: Expr) -> Expr {
+    Expr::new(ExprKind::LetParam {
+        name: name.into(),
+        value: Box::new(Expr::int(1)),
+        body: Box::new(body),
+    })
+}
+
+#[test]
+fn scoped_calls_require_the_correct_branch() {
+    let mut program = Program::new();
+    let mut needs = function(Ty::Int, Expr::param("N"));
+    needs.name = "needs_two".into();
+    needs.param_constraints = vec![ParamConstraint::ge("N", 2)];
+    program.add_function(needs);
+    let call = Expr::new(ExprKind::Call {
+        func: "needs_two".into(),
+        param_args: vec![ParamAff::var("n")],
+        args: vec![],
+    });
+    program.add_function(function(Ty::Int, unpack("n", call.clone())));
+    assert!(check(&program).is_err());
+    for op in [BinaryOp::Ge, BinaryOp::Lt] {
+        let (yes, no) = if op == BinaryOp::Ge {
+            (call.clone(), Expr::int(0))
+        } else {
+            (Expr::int(0), call.clone())
+        };
+        program.functions[1].body = unpack(
+            "n",
+            Expr::new(ExprKind::If {
+                cond: Box::new(Expr::binary(op, Expr::param("n"), Expr::int(2))),
+                then_br: Box::new(yes),
+                else_br: Box::new(no),
+            }),
+        );
+        check(&program).unwrap();
+    }
+    program.functions[1].body = unpack("N", Expr::int(0));
+    assert!(
+        check(&program).unwrap_err()[0]
+            .to_string()
+            .contains("cannot shadow")
+    );
+}
+
+#[test]
+fn scoped_table_cannot_escape() {
+    let (mut program, all, ..) = grid();
+    let dom = DomExpr::PolyAtLattice {
+        poly: PolyExpr::ParamBox {
+            space: SpaceId(0),
+            bounds: vec![(ParamAff::constant(0), ParamAff::var("n")); 2],
+            half_open: true,
+        },
+        lattice: LatticeId(0),
+    };
+    program.add_function(function(
+        table(all),
+        unpack(
+            "n",
+            Expr::new(ExprKind::TableFor {
+                var: "i".into(),
+                dom,
+                body: Box::new(Expr::int(1)),
+                layout: LayoutHint::Affine,
+            }),
+        ),
+    ));
+    assert!(
+        check(&program).unwrap_err()[0]
+            .to_string()
+            .contains("cannot escape")
+    );
+}
+
+#[test]
+fn partial_and_euclidean_guards() {
+    use poly_typeck::{build_param_context, extend_param_context, refine_param_condition};
+    let ctx = isl::Context::new();
+    let parent = build_param_context(&ctx, &["N".into()], &[ParamConstraint::ge("N", 3)]).unwrap();
+    assert!(extend_param_context(&parent, "").is_err());
+    assert!(extend_param_context(&parent, "N").is_err());
+    let context = extend_param_context(&parent, "n").unwrap();
+    let expected = |pred: &str| {
+        ctx.read_set(&format!("[N,n] -> {{ [] : N >= 3 and {pred} }}"))
+            .unwrap()
+    };
+    let refine =
+        |cond| refine_param_condition(&ctx, &["N".into(), "n".into()], &context, &cond).unwrap();
+    let ge = Expr::binary(BinaryOp::Ge, Expr::param("n"), Expr::int(2));
+    let partial = Expr::binary(BinaryOp::And, ge.clone(), Expr::var("flag"));
+    let (yes, no) = refine(partial.clone());
+    assert!(yes.is_equal(expected("n >= 2")).unwrap());
+    assert!(no.is_equal(&context).unwrap());
+    for guard in [
+        Expr::unary(UnaryOp::Not, partial),
+        Expr::binary(BinaryOp::Or, ge, Expr::var("flag")),
+    ] {
+        let (yes, no) = refine(guard);
+        assert!(yes.is_equal(&context).unwrap() && no.is_equal(&context).unwrap());
+    }
+    let divisor = Expr::binary(BinaryOp::Sub, Expr::int(1), Expr::int(4));
+    let test = |op| {
+        Expr::binary(
+            BinaryOp::Eq,
+            Expr::binary(op, Expr::param("n"), divisor.clone()),
+            Expr::int(1),
+        )
+    };
+    let (yes, no) = refine(Expr::binary(
+        BinaryOp::And,
+        test(BinaryOp::Div),
+        test(BinaryOp::Mod),
+    ));
+    assert!(yes.is_equal(expected("n = -2")).unwrap());
+    assert!(no.is_equal(context.subtract(&yes).unwrap()).unwrap());
+}
+
+fn sampled_field() -> (Program, Ty, LatticeId) {
+    let mut program = Program::new();
+    let space = program.add_space("R", AmbientSpace::euclidean(1));
+    let z = Lattice::standard(AmbientSpace::euclidean(1));
+    let fine = program.add_lattice("fine", space, z.scale(&Rat::new(1, 2)).unwrap());
+    let lattice = program.add_lattice("Z", space, z);
+    let field = Ty::Bandlimited {
+        poly: PolyExpr::BoxClosed {
+            space,
+            bounds: vec![(Rat::new(-1, 2), Rat::new(1, 2))],
+        },
+        lattice,
+        window: cube(1, -1),
+    };
+    (program, field, fine)
+}
+
+#[test]
+fn cross_band_packing_requires_finer_sampling() {
+    let (mut program, field, fine) = sampled_field();
+    let mut f = function(Ty::Complex, Expr::int(0));
+    f.args.push(ArgDecl::new("signal", field));
+    program.add_function(f);
+    for inner in [false, true] {
+        for resample in [false, true] {
+            let sample = |field: Expr| {
+                if resample {
+                    Expr::new(ExprKind::BandlimitedResample {
+                        field: Box::new(field),
+                        out_lattice: fine,
+                    })
+                } else {
+                    field
+                }
+            };
+            let lhs = sample(Expr::var("signal"));
+            let rhs = sample(Expr::new(ExprKind::BandlimitedModulate {
+                field: Box::new(Expr::var("signal")),
+                shift: RatVec::from_ints(&[1]),
+            }));
+            let f = &mut program.functions[0];
+            f.body = if inner {
+                f.ret_ty = Ty::Complex;
+                Expr::new(ExprKind::BandlimitedInner {
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                })
+            } else {
+                f.ret_ty = Ty::Float;
+                Expr::unary(UnaryOp::Norm, Expr::binary(BinaryOp::Add, lhs, rhs))
+            };
+            if resample {
+                let result = check(&program).unwrap();
+                check(&result.elaborated).unwrap();
+            } else {
+                assert!(matches!(
+                    check(&program).unwrap_err()[0].kind,
+                    TypeErrorKind::PackingFailed { .. }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn field_arithmetic_elaborates_and_rechecks() {
+    let (mut program, field, _) = sampled_field();
+    let signal = || Expr::var("signal");
+    let mut f = function(field.clone(), signal());
+    f.args.push(ArgDecl::new("signal", field));
+    program.add_function(f);
+    for body in [
+        Expr::unary(UnaryOp::Neg, signal()),
+        Expr::binary(BinaryOp::Mul, Expr::int(3), signal()),
+        Expr::binary(BinaryOp::Mul, signal(), Expr::float(0.5)),
+        Expr::binary(BinaryOp::Div, signal(), Expr::int(2)),
+        Expr::binary(BinaryOp::Sub, signal(), signal()),
+    ] {
+        program.functions[0].body = body;
+        let out = check(&program).unwrap();
+        assert!(matches!(
+            out.elaborated.functions[0].body.kind,
+            ExprKind::BandlimitedScale { .. } | ExprKind::BandlimitedAdd { subtract: true, .. }
+        ));
+        check(&out.elaborated).unwrap();
+    }
+}
+
+#[test]
+fn invariant_types() {
+    use LatticeInvariantOp as I;
+    let (mut program, ..) = grid();
+    for op in [
+        I::KissingNumber,
+        I::Lambda1,
+        I::PackingRadius,
+        I::PackingDensity,
+        I::MinNormSq,
+    ] {
+        let ty = if op == I::KissingNumber {
+            Ty::Int
+        } else {
+            Ty::Float
+        };
+        let mut f = function(
+            ty,
+            Expr::new(ExprKind::LatticeInvariant {
+                op,
+                lattice: LatticeId(0),
+            }),
+        );
+        f.name = format!("{op:?}");
+        program.add_function(f);
+    }
+    check(&program).unwrap();
+}
+
+#[test]
+fn signed_similarity_and_zero_scale() {
+    use poly_typeck::{build_param_context, resolve_similarity_expr};
+    let ctx = isl::Context::new();
+    let mut program = Program::new();
+    program.add_space("E", AmbientSpace::euclidean(2));
+    let names = ["t".to_owned()];
+    let context = build_param_context(&ctx, &names, &[ParamConstraint::ge("t", 1)]).unwrap();
+    let resolve = |factor| {
+        resolve_similarity_expr(
+            &ctx,
+            &program,
+            &PolyExpr::Scale {
+                factor,
+                poly: Box::new(PolyExpr::Translate {
+                    poly: Box::new(dilated(triangle())),
+                    shift: RatVec::from_ints(&[3, 1]),
+                }),
+            },
+            &names,
+            &context,
+            "fourier",
+        )
+        .unwrap()
+    };
+    let negative = resolve(Rat::from(-2));
+    let scale = Expr::binary(
+        BinaryOp::Mul,
+        Expr::float(1.0),
+        Expr::unary(UnaryOp::IntToFloat, Expr::param("t")),
+    );
+    assert_eq!(
+        negative.signed_scale,
+        Expr::binary(BinaryOp::Mul, scale.clone(), Expr::float(-2.0))
+    );
+    assert_eq!(
+        negative.abs_scale,
+        Expr::binary(BinaryOp::Mul, scale, Expr::float(2.0))
+    );
+    assert_eq!(
+        negative.shift.unwrap()[0],
+        Expr::binary(BinaryOp::Mul, Expr::float(3.0), Expr::float(-2.0))
+    );
+    let zero = resolve(Rat::zero());
+    assert!(zero.shift.is_none());
+    assert_eq!(zero.base.intrinsic_dim().unwrap(), 0);
+    assert_eq!(zero.signed_scale, Expr::float(1.0));
+}
+
+#[test]
+fn empty_hausdorff_preserves_argument_without_kernel() {
+    let arg = Expr::new(ExprKind::VecLit {
+        space: SpaceId(0),
+        elements: vec![Expr::float(0.0); 2],
+    });
+    let program = geometry_program(
+        2,
+        Ty::Complex,
+        hfourier(dilated(PolyExpr::Empty(SpaceId(0))), arg.clone()),
+    );
+    let result = check(&program).unwrap();
+    assert_eq!(result.fourier_kernels, 0);
+    let ExprKind::Let { value, body, .. } = &result.elaborated.functions[0].body.kind else {
+        panic!()
+    };
+    assert_eq!(**value, arg);
+    assert_eq!(**body, Expr::complex(poly_geom::Complex::ZERO));
 }

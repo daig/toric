@@ -233,6 +233,7 @@ struct Rec {
 }
 struct Checker<'a, 'b> {
     r: Resolver<'a>,
+    next_xi: usize,
     vars: HashMap<String, Ty>,
     indices: Vec<(String, Dom)>,
     rec: Vec<Rec>,
@@ -244,6 +245,7 @@ impl<'a, 'b> Checker<'a, 'b> {
     fn new(r: Resolver<'a>, out: &'b mut CheckedProgram) -> Self {
         Self {
             r,
+            next_xi: 0,
             vars: HashMap::new(),
             indices: Vec::new(),
             rec: Vec::new(),
@@ -412,7 +414,7 @@ impl Checker<'_, '_> {
             let parameters = difference
                 .apply_linear(&RatMat::zeros(0, lhs.dim()))?
                 .intersect_integer_lattice()?
-                .intersect_params(self.r.context)?;
+                .intersect_params(&self.r.context)?;
             if !parameters.is_empty()? {
                 return Ok(false);
             }
@@ -568,11 +570,11 @@ impl Checker<'_, '_> {
         let origin = self
             .r
             .ctx
-            .read_set(&format!("{}{{ [{zero}] }}", prefix(self.r.names)))?;
+            .read_set(&format!("{}{{ [{zero}] }}", prefix(&self.r.names)))?;
         let overlapping = differences
             .raw_coords()
             .clone()
-            .intersect_params(self.r.context)?
+            .intersect_params(&self.r.context)?
             .subtract(origin)?;
         let Some(point) = overlapping.sample_point()? else {
             return Ok(());
@@ -608,6 +610,7 @@ impl Checker<'_, '_> {
                 lattice,
                 window,
             } => {
+                self.r.similarity_with_shift("Bandlimited", poly)?;
                 self.prove_packing(poly, &self.r.lattice(*lattice)?.dual()?)?;
                 self.r.poly(window)?;
             }
@@ -756,8 +759,8 @@ impl Checker<'_, '_> {
         {
             return Err(invalid("affine map dimension mismatch"));
         }
-        let xs = math_names("tcx", n, self.r.names);
-        let ys = math_names("tcy", m.rows(), self.r.names);
+        let xs = math_names("tcx", n, &self.r.names);
+        let ys = math_names("tcy", m.rows(), &self.r.names);
         let mut equations = Vec::new();
         for i in 0..m.rows() {
             let mut coefficients = vec![offset[i].clone()];
@@ -765,7 +768,7 @@ impl Checker<'_, '_> {
             coefficients.extend(params.row(i).into_vec());
             let (ints, den) = RatVec::new(coefficients).clear_denominators();
             let mut rhs = ints[0].to_string();
-            for (v, c) in xs.iter().chain(self.r.names).zip(&ints[1..]) {
+            for (v, c) in xs.iter().chain(&self.r.names).zip(&ints[1..]) {
                 write!(rhs, " + {c} * {v}").unwrap();
             }
             equations.push(format!("{den} * {} = {rhs}", ys[i]));
@@ -780,7 +783,7 @@ impl Checker<'_, '_> {
             .ctx
             .read_map(&format!(
                 "{}{{ [{}] -> [{}] {guard} }}",
-                prefix(self.r.names),
+                prefix(&self.r.names),
                 xs.join(","),
                 ys.join(",")
             ))?
@@ -878,7 +881,7 @@ impl Checker<'_, '_> {
         if !missing.is_empty()? {
             return Err(index_failure(
                 &missing,
-                self.r.names,
+                &self.r.names,
                 "index does not lie on target lattice",
             )?);
         }
@@ -886,7 +889,7 @@ impl Checker<'_, '_> {
         if !outside.is_empty()? {
             return Err(index_failure(
                 &outside,
-                self.r.names,
+                &self.r.names,
                 "index outside table domain",
             )?);
         }
@@ -932,21 +935,7 @@ impl Checker<'_, '_> {
     // Keep recursive arithmetic trees off the larger geometry inference frame.
     fn infer(&mut self, expression: &mut Expr) -> Result<Ty> {
         Ok(match &mut expression.kind {
-            ExprKind::Unary(op, x) => {
-                let t = self.expr(x)?;
-                match op {
-                    UnaryOp::Neg if numeric(&t) || matches!(t, Ty::Coset(_) | Ty::VecR { .. }) => t,
-                    UnaryOp::Not if t == Ty::Bool => Ty::Bool,
-                    UnaryOp::Conj if t == Ty::Complex => Ty::Complex,
-                    UnaryOp::Re | UnaryOp::Im if t == Ty::Complex => Ty::Float,
-                    UnaryOp::Norm if matches!(t, Ty::Complex | Ty::VecR { .. }) => Ty::Float,
-                    UnaryOp::Exp if matches!(t, Ty::Float | Ty::Complex) => t,
-                    UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Sqrt if t == Ty::Float => Ty::Float,
-                    UnaryOp::ExpI | UnaryOp::FloatToComplex if t == Ty::Float => Ty::Complex,
-                    UnaryOp::IntToFloat if t == Ty::Int => Ty::Float,
-                    _ => return Err(invalid(format!("invalid {op:?} operand {t}"))),
-                }
-            }
+            ExprKind::Unary(_, _) => return self.unary(expression),
             ExprKind::Binary(op, a, b) => {
                 let kernels = self.out.compiled_fourier.len();
                 let sums = self.out.closed_sums.len();
@@ -956,6 +945,17 @@ impl Checker<'_, '_> {
                 let left_sums = self.out.closed_sums.len() - sums;
                 let left_recs = self.out.rec_schedules.len() - recs;
                 let y = self.expr(b)?;
+                let mut rotate = || {
+                    self.out.compiled_fourier[kernels..].rotate_left(left_kernels);
+                    self.out.closed_sums[sums..].rotate_left(left_sums);
+                    self.out.rec_schedules[recs..].rotate_left(left_recs);
+                };
+                if matches!(x, Ty::Bandlimited { .. }) || matches!(y, Ty::Bandlimited { .. }) {
+                    if matches!(op, BinaryOp::Mul | BinaryOp::Div) && numeric(&y) {
+                        rotate();
+                    }
+                    return self.field_operator(expression, x, y);
+                }
                 match op {
                     BinaryOp::Add | BinaryOp::Sub if matches!(x, Ty::Coset(_)) => {
                         self.equal(&x, &y)?;
@@ -1002,9 +1002,7 @@ impl Checker<'_, '_> {
                         promote(b, &y, &Ty::Float);
                         std::mem::swap(a, b);
                         // The backend visits the elaborated scalar first.
-                        self.out.compiled_fourier[kernels..].rotate_left(left_kernels);
-                        self.out.closed_sums[sums..].rotate_left(left_sums);
-                        self.out.rec_schedules[recs..].rotate_left(left_recs);
+                        rotate();
                         *op = BinaryOp::VecScale;
                         x
                     }
@@ -1017,7 +1015,7 @@ impl Checker<'_, '_> {
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
     fn infer_non_operator(&mut self, e: &mut Expr) -> Result<Ty> {
         let span = e.span;
-        let hausdorff = matches!(e.kind, ExprKind::HausdorffFourierEval { .. });
+        let inner = matches!(e.kind, ExprKind::BandlimitedInner { .. });
         let closed = matches!(e.kind, ExprKind::ClosedSum { .. });
         Ok(match &mut e.kind {
             ExprKind::IntLit(_) => Ty::Int,
@@ -1206,6 +1204,34 @@ impl Checker<'_, '_> {
                 }
                 result?
             }
+            ExprKind::LetParam { name, value, body } => {
+                let vt = self.expr(value)?;
+                self.equal(&Ty::Int, &vt)?;
+                if self.r.names.contains(name) {
+                    return Err(invalid(format!(
+                        "cannot shadow active Stage-1 parameter `{name}`"
+                    )));
+                }
+                let context = crate::extend_param_context(&self.r.context, name)?;
+                let mut names = self.r.names.clone();
+                names.push(name.clone());
+                let old = self.vars.remove(name);
+                let index = self.index_bindings.remove(name);
+                let rec = self.rec_bindings.remove(name);
+                let result = self.scoped(names, context, body);
+                restore_binding(&mut self.index_bindings, name, index);
+                restore_binding(&mut self.rec_bindings, name, rec);
+                if let Some(t) = old {
+                    self.vars.insert(name.clone(), t);
+                }
+                let ty = result?;
+                if ty.mentions_param(name) {
+                    return Err(invalid(format!(
+                        "unpacked Stage-1 parameter `{name}` cannot escape in result type `{ty}`"
+                    )));
+                }
+                ty
+            }
             ExprKind::If {
                 cond,
                 then_br,
@@ -1213,8 +1239,14 @@ impl Checker<'_, '_> {
             } => {
                 let c = self.expr(cond)?;
                 self.equal(&Ty::Bool, &c)?;
-                let t = self.expr(then_br)?;
-                let f = self.expr(else_br)?;
+                let (yes, no) = crate::refine_param_condition(
+                    self.r.ctx,
+                    &self.r.names,
+                    &self.r.context,
+                    cond,
+                )?;
+                let t = self.scoped(self.r.names.clone(), yes, then_br)?;
+                let f = self.scoped(self.r.names.clone(), no, else_br)?;
                 self.equal(&t, &f)?;
                 t
             }
@@ -1423,23 +1455,67 @@ impl Checker<'_, '_> {
                 *e = sum;
                 ty
             }
-            ExprKind::FourierEval { poly, arg, .. }
-            | ExprKind::HausdorffFourierEval { poly, arg, .. } => {
-                let op = if hausdorff {
-                    "hausdorff_fourier"
+            ExprKind::FourierEval { .. } | ExprKind::HausdorffFourierEval { .. } => {
+                return self.fourier(e);
+            }
+            ExprKind::LatticeInvariant { op, lattice } => {
+                if self.r.lattice(*lattice)?.dim() == 0 {
+                    return Err(invalid("lattice invariants require positive dimension"));
+                }
+                if *op == poly_ir::LatticeInvariantOp::KissingNumber {
+                    Ty::Int
                 } else {
-                    "fourier"
+                    Ty::Float
+                }
+            }
+            ExprKind::BandlimitedScale { scalar, field } => {
+                let s = self.expr(scalar)?;
+                if !numeric(&s) {
+                    return Err(invalid("expected numeric scalar"));
+                }
+                promote(scalar, &s, &Ty::Complex);
+                let f = self.expr(field)?;
+                if !matches!(f, Ty::Bandlimited { .. }) {
+                    return Err(invalid("expected bandlimited field"));
+                }
+                f
+            }
+            ExprKind::BandlimitedAdd { lhs, rhs, .. } | ExprKind::BandlimitedInner { lhs, rhs } => {
+                let x = self.expr(lhs)?;
+                let y = self.expr(rhs)?;
+                self.check_bandlimited_pair(&x, &y, inner)?
+            }
+            ExprKind::BandlimitedResample { field, out_lattice } => {
+                let Ty::Bandlimited { poly, window, .. } = self.expr(field)? else {
+                    return Err(invalid("expected bandlimited field"));
                 };
-                let p = self.static_poly_for(op, poly)?;
-                let t = self.expr(arg)?;
-                self.vector(&t, p.space())?;
-                self.out.compiled_fourier.push(if hausdorff {
-                    poly_geom::PolyFourier::compile_hausdorff(&p)?
-                } else {
-                    poly_geom::PolyFourier::compile(&p)?
-                });
-                self.out.fourier_kernels += 1;
-                Ty::Complex
+                self.prove_packing(&poly, &self.r.lattice(*out_lattice)?.dual()?)?;
+                Ty::Bandlimited {
+                    poly,
+                    lattice: *out_lattice,
+                    window,
+                }
+            }
+            ExprKind::BandlimitedModulate { field, shift } => {
+                let Ty::Bandlimited {
+                    poly,
+                    lattice,
+                    window,
+                } = self.expr(field)?
+                else {
+                    return Err(invalid("expected bandlimited field"));
+                };
+                if shift.len() != self.r.lattice(lattice)?.dim() {
+                    return Err(invalid("modulation frequency vector dimension mismatch"));
+                }
+                Ty::Bandlimited {
+                    poly: PolyExpr::Translate {
+                        poly: Box::new(poly),
+                        shift: shift.clone(),
+                    },
+                    lattice,
+                    window,
+                }
             }
             ExprKind::BandlimitedMake {
                 poly,
@@ -1447,6 +1523,7 @@ impl Checker<'_, '_> {
                 window,
                 samples,
             } => {
+                self.r.similarity_with_shift("Bandlimited", poly)?;
                 self.prove_packing(poly, &self.r.lattice(*lattice)?.dual()?)?;
                 let expected = table(
                     &DomExpr::PolyAtLattice {
@@ -1551,11 +1628,11 @@ impl Checker<'_, '_> {
             }
             .into()
         };
-        let xs = math_names("a", d.dim(), self.r.names);
-        let ys = math_names("b", d.dim(), self.r.names);
+        let xs = math_names("a", d.dim(), &self.r.names);
+        let ys = math_names("b", d.dim(), &self.r.names);
         let mut dep = self.r.ctx.read_map(&format!(
             "{}{{ [{}] -> [{}] : 1 = 0 }}",
-            prefix(self.r.names),
+            prefix(&self.r.names),
             xs.join(","),
             ys.join(",")
         ))?;
@@ -1619,8 +1696,8 @@ impl Checker<'_, '_> {
     }
     fn strict(&self, dep: &Map, s: &Map) -> Result<bool> {
         let n = s.clone().range()?.set_space().n_set();
-        let a = math_names("sa", n, self.r.names);
-        let b = math_names("sb", n, self.r.names);
+        let a = math_names("sa", n, &self.r.names);
+        let b = math_names("sb", n, &self.r.names);
         let clauses = (0..n)
             .map(|i| {
                 let mut eq = (0..i)
@@ -1635,7 +1712,7 @@ impl Checker<'_, '_> {
         }
         let lt = self.r.ctx.read_map(&format!(
             "{}{{ [{}] -> [{}] : {} }}",
-            prefix(self.r.names),
+            prefix(&self.r.names),
             a.join(","),
             b.join(","),
             clauses.join(" or ")
@@ -1692,7 +1769,7 @@ impl Checker<'_, '_> {
         let mut coefficients = Vec::new();
         self.collect_coefficients(e, &mut coefficients);
         coefficients.retain(|name| name != var);
-        let mut names = self.r.names.to_vec();
+        let mut names = self.r.names.clone();
         let mut scalar_parameters = Vec::new();
         for (i, coefficient) in coefficients.iter().enumerate() {
             let mut name = format!("poly_scalar_{i}");
@@ -1821,5 +1898,266 @@ fn contains_oscillatory_ops(e: &Expr) -> bool {
         ExprKind::Unary(_, x) => contains_oscillatory_ops(x),
         ExprKind::Binary(_, a, b) => contains_oscillatory_ops(a) || contains_oscillatory_ops(b),
         _ => false,
+    }
+}
+
+fn take_expr(e: &mut Expr) -> Box<Expr> {
+    Box::new(std::mem::replace(e, Expr::int(0)))
+}
+
+impl Checker<'_, '_> {
+    fn scoped(&mut self, names: Vec<String>, context: Set, body: &mut Expr) -> Result<Ty> {
+        let mut indices = Vec::with_capacity(self.indices.len());
+        for (var, d) in &self.indices {
+            let coords = d
+                .raw_coords()
+                .clone()
+                .align_params(context.space())
+                .intersect_params(&context)?;
+            indices.push((
+                var.clone(),
+                Dom::from_lattice_coords(d.lattice().clone(), names.clone(), coords)?,
+            ));
+        }
+        let resolver = self.r.with_scope(names, context);
+        let parent = std::mem::replace(&mut self.r, resolver);
+        let old = std::mem::replace(&mut self.indices, indices);
+        let result = self.expr(body);
+        self.indices = old;
+        self.r = parent;
+        result
+    }
+
+    fn check_bandlimited_pair(&self, x: &Ty, y: &Ty, inner: bool) -> Result<Ty> {
+        let (
+            Ty::Bandlimited {
+                poly: p,
+                lattice: l1,
+                window: w1,
+            },
+            Ty::Bandlimited {
+                poly: q,
+                lattice: l2,
+                window: w2,
+            },
+        ) = (x, y)
+        else {
+            return Err(invalid("expected bandlimited field"));
+        };
+        let lattice = self.r.lattice(*l1)?;
+        if lattice != self.r.lattice(*l2)? {
+            let op = if inner { "inner product" } else { "addition" };
+            return Err(invalid(format!(
+                "Bandlimited {op} requires matching sampling lattices; use .resample(...) first"
+            )));
+        }
+        let poly = if self.poly_equal(p, q)? {
+            p.clone()
+        } else {
+            PolyExpr::Union(Box::new(p.clone()), Box::new(q.clone()))
+        };
+        self.prove_packing(&poly, &lattice.dual()?)?;
+        if inner {
+            return Ok(Ty::Complex);
+        }
+        let window = if self.poly_equal(w1, w2)? {
+            w1.clone()
+        } else {
+            PolyExpr::Intersect(Box::new(w1.clone()), Box::new(w2.clone()))
+        };
+        Ok(Ty::Bandlimited {
+            poly,
+            lattice: *l1,
+            window,
+        })
+    }
+
+    fn compile_kernel(&mut self, p: &poly_geom::NncPoly, hausdorff: bool) -> Result<()> {
+        self.out.compiled_fourier.push(if hausdorff {
+            poly_geom::PolyFourier::compile_hausdorff(p)?
+        } else {
+            poly_geom::PolyFourier::compile(p)?
+        });
+        self.out.fourier_kernels += 1;
+        Ok(())
+    }
+
+    fn fourier(&mut self, e: &mut Expr) -> Result<Ty> {
+        use ExprKind as E;
+        let span = e.span;
+        let hausdorff = matches!(e.kind, E::HausdorffFourierEval { .. });
+        let (E::FourierEval { poly, arg, inverse }
+        | E::HausdorffFourierEval { poly, arg, inverse }) = &mut e.kind
+        else {
+            unreachable!()
+        };
+        if let Ok(p) = self.r.constant_poly(poly) {
+            let t = self.expr(arg)?;
+            self.vector(&t, p.space())?;
+            self.compile_kernel(&p, hausdorff)?;
+            return Ok(Ty::Complex);
+        }
+        let op = if hausdorff {
+            "hausdorff_fourier"
+        } else {
+            "fourier"
+        };
+        let sim = self.r.similarity_with_shift(op, poly)?;
+        let ty = self.expr(arg)?;
+        self.vector(&ty, sim.base.space())?;
+        let Ty::VecR { space, dim } = ty else {
+            unreachable!()
+        };
+        let name = loop {
+            let candidate = format!("__poly_xi_{}", self.next_xi);
+            self.next_xi += 1;
+            if !self.vars.contains_key(&candidate) && !self.r.names.contains(&candidate) {
+                break candidate;
+            }
+        };
+        let m = if hausdorff {
+            usize::try_from(sim.base.intrinsic_dim()?).ok()
+        } else {
+            Some(dim)
+        };
+        let at = |kind| Expr::with_span(kind, span);
+        let binary = |op, a, b| at(E::Binary(op, Box::new(a), Box::new(b)));
+        let xi = || at(E::Var(name.clone()));
+        let body = if let Some(power) = m {
+            self.compile_kernel(&sim.base, hausdorff)?;
+            let arg = Box::new(binary(BinaryOp::VecScale, sim.signed_scale, xi()));
+            let poly = sim.base_expr;
+            let inverse = *inverse;
+            let mut current = at(if hausdorff {
+                E::HausdorffFourierEval { poly, arg, inverse }
+            } else {
+                E::FourierEval { poly, arg, inverse }
+            });
+            if power > 0 {
+                let mut scale = sim.abs_scale.clone();
+                for _ in 1..power {
+                    scale = binary(BinaryOp::Mul, scale, sim.abs_scale.clone());
+                }
+                current = binary(
+                    BinaryOp::Mul,
+                    at(E::Unary(UnaryOp::FloatToComplex, Box::new(scale))),
+                    current,
+                );
+            }
+            if let Some(elements) = sim.shift {
+                let dot = binary(BinaryOp::Dot, at(E::VecLit { space, elements }), xi());
+                let tau = std::f64::consts::TAU;
+                let phase = binary(
+                    BinaryOp::Mul,
+                    at(E::FloatLit(if inverse { tau } else { -tau })),
+                    dot,
+                );
+                current = binary(
+                    BinaryOp::Mul,
+                    at(E::Unary(UnaryOp::ExpI, Box::new(phase))),
+                    current,
+                );
+            }
+            current
+        } else {
+            at(E::ComplexLit(poly_geom::Complex::ZERO))
+        };
+        *e = at(E::Let {
+            name,
+            ty: Some(ty),
+            value: take_expr(arg),
+            body: Box::new(body),
+        });
+        Ok(Ty::Complex)
+    }
+
+    fn field_operator(&self, expression: &mut Expr, x: Ty, y: Ty) -> Result<Ty> {
+        let span = expression.span;
+        let ExprKind::Binary(op, a, b) = &mut expression.kind else {
+            unreachable!()
+        };
+        Ok(match op {
+            BinaryOp::Add | BinaryOp::Sub if matches!(x, Ty::Bandlimited { .. }) => {
+                let result = self.check_bandlimited_pair(&x, &y, false)?;
+                *expression = Expr::with_span(
+                    ExprKind::BandlimitedAdd {
+                        lhs: take_expr(a),
+                        rhs: take_expr(b),
+                        subtract: *op == BinaryOp::Sub,
+                    },
+                    span,
+                );
+                result
+            }
+            BinaryOp::Mul if numeric(&x) && matches!(y, Ty::Bandlimited { .. }) => {
+                promote(a, &x, &Ty::Complex);
+                *expression = Expr::with_span(
+                    ExprKind::BandlimitedScale {
+                        scalar: take_expr(a),
+                        field: take_expr(b),
+                    },
+                    span,
+                );
+                y
+            }
+            BinaryOp::Mul | BinaryOp::Div if numeric(&y) && matches!(x, Ty::Bandlimited { .. }) => {
+                promote(b, &y, &Ty::Complex);
+
+                let mut scalar = take_expr(b);
+                if *op == BinaryOp::Div {
+                    scalar = Box::new(Expr::with_span(
+                        ExprKind::Binary(
+                            BinaryOp::Div,
+                            Box::new(Expr::complex(poly_geom::Complex::ONE)),
+                            scalar,
+                        ),
+                        span,
+                    ));
+                }
+                *expression = Expr::with_span(
+                    ExprKind::BandlimitedScale {
+                        scalar,
+                        field: take_expr(a),
+                    },
+                    span,
+                );
+                x
+            }
+            _ => return Err(invalid(format!("invalid {op:?} operands {x}, {y}"))),
+        })
+    }
+
+    fn unary(&mut self, expression: &mut Expr) -> Result<Ty> {
+        let span = expression.span;
+        let ExprKind::Unary(op, x) = &mut expression.kind else {
+            unreachable!()
+        };
+        let t = self.expr(x)?;
+        Ok(match op {
+            UnaryOp::Neg if matches!(t, Ty::Bandlimited { .. }) => {
+                *expression = Expr::with_span(
+                    ExprKind::BandlimitedScale {
+                        scalar: Box::new(Expr::complex(poly_geom::Complex::from_real(-1.0))),
+                        field: take_expr(x),
+                    },
+                    span,
+                );
+                t
+            }
+            UnaryOp::Neg if numeric(&t) || matches!(t, Ty::Coset(_) | Ty::VecR { .. }) => t,
+            UnaryOp::Not if t == Ty::Bool => Ty::Bool,
+            UnaryOp::Conj if t == Ty::Complex => Ty::Complex,
+            UnaryOp::Re | UnaryOp::Im if t == Ty::Complex => Ty::Float,
+            UnaryOp::Norm
+                if matches!(t, Ty::Complex | Ty::VecR { .. } | Ty::Bandlimited { .. }) =>
+            {
+                Ty::Float
+            }
+            UnaryOp::Exp if matches!(t, Ty::Float | Ty::Complex) => t,
+            UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Sqrt if t == Ty::Float => Ty::Float,
+            UnaryOp::ExpI | UnaryOp::FloatToComplex if t == Ty::Float => Ty::Complex,
+            UnaryOp::IntToFloat if t == Ty::Int => Ty::Float,
+            _ => return Err(invalid(format!("invalid {op:?} operand {t}"))),
+        })
     }
 }

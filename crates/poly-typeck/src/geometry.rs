@@ -1,11 +1,12 @@
 use crate::{Result, TypeErrorKind};
+use isl::{Aff, LocalSpace, Set, SetDim};
 use poly_geom::{
     AmbientSpace, ConstraintRel, CosetGroup, Dom, Lattice, NncPoly, ParamHalfSpace, PresburgerExpr,
     PresburgerPred, Rat, RatVec,
 };
 use poly_ir::{
-    BinaryOp, CosetId, DomExpr, DomId, Expr, GeoPredicate, LatticeId, ParamAff, ParamConstraint,
-    ParamDecl, PolyExpr, PolyId, Program, SpaceId, UnaryOp,
+    BinaryOp, CosetId, DomExpr, DomId, Expr, ExprKind, GeoPredicate, LatticeId, ParamAff,
+    ParamConstraint, ParamDecl, PolyExpr, PolyId, Program, SpaceId, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -95,8 +96,8 @@ struct References {
 pub(crate) struct Resolver<'a> {
     pub ctx: &'a isl::Context,
     pub program: &'a Program,
-    pub names: &'a [String],
-    pub context: &'a isl::Set,
+    pub names: Vec<String>,
+    pub context: isl::Set,
     primitives: &'a RefCell<Primitives>,
     references: RefCell<References>,
     pub enforce_unconstrained_dilation: bool,
@@ -139,15 +140,15 @@ impl<'a> Resolver<'a> {
     pub fn new(
         ctx: &'a isl::Context,
         program: &'a Program,
-        names: &'a [String],
-        context: &'a isl::Set,
+        names: &[String],
+        context: &isl::Set,
         primitives: &'a RefCell<Primitives>,
     ) -> Self {
         Self {
             ctx,
             program,
-            names,
-            context,
+            names: names.to_vec(),
+            context: context.clone(),
             primitives,
             references: RefCell::default(),
             enforce_unconstrained_dilation: true,
@@ -202,8 +203,8 @@ impl<'a> Resolver<'a> {
         let coords = rep.raw_coords().clone().align_params(self.context.space());
         Ok(Dom::from_lattice_coords(
             rep.lattice().clone(),
-            self.names.to_vec(),
-            coords.intersect_params(self.context)?,
+            self.names.clone(),
+            coords.intersect_params(&self.context)?,
         )?)
     }
     pub fn universe_dom(&self, id: LatticeId) -> Result<Dom> {
@@ -277,7 +278,7 @@ impl<'a> Resolver<'a> {
         Ok(NncPoly::from_param_halfspaces(
             self.ctx,
             space,
-            self.names.to_vec(),
+            self.names.clone(),
             hs,
         )?)
     }
@@ -477,6 +478,11 @@ impl<'a> Resolver<'a> {
         depth: usize,
         enforce: bool,
     ) -> Result<NncPoly> {
+        let (resolver, constants) = self.static_scope(env)?;
+        resolver.poly_in(poly, &constants, depth, enforce)
+    }
+
+    fn static_scope(&self, env: &Env) -> Result<(Self, Env)> {
         let empty = build_param_context(self.ctx, &[], &[])?;
         let resolver = Resolver::new(self.ctx, self.program, &[], &empty, self.primitives);
         let constants = env
@@ -484,7 +490,7 @@ impl<'a> Resolver<'a> {
             .filter(|(_, (v, _))| v.is_zero())
             .map(|(n, (_, c))| (n.clone(), (RatVec::zeros(0), c.clone())))
             .collect();
-        resolver.poly_in(poly, &constants, depth, enforce)
+        Ok((resolver, constants))
     }
 
     pub fn similarity(&self, op: &str, poly: &PolyExpr) -> Result<(NncPoly, Vec<Expr>)> {
@@ -582,8 +588,8 @@ impl<'a> Resolver<'a> {
         let d = self.dom_in(e, &self.env(), 0, self.enforce_unconstrained_dilation)?;
         Ok(Dom::from_lattice_coords(
             d.lattice().clone(),
-            self.names.to_vec(),
-            d.raw_coords().clone().intersect_params(self.context)?,
+            self.names.clone(),
+            d.raw_coords().clone().intersect_params(&self.context)?,
         )?)
     }
     fn dom_in(&self, e: &DomExpr, env: &Env, depth: usize, enforce: bool) -> Result<Dom> {
@@ -595,7 +601,7 @@ impl<'a> Resolver<'a> {
             DomExpr::Presburger { lattice, pred, .. } => Dom::from_presburger(
                 self.ctx,
                 self.lattice(*lattice)?.clone(),
-                self.names.to_vec(),
+                self.names.clone(),
                 &self.presburger(pred, env)?,
             )?,
             DomExpr::Sublattice { dom, sublattice } => {
@@ -645,9 +651,9 @@ impl<'a> Resolver<'a> {
                 };
                 Dom::from_lattice_coords(
                     lat.clone(),
-                    self.names.to_vec(),
+                    self.names.clone(),
                     self.ctx
-                        .read_set(&format!("{}{{ [{coords}] {guard} }}", prefix(self.names)))?,
+                        .read_set(&format!("{}{{ [{coords}] {guard} }}", prefix(&self.names)))?,
                 )?
             }
             DomExpr::Intersect(a, b) => sub(a)?.intersect(&sub(b)?)?,
@@ -750,7 +756,7 @@ impl Resolver<'_> {
         if constraints.is_empty() {
             return Ok(None);
         }
-        param_context_with(self.ctx, self.names, constraints, |lhs| {
+        param_context_with(self.ctx, &self.names, constraints, |lhs| {
             let (coefficients, constant) = self.aff(lhs, env)?;
             let mut expr = constant.to_string();
             for (name, coefficient) in self.names.iter().zip(coefficients.as_slice()) {
@@ -890,7 +896,7 @@ impl Resolver<'_> {
                 Box::new(result),
                 Box::new(PolyExpr::HalfSpaces {
                     space,
-                    param_names: self.names.to_vec(),
+                    param_names: self.names.clone(),
                     halfspaces,
                 }),
             );
@@ -906,7 +912,7 @@ impl Resolver<'_> {
         Ok(match expr {
             DomExpr::Presburger { lattice, pred, .. } => DomExpr::Presburger {
                 lattice: *lattice,
-                param_names: self.names.to_vec(),
+                param_names: self.names.clone(),
                 pred: self.presburger(pred, env)?,
             },
             DomExpr::Sublattice { dom, sublattice } => DomExpr::Sublattice {
@@ -1064,5 +1070,285 @@ impl Resolver<'_> {
             )?)?;
         }
         Ok(result)
+    }
+}
+
+/// Append an unconstrained parameter while preserving existing constraints.
+pub fn extend_param_context(context: &Set, name: &str) -> Result<Set> {
+    let space = context.space();
+    let idx = space.n_param();
+    if name.is_empty() || (0..idx).any(|i| space.dim_name(isl::SpaceDim::Param, i) == Some(name)) {
+        return Err(invalid("duplicate or empty parameter name"));
+    }
+    let model = space
+        .clone()
+        .insert_dims(isl::SpaceDim::Param, idx, 1)
+        .set_dim_name(isl::SpaceDim::Param, idx, name);
+    Ok(context.clone().align_params(&model))
+}
+
+struct Guard<'a> {
+    ctx: &'a isl::Context,
+    names: &'a [String],
+    local: LocalSpace,
+    universe: Set,
+}
+
+impl Guard<'_> {
+    fn integer(&self, e: &Expr) -> Option<Aff> {
+        use BinaryOp as B;
+        Some(match &e.kind {
+            ExprKind::IntLit(n) => Aff::val_on_domain(self.local.clone(), self.ctx.val(*n)),
+            ExprKind::ParamRef(name) => Aff::var_on_domain(
+                self.local.clone(),
+                SetDim::Param,
+                self.names.iter().position(|n| n == name)?,
+            ),
+            ExprKind::Unary(UnaryOp::Neg, x) => self.integer(x)?.neg(),
+            ExprKind::Binary(op, a, b) => {
+                let left = self.integer(a)?;
+                let right = self.integer(b)?;
+                match op {
+                    B::Add => left.add(right),
+                    B::Sub => left.sub(right),
+                    B::Mul if left.is_cst() => right.scale_val(left.coefficients()?.element(0)),
+                    B::Mul if right.is_cst() => left.scale_val(right.coefficients()?.element(0)),
+                    B::Div | B::Mod if right.is_cst() => {
+                        let divisor = right.coefficients()?.element(0);
+                        if divisor.is_zero() {
+                            return None;
+                        }
+                        let q = left.clone().scale_down_val(divisor.clone().abs()).floor();
+                        let q = if divisor.is_negative() { q.neg() } else { q };
+                        if *op == B::Div {
+                            q
+                        } else {
+                            left.sub(q.scale_val(divisor))
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    // An exact fact always equals the then fact. Only exact facts can be negated.
+    fn fact(&self, condition: &Expr) -> Result<(Option<Set>, bool)> {
+        use BinaryOp as B;
+        let set = match &condition.kind {
+            ExprKind::BoolLit(true) => self.universe.clone(),
+            ExprKind::BoolLit(false) => Set::empty(self.universe.set_space()),
+            ExprKind::Unary(UnaryOp::Not, x) => {
+                let (Some(s), true) = self.fact(x)? else {
+                    return Ok((None, false));
+                };
+                self.universe.clone().subtract(s)?
+            }
+            ExprKind::Binary(op @ (B::And | B::Or), a, b) => {
+                let (left, l_exact) = self.fact(a)?;
+                let (right, r_exact) = self.fact(b)?;
+                let fact = match (left, right) {
+                    (Some(x), Some(y)) => Some(if *op == B::And {
+                        x.intersect(y)?
+                    } else {
+                        x.union(y)?
+                    }),
+                    (x, y) if *op == B::And => x.or(y),
+                    _ => None,
+                };
+                return Ok((fact, l_exact && r_exact));
+            }
+            ExprKind::Binary(op, a, b) => {
+                let (Some(left), Some(right)) = (self.integer(a), self.integer(b)) else {
+                    return Ok((None, false));
+                };
+                match op {
+                    B::Eq => left.eq_set(right)?,
+                    B::Ne => left.ne_set(right)?,
+                    B::Lt => left.lt_set(right)?,
+                    B::Le => left.le_set(right)?,
+                    B::Gt => left.gt_set(right)?,
+                    B::Ge => left.ge_set(right)?,
+                    _ => return Ok((None, false)),
+                }
+            }
+            _ => return Ok((None, false)),
+        };
+        Ok((Some(set), true))
+    }
+}
+
+/// Restrict both arms to parameter values consistent with the guard.
+pub fn refine_param_condition(
+    ctx: &isl::Context,
+    names: &[String],
+    context: &Set,
+    cond: &Expr,
+) -> Result<(Set, Set)> {
+    if context.space().n_param() != names.len() {
+        return Err(invalid("parameter context dimension mismatch"));
+    }
+    let guard = Guard {
+        ctx,
+        names,
+        local: LocalSpace::from(context.space().clone()),
+        universe: Set::universe(context.set_space()),
+    };
+    let (Some(fact), exact) = guard.fact(cond)? else {
+        return Ok((context.clone(), context.clone()));
+    };
+    let otherwise = if exact {
+        context.clone().subtract(&fact)?
+    } else {
+        context.clone()
+    };
+    Ok((context.clone().intersect(fact)?, otherwise))
+}
+
+/// A Stage-0 kernel domain and the runtime similarity applied to it.
+#[derive(Clone, Debug)]
+pub struct SimilaritySpec {
+    pub base: NncPoly,
+    pub base_expr: PolyExpr,
+    /// Signed, nonzero scale.
+    pub signed_scale: Expr,
+    /// Positive magnitude of the scale.
+    pub abs_scale: Expr,
+    /// Ambient translation coordinates, omitted for the zero translation.
+    pub shift: Option<Vec<Expr>>,
+}
+
+impl SimilaritySpec {
+    fn identity(base: NncPoly, base_expr: PolyExpr) -> Self {
+        Self {
+            base,
+            base_expr,
+            signed_scale: Expr::float(1.0),
+            abs_scale: Expr::float(1.0),
+            shift: None,
+        }
+    }
+    fn scaled(mut self, signed: Expr, magnitude: Expr) -> Self {
+        self.abs_scale = Expr::binary(BinaryOp::Mul, self.abs_scale, magnitude);
+        self.shift = self.shift.map(|v| {
+            v.into_iter()
+                .map(|x| Expr::binary(BinaryOp::Mul, x, signed.clone()))
+                .collect()
+        });
+        self.signed_scale = Expr::binary(BinaryOp::Mul, self.signed_scale, signed);
+        self
+    }
+}
+
+/// Resolve a Fourier-compatible similarity in the supplied proof context.
+pub fn resolve_similarity_expr(
+    ctx: &isl::Context,
+    program: &Program,
+    expr: &PolyExpr,
+    param_names: &[String],
+    param_context: &Set,
+    op: &str,
+) -> Result<SimilaritySpec> {
+    Resolver::new(
+        ctx,
+        program,
+        param_names,
+        param_context,
+        &RefCell::default(),
+    )
+    .similarity_with_shift(op, expr)
+}
+
+impl Resolver<'_> {
+    pub fn with_scope(&self, names: Vec<String>, context: Set) -> Self {
+        Self {
+            names,
+            context,
+            references: RefCell::default(),
+            ..*self
+        }
+    }
+
+    pub fn similarity_with_shift(&self, op: &str, poly: &PolyExpr) -> Result<SimilaritySpec> {
+        self.poly(poly)?;
+        self.decompose(op, poly, &self.env())
+    }
+
+    fn decompose(&self, op: &str, poly: &PolyExpr, env: &Env) -> Result<SimilaritySpec> {
+        use PolyExpr as P;
+        let (static_resolver, constants) = self.static_scope(env)?;
+        match static_resolver.poly_in(poly, &constants, 0, true) {
+            Ok(base) => {
+                return Ok(SimilaritySpec::identity(
+                    base,
+                    static_resolver.poly_ir(poly, &constants)?,
+                ));
+            }
+            Err(err) if matches!(&err.kind, TypeErrorKind::UnknownIdentifier(n) if env.contains_key(n)) =>
+                {}
+            Err(err) => return Err(err),
+        }
+        let sub = |p| self.decompose(op, p, env);
+        Ok(match poly {
+            P::Ref { id, param_args } => {
+                let def = &self.program.polys[id.0];
+                self.decompose(op, &def.expr, &self.args(&def.params, param_args, env)?)?
+            }
+            P::Translate { poly, shift } => {
+                let mut sim = sub(poly)?;
+                if !shift.is_zero() {
+                    let delta = shift.as_slice().iter().map(|r| Expr::float(r.to_f64()));
+                    sim.shift = Some(match sim.shift {
+                        None => delta.collect(),
+                        Some(v) => v
+                            .into_iter()
+                            .zip(delta)
+                            .map(|(x, d)| Expr::binary(BinaryOp::Add, x, d))
+                            .collect(),
+                    });
+                }
+                sim
+            }
+            P::Scale { poly, factor } => {
+                let sim = sub(poly)?;
+                if factor.is_zero() {
+                    SimilaritySpec::identity(
+                        sim.base.scale(factor)?,
+                        P::Scale {
+                            poly: Box::new(sim.base_expr),
+                            factor: Rat::zero(),
+                        },
+                    )
+                } else {
+                    sim.scaled(
+                        Expr::float(factor.to_f64()),
+                        Expr::float(factor.abs().to_f64()),
+                    )
+                }
+            }
+            P::DilateParam { poly, param } => {
+                let (coeffs, c) = &env[param];
+                let f = self.affine_factor(coeffs, c)?;
+                sub(poly)?.scaled(f.clone(), f)
+            }
+            P::Interior(p) | P::RelInt(p) | P::Closure(p) | P::Boundary(p) | P::ConvexHull(p) => {
+                let mut sim = sub(p)?;
+                let ir = Box::new(sim.base_expr);
+                (sim.base, sim.base_expr) = match poly {
+                    P::Interior(_) => (sim.base.interior()?, P::Interior(ir)),
+                    P::RelInt(_) => (sim.base.rel_int()?, P::RelInt(ir)),
+                    P::Closure(_) => (sim.base.closure()?, P::Closure(ir)),
+                    P::Boundary(_) => (sim.base.boundary()?, P::Boundary(ir)),
+                    _ => (sim.base.convex_hull()?, P::ConvexHull(ir)),
+                };
+                sim
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "{op} only supports Stage-0 polytopes or Stage-1 similarities (s * P + v)"
+                )));
+            }
+        })
     }
 }
