@@ -116,12 +116,6 @@ fn emit_loop(schedule: &LoweredLoop) -> CodegenResult<String> {
 
 fn emit_fourier(kernel: &LoweredFourier) -> String {
     let eta = matrix_vector(&kernel.metric, "x");
-    let factor = kernel
-        .metric
-        .det()
-        .expect("verified metric")
-        .to_f64()
-        .sqrt();
     let mut body = format!(
         "let eta = {eta}; if eta.iter().all(|&x|x==0.0) {{ return Complex::from_real({}); }} let mut total = Complex::ZERO;",
         float(kernel.volume)
@@ -145,7 +139,7 @@ fn emit_fourier(kernel: &LoweredFourier) -> String {
             body,
             "total = total + __poly_rt::opitz_divided_difference(&[{}]) * {}; ",
             phases.join(", "),
-            float(simplex.det_abs * factor)
+            float(simplex.jacobian)
         )
         .unwrap();
     }
@@ -1070,7 +1064,15 @@ impl Compiler<'_> {
                 float(self.program.lattice(*l).lattice.det_f64()?),
                 Ty::Float,
             ),
-            FourierEval { arg, inverse, .. } => {
+            PolyDim(_) | HausdorffVol(_) if !self.names.is_empty() => {
+                return Err(unsupported("unelaborated parametric intrinsic measure"));
+            }
+            PolyDim(poly) => (format!("{}i64", self.poly(poly)?.intrinsic_dim()?), Ty::Int),
+            HausdorffVol(poly) => (float(self.poly(poly)?.hausdorff_volume()?), Ty::Float),
+            FacetSum { .. } => {
+                return Err(CodegenError::Internal("unelaborated FacetSum".into()));
+            }
+            FourierEval { arg, inverse, .. } | HausdorffFourierEval { arg, inverse, .. } => {
                 let (v, _) = self.expr(arg, env)?;
                 let compiled = self
                     .checked

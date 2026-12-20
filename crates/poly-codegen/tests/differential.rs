@@ -1193,3 +1193,337 @@ fn oscillatory_closed_sums() {
     }
     execute(&ctx, &p, &driver);
 }
+
+fn compare_value(driver: &mut String, actual: &str, expected: &Value) {
+    match expected {
+        Value::Int(n) => writeln!(driver, "assert_eq!({actual}, {n});").unwrap(),
+        Value::Float(x) => writeln!(driver, "assert!(({actual} - {x:?}).abs() < 1e-11);").unwrap(),
+        Value::Complex(z) => writeln!(
+            driver,
+            "assert!(({actual} - Complex::new({:?}, {:?})).norm() < 1e-11);",
+            z.re, z.im
+        )
+        .unwrap(),
+        Value::VecR { coords, .. } => {
+            for (i, x) in coords.iter().enumerate() {
+                compare_value(driver, &format!("{actual}[{i}]"), &Value::Float(*x));
+            }
+        }
+        Value::Tuple(values) => {
+            for (i, v) in values.iter().enumerate() {
+                compare_value(driver, &format!("{actual}.{i}"), v);
+            }
+        }
+        _ => panic!("unexpected result {expected:?}"),
+    }
+}
+
+fn compare_at(
+    driver: &mut String,
+    evaluator: &mut Evaluator<'_>,
+    name: &str,
+    space: SpaceId,
+    xi: &[f64],
+) {
+    let expected = evaluator
+        .call(
+            name,
+            &[],
+            &[Value::VecR {
+                space,
+                coords: xi.to_vec(),
+            }],
+        )
+        .unwrap();
+    writeln!(driver, "let result = {name}({xi:?});").unwrap();
+    compare_value(driver, "result", &expected);
+}
+
+#[test]
+fn permutohedron_measures_and_transforms() {
+    let (mut p, space, _) = setup(3);
+    let perm = PolyExpr::Vertices {
+        space,
+        vertices: [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ]
+        .iter()
+        .map(|v| RatVec::from_ints(v))
+        .collect(),
+    };
+    let boundary = PolyExpr::Boundary(Box::new(perm.clone()));
+    function(
+        &mut p,
+        "measures",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![Ty::Int, Ty::Float, Ty::Float, Ty::Float]),
+        Expr::new(ExprKind::Tuple(vec![
+            Expr::new(ExprKind::PolyDim(perm.clone())),
+            Expr::new(ExprKind::Vol(perm.clone())),
+            Expr::new(ExprKind::HausdorffVol(perm.clone())),
+            Expr::new(ExprKind::HausdorffVol(boundary.clone())),
+        ])),
+    );
+    let translated = PolyExpr::Translate {
+        poly: Box::new(PolyExpr::DilateParam {
+            poly: Box::new(perm.clone()),
+            param: "t".into(),
+        }),
+        shift: RatVec::from_ints(&[1, -2, 3]),
+    };
+    function(
+        &mut p,
+        "area",
+        vec![ParamDecl::new("t")],
+        vec![],
+        Ty::Float,
+        Expr::new(ExprKind::HausdorffVol(translated)),
+    );
+    let point = PolyExpr::Vertices {
+        space,
+        vertices: vec![RatVec::from_ints(&[1, 2, 3])],
+    };
+    let mut transforms = vec![];
+    for poly in [perm, boundary, point] {
+        for inverse in [false, true] {
+            transforms.push(Expr::new(ExprKind::HausdorffFourierEval {
+                poly: poly.clone(),
+                arg: Box::new(Expr::var("xi")),
+                inverse,
+            }));
+        }
+    }
+    function(
+        &mut p,
+        "transforms",
+        vec![],
+        vec![ArgDecl::new("xi", Ty::VecR { space, dim: 3 })],
+        Ty::Tuple(vec![Ty::Complex; transforms.len()]),
+        Expr::new(ExprKind::Tuple(transforms)),
+    );
+    let ctx = Context::new();
+    let mut evaluator = Evaluator::new(&ctx, &p);
+    let mut driver = String::from("let m = measures();");
+    compare_value(
+        &mut driver,
+        "m",
+        &evaluator.call("measures", &[], &[]).unwrap(),
+    );
+    driver.push_str(
+        "assert_eq!((m.0,m.1),(2,0.0));
+        assert!((m.2 - 3.0*3.0_f64.sqrt()).abs()<1e-11);
+        assert!((m.3 - 6.0*2.0_f64.sqrt()).abs()<1e-11);",
+    );
+    for t in 1..=5 {
+        writeln!(
+            driver,
+            "let a = area({t}); assert!((a - m.2*{:?}).abs()<1e-11);",
+            (t * t) as f64
+        )
+        .unwrap();
+        compare_value(
+            &mut driver,
+            "a",
+            &evaluator.call("area", &[t], &[]).unwrap(),
+        );
+    }
+    for xi in [
+        [0.; 3],
+        [0.37; 3],
+        [0.2, 0.2 + 1e-13, -0.4],
+        [-0.3, 0.1, 0.1 - 1e-13],
+        [0.19, -0.41, 0.73],
+    ] {
+        compare_at(&mut driver, &mut evaluator, "transforms", space, &xi);
+    }
+    execute(&ctx, &p, &driver);
+}
+
+fn centered_l(space: SpaceId) -> PolyExpr {
+    let arm = |x, y| PolyExpr::BoxClosed {
+        space,
+        bounds: [x, y]
+            .map(|hi| (Rat::from_int(-2), Rat::from_int(hi)))
+            .to_vec(),
+    };
+    PolyExpr::Union(Box::new(arm(2, 1)), Box::new(arm(1, 2)))
+}
+
+fn hexagon(p: &mut Program) -> (SpaceId, PolyExpr) {
+    let space = p.add_space("A2", AmbientSpace::hexagonal_a2());
+    let lattice = p.add_lattice("A2 lattice", space, Lattice::hexagonal_a2());
+    (space, PolyExpr::Voronoi(lattice))
+}
+
+#[test]
+fn polar_and_convex_hull() {
+    let (mut p, space, _) = setup(3);
+    let cube = PolyExpr::BoxClosed {
+        space,
+        bounds: vec![(Rat::from_int(-1), Rat::one()); 3],
+    };
+    let polar = |x| PolyExpr::Polar(Box::new(x));
+    let cross = polar(cube);
+    let (_, hex) = hexagon(&mut p);
+    let plane = p.add_space("plane", AmbientSpace::euclidean(2));
+    let l = centered_l(plane);
+    let shapes = [
+        cross.clone(),
+        hex.clone(),
+        polar(hex.clone()),
+        polar(polar(hex)),
+        polar(polar(l.clone())),
+        PolyExpr::ConvexHull(Box::new(l)),
+    ];
+    let volumes = shapes
+        .into_iter()
+        .map(|poly| Expr::new(ExprKind::Vol(poly)))
+        .collect();
+    function(
+        &mut p,
+        "volumes",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![Ty::Float; 6]),
+        Expr::new(ExprKind::Tuple(volumes)),
+    );
+    function(
+        &mut p,
+        "cross_transform",
+        vec![],
+        vec![ArgDecl::new("xi", Ty::VecR { space, dim: 3 })],
+        Ty::Complex,
+        Expr::new(ExprKind::FourierEval {
+            poly: cross,
+            arg: Box::new(Expr::var("xi")),
+            inverse: false,
+        }),
+    );
+    let ctx = Context::new();
+    let mut evaluator = Evaluator::new(&ctx, &p);
+    let mut driver = String::from("let v = volumes();");
+    compare_value(
+        &mut driver,
+        "v",
+        &evaluator.call("volumes", &[], &[]).unwrap(),
+    );
+    driver.push_str(
+        "assert!((v.0 - 4.0/3.0).abs()<1e-11);
+        assert!((v.1-v.3).abs()<1e-11);
+        assert!((v.2 - 6.0*3.0_f64.sqrt()).abs()<1e-11);
+        assert!((v.4-v.5).abs()<1e-11);
+        assert!((v.5 - 15.5).abs()<1e-11);",
+    );
+    for xi in [[0.; 3], [0.19, -0.41, 0.73]] {
+        compare_at(&mut driver, &mut evaluator, "cross_transform", space, &xi);
+    }
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn facet_stokes() {
+    let (mut p, space, _) = setup(3);
+    let pyramid = PolyExpr::Vertices {
+        space,
+        vertices: [[0, 0, 0], [2, 0, 0], [0, 2, 0], [2, 2, 0], [1, 1, 2]]
+            .iter()
+            .map(|v| RatVec::from_ints(v))
+            .collect(),
+    };
+    let (a2, hex) = hexagon(&mut p);
+    let plane = p.add_space("plane", AmbientSpace::euclidean(2));
+    let ctx = Context::new();
+    let mut driver = String::new();
+    for (name, space, poly) in [
+        ("pyramid", space, pyramid),
+        ("hexagon", a2, hex),
+        ("ell", plane, centered_l(plane)),
+    ] {
+        let dim = p.space(space).space.dim();
+        let vector = Ty::VecR { space, dim };
+        let w = &[0.4, 0.7, -0.2][..dim];
+        let facet_poly = PolyId(0);
+        let surface = Expr::new(ExprKind::HausdorffFourierEval {
+            poly: PolyExpr::Ref {
+                id: facet_poly,
+                param_args: vec![],
+            },
+            arg: Box::new(Expr::var("xi")),
+            inverse: false,
+        });
+        let sum = |body| {
+            Expr::new(ExprKind::FacetSum {
+                poly: poly.clone(),
+                facet_poly,
+                normal_var: "n".into(),
+                body: Box::new(body),
+            })
+        };
+        let projection = Expr::binary(
+            BinaryOp::Dot,
+            Expr::new(ExprKind::VecLit {
+                space,
+                elements: w.iter().copied().map(Expr::float).collect(),
+            }),
+            Expr::var("n"),
+        );
+        let component = |op| {
+            sum(Expr::binary(
+                BinaryOp::VecScale,
+                Expr::unary(op, surface.clone()),
+                Expr::var("n"),
+            ))
+        };
+        let body = Expr::new(ExprKind::Tuple(vec![
+            Expr::new(ExprKind::FourierEval {
+                poly: poly.clone(),
+                arg: Box::new(Expr::var("xi")),
+                inverse: false,
+            }),
+            sum(Expr::binary(BinaryOp::Mul, projection, surface.clone())),
+            component(UnaryOp::Re),
+            component(UnaryOp::Im),
+        ]));
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![ArgDecl::new("xi", vector.clone())],
+            Ty::Tuple(vec![Ty::Complex, Ty::Complex, vector.clone(), vector]),
+            body,
+        );
+        let mut evaluator = Evaluator::new(&ctx, &p);
+        let gram = p.space(space).space.gram();
+        for frequency in [[0.; 3], [0.19, -0.21, 0.31], [-0.37, 0.11, 0.29]] {
+            let xi = &frequency[..dim];
+            compare_at(&mut driver, &mut evaluator, name, space, xi);
+            let dot = w
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    w * xi
+                        .iter()
+                        .enumerate()
+                        .map(|(j, x)| gram.get(i, j).to_f64() * x)
+                        .sum::<f64>()
+                })
+                .sum::<f64>();
+            writeln!(
+                driver,
+                "let factor = result.0 * Complex::new(0.0,-std::f64::consts::TAU);
+                assert!((result.1 - factor * {dot:?}).norm() < 1e-11);
+                for (i,x) in {xi:?}.into_iter().enumerate() {{
+                    assert!((Complex::new(result.2[i],result.3[i]) - factor*x).norm() < 1e-11);
+                }}"
+            )
+            .unwrap();
+        }
+    }
+    execute(&ctx, &p, &driver);
+}
