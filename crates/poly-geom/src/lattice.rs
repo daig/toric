@@ -474,6 +474,78 @@ impl Lattice {
         Ok(self.det_squared()?.to_f64().sqrt())
     }
 
+    /// Exact minimum squared length and all shortest nonzero vectors in ambient coordinates.
+    pub fn shortest_vectors(&self) -> GeomResult<(Rat, Vec<RatVec>)> {
+        let d = self.dim();
+        if d == 0 {
+            return Err(GeomError::InvalidInput(
+                "lattice invariants require positive dimension".into(),
+            ));
+        }
+        let basis = reduced_basis(&self.basis, self.space.gram())?;
+        let gram = basis
+            .transpose()
+            .mul_mat(self.space.gram())?
+            .mul_mat(&basis)?;
+        let (lower, diagonal) = ldl(&gram);
+        let best = (0..d)
+            .map(|i| gram.get(i, i))
+            .min()
+            .expect("positive dimension")
+            .clone();
+        let mut search = VectorSearch {
+            lower: &lower,
+            diagonal: &diagonal,
+            parity: None,
+            coords: vec![Rat::zero(); d],
+            best,
+            minimizers: Vec::new(),
+        };
+        search.enumerate(d, &Rat::zero());
+        let mut vectors = Vec::with_capacity(2 * search.minimizers.len());
+        for k in search.minimizers {
+            let v = basis.mul_vec(&k)?;
+            vectors.push(v.clone());
+            vectors.push(v.neg());
+        }
+        Ok((search.best, vectors))
+    }
+
+    pub fn shortest_norm_sq(&self) -> GeomResult<Rat> {
+        Ok(self.shortest_vectors()?.0)
+    }
+
+    /// First successive minimum in the ambient metric.
+    pub fn lambda1(&self) -> GeomResult<f64> {
+        Ok(self.shortest_norm_sq()?.to_f64().sqrt())
+    }
+
+    pub fn packing_radius(&self) -> GeomResult<f64> {
+        Ok(0.5 * self.lambda1()?)
+    }
+
+    pub fn kissing_number(&self) -> GeomResult<usize> {
+        Ok(self.shortest_vectors()?.1.len())
+    }
+
+    /// Volume of one packing ball divided by the lattice covolume.
+    pub fn packing_density(&self) -> GeomResult<f64> {
+        let rho = self.packing_radius()?;
+        let d = i32::try_from(self.dim()).map_err(|_| {
+            GeomError::InvalidInput("dimension exceeds the supported exponent range".into())
+        })?;
+        let m = d / 2;
+        let pi_power = std::f64::consts::PI.powi(m);
+        let unit_volume = if d % 2 == 0 {
+            let factorial = (1..=m).map(f64::from).product::<f64>();
+            pi_power / factorial
+        } else {
+            let double_factorial = (1..=d).step_by(2).map(f64::from).product::<f64>();
+            2.0_f64.powi(m + 1) * pi_power / double_factorial
+        };
+        Ok(unit_volume * rho.powi(d) / self.det_f64()?)
+    }
+
     pub fn coord_det(&self) -> GeomResult<Rat> {
         Ok(self.basis.det()?.abs())
     }
@@ -557,10 +629,10 @@ impl Lattice {
                     .map(|&bit| Rat::from_int(i32::from(bit)))
                     .collect(),
             );
-            let mut search = ParitySearch {
+            let mut search = VectorSearch {
                 lower: &lower,
                 diagonal: &diagonal,
-                parity: &parity,
+                parity: Some(&parity),
                 coords: point.as_slice().to_vec(),
                 best: point.dot(&gram.mul_vec(&point)?)?,
                 minimizers: Vec::new(),
@@ -640,17 +712,18 @@ fn reduced_basis(basis: &RatMat, metric: &RatMat) -> GeomResult<RatMat> {
     Ok(basis)
 }
 
-struct ParitySearch<'a> {
+struct VectorSearch<'a> {
     lower: &'a RatMat,
     diagonal: &'a [Rat],
-    parity: &'a [bool],
+    // None selects one representative per nonzero antipodal pair.
+    parity: Option<&'a [bool]>,
     coords: Vec<Rat>,
     best: Rat,
     minimizers: Vec<RatVec>,
 }
 
-impl ParitySearch<'_> {
-    // Fincke-Pohst enumeration of one parity class, from the last coordinate
+impl VectorSearch<'_> {
+    // Fincke-Pohst enumeration, from the last coordinate
     // backwards. All partial squared norms and pruning comparisons are exact.
     fn enumerate(&mut self, remaining: usize, norm: &Rat) {
         if remaining == 0 {
@@ -659,12 +732,18 @@ impl ParitySearch<'_> {
                 self.minimizers.clear();
             }
             // Three witnesses suffice to rule out a unique antipodal pair.
-            if self.minimizers.len() < 3 {
+            if self.parity.is_none() || self.minimizers.len() < 3 {
                 self.minimizers.push(RatVec::new(self.coords.clone()));
             }
             return;
         }
         let i = remaining - 1;
+        // Positive pivots imply a zero partial norm exactly when the suffix
+        // is zero. Require the last nonzero coordinate to be positive.
+        if self.parity.is_none() && norm.is_zero() {
+            self.walk(i, norm, &Rat::zero(), BigInt::from(i == 0), 1);
+            return;
+        }
         let shift = ((i + 1)..self.coords.len()).fold(Rat::zero(), |sum, j| {
             sum + self.lower.get(j, i) * &self.coords[j]
         });
@@ -672,28 +751,37 @@ impl ParitySearch<'_> {
         // Moving outwards increases this term monotonically, so the current
         // best norm gives an exact stopping bound even after a better witness.
         let mut left = (-&shift).floor();
-        if left.is_odd() != self.parity[i] {
-            left -= 1;
-        }
-        let right = &left + 2;
-        let mut directions = [(left, -2), (right, 2)];
+        let stride = if let Some(parity) = self.parity {
+            if left.is_odd() != parity[i] {
+                left -= 1;
+            }
+            2
+        } else {
+            1
+        };
+        let right = &left + stride;
+        let mut directions = [(left, -stride), (right, stride)];
         if (&Rat::from_int(directions[1].0.clone()) + &shift).abs()
             < (&Rat::from_int(directions[0].0.clone()) + &shift).abs()
         {
             directions.swap(0, 1);
         }
-        for (mut k, step) in directions {
-            loop {
-                let coordinate = Rat::from_int(k.clone());
-                let offset = &coordinate + &shift;
-                let next_norm = norm + &(&(&offset * &offset) * &self.diagonal[i]);
-                if next_norm > self.best {
-                    break;
-                }
-                self.coords[i] = coordinate;
-                self.enumerate(i, &next_norm);
-                k += step;
+        for (k, step) in directions {
+            self.walk(i, norm, &shift, k, step);
+        }
+    }
+
+    fn walk(&mut self, i: usize, norm: &Rat, shift: &Rat, mut k: BigInt, step: i32) {
+        loop {
+            let coordinate = Rat::from_int(k.clone());
+            let offset = &coordinate + shift;
+            let next_norm = norm + &(&(&offset * &offset) * &self.diagonal[i]);
+            if next_norm > self.best {
+                break;
             }
+            self.coords[i] = coordinate;
+            self.enumerate(i, &next_norm);
+            k += step;
         }
     }
 }
