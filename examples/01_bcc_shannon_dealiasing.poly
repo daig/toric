@@ -1,0 +1,32 @@
+// The BCC Voronoi cell has volume 1/2 and tiles frequency space.
+lattice BCC = Lattice::bcc_3d();
+lattice FCC = BCC.dual();
+lattice Fine = FCC.scale(1/2);
+poly TruncOct = voronoi(BCC);
+static_assert!(packs(TruncOct, BCC));
+static_assert!(tiles(TruncOct, BCC, level = 1));
+
+// The continuous transform vanishes at nonzero FCC frequencies.
+fn transform(xi: R^3) -> Complex { fourier(TruncOct)(xi) }
+fn volume() -> Float { vol(TruncOct) }
+
+// Sample the inverse Fourier kernel on a finite reconstruction window.
+poly W = { [x,y,z]: R^3 | -1 <= x <= 1 and -1 <= y <= 1 and -1 <= z <= 1 };
+dom Samples = W @ FCC;
+fn make() -> Bandlimited<TruncOct,FCC,W> {
+    let s: Samples => Complex = for n in Samples => inv_fourier(TruncOct)(n);
+    bandlimited(TruncOct,FCC,W,s)
+}
+fn reconstruct(x: R^3) -> Complex {
+    let f = make();
+    f.eval(x)
+}
+// Squaring doubles spectral support; halve the sample lattice spacing.
+fn product() -> Bandlimited<TruncOct+TruncOct,Fine,W> {
+    let f = make();
+    f.mul_onto(f,Fine)
+}
+fn dealiased(x: R^3) -> Complex {
+    let f = product();
+    f.eval(x)
+}

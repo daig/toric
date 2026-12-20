@@ -1,0 +1,21 @@
+// Robins Example 11.12: a rational triangle with period-two Ehrhart counts.
+poly P = { [x,y]: R^2 | x >= 0 and y >= 0 and 2*x + 2*y <= 1 };
+// Expand t * P and interior(t * P) into affine halfspaces for the
+// standalone backend's unconstrained parametric domain lowering.
+dom Tri[t: Int] = { [x,y]: R^2 | x >= 0 and y >= 0 and 2*x + 2*y <= t } @ Z^2;
+dom OpenTri[t: Int] = { [x,y]: R^2 | x > 0 and y > 0 and 2*x + 2*y < t } @ Z^2;
+
+// Closed and interior counts illustrate Ehrhart reciprocity.
+fn count[t: Int | t >= 1]() -> Int { card(Tri[t]) }
+fn open_count[t: Int | t >= 1]() -> Int { card(OpenTri[t]) }
+
+// Discrete Brion evaluation, including removable singularities at DC.
+fn transform[t: Int | t >= 1](xi: R^2) -> Complex {
+    closed_sum n in Tri[t] => exp(2.0 * pi * i * dot(n, xi))
+}
+
+// Polynomial moment, collapsed symbolically without enumerating the line.
+dom Line[N: Int] = { [i]: R^1 | 0 <= i < N } @ Z^1;
+fn moment[N: Int | N >= 1]() -> Int {
+    closed_sum [i] in Line[N] => i * i
+}

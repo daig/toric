@@ -1,0 +1,37 @@
+// The boundary and interior partition a square grid.
+dom Grid[N: Int] = { [i,j]: R^2 | 0 <= i < N and 0 <= j < N } @ Z^2;
+dom Interior[N: Int] = { [i,j]: R^2 | 1 <= i < N and 1 <= j < N } @ Z^2;
+dom Boundary[N: Int] = Grid[N] \ Interior[N];
+static_assert!(subset(Interior[N], Grid[N]));
+static_assert!(partition(Grid, [Interior, Boundary]));
+
+// Each interior point depends on two earlier wavefront points.
+fn wavefront[N: Int | N >= 3]() -> Grid[N] => f64 {
+    #[tile(4,4)] rec dp: Grid[N] => f64 = match [i,j] in Grid[N] {
+    | Boundary[N] => 1.0,
+    | Interior[N] => dp[i-1,j] + dp[i,j-1],
+    };
+    dp
+}
+
+// Packed triangular storage allocates exactly N*(N+1)/2 entries.
+dom LowerTri[N: Int] = { [i,j]: R^2 | 0 <= j <= i < N } @ Z^2;
+fn packed[N: Int | N >= 1]() -> #[layout(packed)] LowerTri[N] => Int {
+    #[layout(packed)] for [i,j] in LowerTri[N] => i+j
+}
+fn packed_sum[N: Int | N >= 1]() -> Int {
+    let a = packed[N]();
+    sum [i,j] in LowerTri[N] => a[i,j]
+}
+
+// Default affine layout can skew a narrow band into contiguous storage.
+dom Band[N: Int] = { [i,j]: R^2 | 0 <= i < N and 0 <= j < N and -1 <= j-i <= 1 } @ Z^2;
+fn band[N: Int | N >= 1]() -> Band[N] => Int {
+    for [i,j] in Band[N] => i+j
+}
+
+// A scalar observation of the recurrence, convenient for the CLI.
+fn corner[N: Int | N >= 3]() -> Float {
+    let dp = wavefront[N]();
+    dp[N-1,N-1]
+}
