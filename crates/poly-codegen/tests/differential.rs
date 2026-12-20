@@ -1122,3 +1122,74 @@ fn arithmetic_and_runtime_names() {
     driver.push_str("assert!(std::panic::catch_unwind(opitz).is_err());");
     execute(&ctx, &p, &driver);
 }
+
+#[path = "../../poly-eval/tests/common/oscillatory.rs"]
+mod oscillatory;
+
+#[test]
+fn oscillatory_closed_sums() {
+    let ctx = Context::new();
+    for dim in [2, 3] {
+        let (p, space) = oscillatory::moments(dim);
+        let mut driver = String::new();
+        for name in ["first", "second"] {
+            for coords in oscillatory::frequencies(dim) {
+                let args = [Value::VecR {
+                    space,
+                    coords: coords.clone(),
+                }];
+                let v = complex(oscillatory::reference(&ctx, &p, name, &[3], &args));
+                writeln!(
+                    driver,
+                    "assert!(({name}(3,{coords:?})-Complex::new({:?},{:?})).norm()<1e-10);",
+                    v.re, v.im
+                )
+                .unwrap();
+            }
+            let coords = vec![0.0; dim];
+            let v = complex(
+                eval_function(
+                    &ctx,
+                    &p,
+                    name,
+                    &[100_000],
+                    &[Value::VecR {
+                        space,
+                        coords: coords.clone(),
+                    }],
+                )
+                .unwrap(),
+            );
+            writeln!(driver,"assert!(({name}(std::hint::black_box(100000),{coords:?})-Complex::new({:?},{:?})).norm()<1e-10);",v.re,v.im).unwrap();
+        }
+        execute(&ctx, &p, &driver);
+    }
+    let (p, space) = oscillatory::other_weights();
+    let mut driver = String::new();
+    for name in ["linear", "quadratic", "product", "nested", "mixed"] {
+        let Value::Float(v) = oscillatory::reference(&ctx, &p, name, &[], &[Value::Float(0.13)])
+        else {
+            unreachable!()
+        };
+        writeln!(driver, "assert!(({name}(0.13)-({v:?})).abs()<1e-10);").unwrap();
+    }
+    for name in ["gram", "invariant"] {
+        let v = complex(oscillatory::reference(
+            &ctx,
+            &p,
+            name,
+            &[],
+            &[Value::VecR {
+                space,
+                coords: vec![0.13, -0.27],
+            }],
+        ));
+        writeln!(
+            driver,
+            "assert!(({name}([0.13,-0.27])-Complex::new({:?},{:?})).norm()<1e-10);",
+            v.re, v.im
+        )
+        .unwrap();
+    }
+    execute(&ctx, &p, &driver);
+}

@@ -342,10 +342,17 @@ impl Bandlimited {
 
 /// Evaluate the constant Laurent coefficient of the signed cone generating function.
 pub fn eval_unimodular_cone_exp(eta: &[f64], cones: &[(i8, Vec<i128>, Vec<Vec<i128>>)]) -> Complex {
+    eval_unimodular_cone_poly_exp(eta, &vec![0; eta.len()], cones)
+}
+
+pub fn eval_unimodular_cone_poly_exp(eta: &[f64], powers: &[usize], cones: &[(i8, Vec<i128>, Vec<Vec<i128>>)]) -> Complex {
     let eta = eta
         .iter()
         .map(|x| x / std::f64::consts::TAU)
         .collect::<Vec<_>>();
+    if powers.iter().any(|&p| p != 0) {
+        return precise_cones_poly(&eta, powers, cones);
+    }
     let phase = |v: &[i128]| {
         let cycles = v.iter().zip(&eta).map(|(&a, &b)| a as f64 * b).sum::<f64>();
         std::f64::consts::TAU * (cycles - cycles.round())
@@ -366,26 +373,12 @@ pub fn eval_unimodular_cone_exp(eta: &[f64], cones: &[(i8, Vec<i128>, Vec<Vec<i1
         && magnitude < 100.0
         && cones
             .iter()
-            .all(|(_, apex, _)| apex.iter().all(|a| a.abs() < 1024))
+            .all(|(_, apex, _)| apex.iter().all(|a| a.unsigned_abs() < 1024))
         && eta.iter().all(|x| x.abs() < 1024.0)
     {
         return sum;
     }
-    let d = cones
-        .iter()
-        .map(|(_, apex, _)| apex.len())
-        .max()
-        .unwrap_or(0);
-    let direction = (1i128..)
-        .map(|base| (0..d).map(|i| base.pow(i as u32)).collect::<Vec<_>>())
-        .find(|v| {
-            cones.iter().all(|(_, _, rays)| {
-                rays.iter()
-                    .all(|r| r.iter().zip(v).map(|(a, b)| a * b).sum::<i128>() != 0)
-            })
-        })
-        .unwrap();
-    precise_cones(&eta, cones, &direction)
+    precise_cones_poly(&eta, powers, cones)
 }
 
 pub fn determinant(mut a: Vec<Vec<f64>>) -> f64 {

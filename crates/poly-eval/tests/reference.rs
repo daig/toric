@@ -643,3 +643,49 @@ fn empty_mixed_reductions() {
         assert_eq!(eval_function(&ctx, &p, name, &[], &[]).unwrap(), zero);
     }
 }
+
+#[path = "common/oscillatory.rs"]
+mod oscillatory;
+
+#[test]
+fn oscillatory_closed_sums() {
+    let ctx = Context::new();
+    for dim in [2, 3] {
+        let (p, space) = oscillatory::moments(dim);
+        for name in ["first", "second"] {
+            for coords in oscillatory::frequencies(dim) {
+                oscillatory::reference(&ctx, &p, name, &[3], &[Value::VecR { space, coords }]);
+            }
+            let result = complex(
+                eval_function(
+                    &ctx,
+                    &p,
+                    name,
+                    &[100_000],
+                    &[Value::VecR {
+                        space,
+                        coords: vec![0.0; dim],
+                    }],
+                )
+                .unwrap(),
+            );
+            assert!(result.re.is_finite() && result.im == 0.0);
+        }
+    }
+    let (p, space) = oscillatory::other_weights();
+    for name in ["linear", "quadratic", "product", "nested", "mixed"] {
+        oscillatory::reference(&ctx, &p, name, &[], &[Value::Float(0.13)]);
+    }
+    for name in ["gram", "invariant"] {
+        oscillatory::reference(
+            &ctx,
+            &p,
+            name,
+            &[],
+            &[Value::VecR {
+                space,
+                coords: vec![0.13, -0.27],
+            }],
+        );
+    }
+}

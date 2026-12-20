@@ -28,7 +28,9 @@ impl Evaluator<'_> {
     ) -> EvalResult<Value> {
         let (lattice, dom) = self.resolve_dom(expr, params)?;
         if closed && self.closed_sum_mode == ClosedSumMode::DiscreteBrion {
-            if let Some((weight, is_float)) = Self::polynomial(var, body, &dom, params, env)? {
+            if !contains_oscillatory_ops(body)
+                && let Some((weight, is_float)) = Self::polynomial(var, body, &dom, params, env)?
+            {
                 let sum = self.brion(expr, params)?.polynomial_sum(&weight)?;
                 let value = eval_poly(&sum)?;
                 if is_float {
@@ -46,10 +48,53 @@ impl Evaluator<'_> {
                 var,
                 self.index_value(lattice, &vec![0; dom.dim()])?,
             );
-            if let Some(value) =
-                self.eval_exponential_closed_sum(var, expr, body, params, &inner, (lattice, &dom))?
+            let ret_ty = self.expr_ty(body, &inner);
+            let mut types = env
+                .iter()
+                .filter_map(|(name, binding)| Some((name.clone(), binding_ty(binding)?)))
+                .collect::<std::collections::HashMap<_, _>>();
+            types.extend(params.keys().map(|name| (name.clone(), Ty::Int)));
+            types.insert(var.into(), Ty::Index(expr.clone()));
+            if let Some(ty) = ret_ty
+                && let Ok(plan) = poly_ir::analytic::normalize_oscillatory(
+                    self.program,
+                    var,
+                    lattice,
+                    body,
+                    ty,
+                    &types,
+                )
             {
-                return Ok(Value::Complex(value));
+                let mut eval_env = env.clone();
+                for (name, value, ty) in plan.hoisted {
+                    let val = self.eval(&value, params, &eval_env)?;
+                    eval_env.insert(name, Binding::Value(std::rc::Rc::new(val), Some(ty)));
+                }
+                let mut total = Complex::ZERO;
+                for term in plan.terms {
+                    let coeff = self
+                        .eval(&term.coeff, params, &eval_env)?
+                        .promoted_complex()?;
+                    let (origin, eta) = self.phase_cycles(
+                        var,
+                        lattice,
+                        dom.dim(),
+                        term.phase.as_ref(),
+                        params,
+                        &eval_env,
+                    )?;
+                    let cone = self.brion(expr, params)?.eval_monomial_exp_sum_eta(
+                        &[],
+                        &term.powers,
+                        &eta,
+                    )?;
+                    total = total + coeff * Complex::exp_i(origin) * cone;
+                }
+                return Ok(if plan.ret_ty == Ty::Float {
+                    Value::Float(total.re)
+                } else {
+                    Value::Complex(total)
+                });
             }
         }
         let mut inner = env.clone();
@@ -77,74 +122,31 @@ impl Evaluator<'_> {
         )
     }
 
-    fn eval_exponential_closed_sum(
+    fn phase_cycles(
         &mut self,
         var: &str,
-        expr: &DomExpr,
-        body: &Expr,
+        lattice: poly_ir::LatticeId,
+        dim: usize,
+        phase: Option<&Expr>,
         params: &Params,
-        env: &Env,
-        domain: (poly_ir::LatticeId, &Dom),
-    ) -> EvalResult<Option<Complex>> {
-        use ExprKind::{Binary, Unary};
-        let rec = |this: &mut Self, x: &Expr| {
-            this.eval_exponential_closed_sum(var, expr, x, params, env, domain)
-        };
-        Ok(match &body.kind {
-            Unary(UnaryOp::ExpI, phase) if degree(phase, var).is_some_and(|d| d <= 1) => {
-                let (lattice, dom) = domain;
-                let mut inner = env.clone();
-                let zero = vec![0; dom.dim()];
-                let offset = self.eval(phase, params, &inner)?.float()?;
-                let mut eta = Vec::new();
-                for i in 0..dom.dim() {
-                    let mut k = zero.clone();
-                    k[i] = 1;
-                    bind(&mut inner, var, self.index_value(lattice, &k)?);
-                    eta.push(
-                        (self.eval(phase, params, &inner)?.float()? - offset)
-                            / std::f64::consts::TAU,
-                    );
-                }
-                let metric = dom
-                    .lattice()
-                    .basis()
-                    .transpose()
-                    .mul_mat(dom.space().gram())?
-                    .inv()?;
-                let xi = (0..dom.dim())
-                    .map(|i| {
-                        (0..dom.dim())
-                            .map(|j| metric.get(i, j).to_f64() * eta[j])
-                            .sum()
-                    })
-                    .collect::<Vec<f64>>();
-                Some(self.brion(expr, params)?.eval_exp_sum(&[], &xi)? * Complex::exp_i(offset))
+        eval_env: &Env,
+    ) -> EvalResult<(f64, Vec<f64>)> {
+        let mut eta = vec![0.0; dim];
+        let mut origin = 0.0;
+        if let Some(phase) = phase {
+            let mut scratch = eval_env.clone();
+            let mut k = vec![0; dim];
+            bind(&mut scratch, var, self.index_value(lattice, &k)?);
+            origin = self.eval(phase, params, &scratch)?.float()?;
+            for (i, frequency) in eta.iter_mut().enumerate() {
+                k[i] = 1;
+                bind(&mut scratch, var, self.index_value(lattice, &k)?);
+                *frequency =
+                    (self.eval(phase, params, &scratch)?.float()? - origin) / std::f64::consts::TAU;
+                k[i] = 0;
             }
-            Unary(UnaryOp::Neg, x) => rec(self, x)?.map(std::ops::Neg::neg),
-            Unary(UnaryOp::FloatToComplex, x) if degree(x, var) == Some(0) => {
-                let c = self.eval(body, params, env)?.complex()?;
-                let count = eval_poly(&self.brion(expr, params)?.ehrhart_card()?)?.to_f64();
-                Some(c * count)
-            }
-            Binary(op @ (BinaryOp::Add | BinaryOp::Sub), a, b) => rec(self, a)?
-                .zip(rec(self, b)?)
-                .map(|(x, y)| if *op == BinaryOp::Add { x + y } else { x - y }),
-            Binary(BinaryOp::Mul, a, b) => {
-                let (factor, term) = if degree(a, var) == Some(0) {
-                    (a, b)
-                } else if degree(b, var) == Some(0) {
-                    (b, a)
-                } else {
-                    return Ok(None);
-                };
-                let Some(sum) = rec(self, term)? else {
-                    return Ok(None);
-                };
-                Some(self.eval(factor, params, env)?.promoted_complex()? * sum)
-            }
-            _ => None,
-        })
+        }
+        Ok((origin, eta))
     }
 
     fn polynomial(
@@ -261,14 +263,7 @@ impl Evaluator<'_> {
             If { then_br, .. } => self.expr_ty(then_br, env)?,
             Sum { body, .. } | ClosedSum { body, .. } => self.expr_ty(body, env)?,
             Call { func, .. } => self.program.function(func)?.ret_ty.clone(),
-            Var(n) => match env.get(n)? {
-                Binding::Value(v, ty) => ty.clone().or_else(|| value_ty(v))?,
-                Binding::Rec(rec) => Ty::Table {
-                    dom: DomExpr::Empty(rec.lattice),
-                    elem: Box::new(rec.elem_ty.clone()),
-                    layout: poly_ir::LayoutHint::Affine,
-                },
-            },
+            Var(n) => binding_ty(env.get(n)?)?,
             Let {
                 name,
                 ty,
@@ -386,6 +381,17 @@ fn zero_ty(ty: &Ty) -> EvalResult<Value> {
         _ => Err(mismatch("scalar reduction")),
     }
 }
+fn binding_ty(binding: &Binding) -> Option<Ty> {
+    Some(match binding {
+        Binding::Value(v, ty) => ty.clone().or_else(|| value_ty(v))?,
+        Binding::Rec(rec) => Ty::Table {
+            dom: DomExpr::Empty(rec.lattice),
+            elem: Box::new(rec.elem_ty.clone()),
+            layout: poly_ir::LayoutHint::Affine,
+        },
+    })
+}
+
 fn value_ty(v: &Value) -> Option<Ty> {
     Some(match v {
         Value::Int(_) => Ty::Int,
@@ -396,33 +402,32 @@ fn value_ty(v: &Value) -> Option<Ty> {
             space: *space,
             dim: coords.len(),
         },
+        Value::Index { lattice, .. } => Ty::Index(DomExpr::Empty(*lattice)),
         Value::Table(t) => Ty::Table {
             dom: DomExpr::Empty(t.lattice),
             elem: Box::new(value_ty(t.entries.values().next()?)?),
             layout: poly_ir::LayoutHint::Affine,
         },
         Value::Tuple(items) => Ty::Tuple(items.iter().map(value_ty).collect::<Option<_>>()?),
-        _ => return None,
+        Value::Bandlimited(_) => return None,
     })
 }
 
-// A conservative structural degree test prevents using finite differences on nonlinear phases.
-fn degree(e: &Expr, var: &str) -> Option<usize> {
-    use ExprKind::*;
+fn contains_oscillatory_ops(e: &Expr) -> bool {
     match &e.kind {
-        ComplexLit(_) | FloatLit(_) | IntLit(_) | ParamRef(_) => Some(0),
-        Var(n) | LatticeCoord { var: n, .. } | IndexToVecR(n) => Some(usize::from(n == var)),
-        VecLit { elements, .. } => elements
-            .iter()
-            .try_fold(0, |d, e| Some(d.max(degree(e, var)?))),
-        Unary(UnaryOp::Neg | UnaryOp::IntToFloat | UnaryOp::FloatToComplex, e) => degree(e, var),
-        Binary(BinaryOp::Add | BinaryOp::Sub | BinaryOp::VecAdd | BinaryOp::VecSub, a, b) => {
-            Some(degree(a, var)?.max(degree(b, var)?))
-        }
-        Binary(BinaryOp::Mul | BinaryOp::Dot | BinaryOp::VecScale, a, b) => {
-            Some(degree(a, var)? + degree(b, var)?)
-        }
-        _ => None,
+        ExprKind::Unary(
+            UnaryOp::ExpI
+            | UnaryOp::Exp
+            | UnaryOp::Cos
+            | UnaryOp::Sin
+            | UnaryOp::Re
+            | UnaryOp::Im
+            | UnaryOp::Conj,
+            _,
+        ) => true,
+        ExprKind::Unary(_, x) => contains_oscillatory_ops(x),
+        ExprKind::Binary(_, a, b) => contains_oscillatory_ops(a) || contains_oscillatory_ops(b),
+        _ => false,
     }
 }
 

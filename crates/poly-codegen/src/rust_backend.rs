@@ -56,15 +56,6 @@ impl Backend for RustBackend {
     }
 }
 
-fn contains_exp_i(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Unary(UnaryOp::ExpI, _) => true,
-        ExprKind::Unary(_, x) => contains_exp_i(x),
-        ExprKind::Binary(_, a, b) => contains_exp_i(a) || contains_exp_i(b),
-        _ => false,
-    }
-}
-
 fn rust_ident(name: &str) -> String {
     match name {
         "self" | "super" | "crate" | "Self" => format!("fn_{name}"),
@@ -1061,7 +1052,7 @@ impl Compiler<'_> {
                     ty,
                 )
             }
-            ClosedSum { var, dom, body } => self.closed(var, dom, body, env)?,
+            ClosedSum { var, dom, .. } => self.closed(var, dom, env)?,
             Card(dom) => (
                 format!(
                     "i64::try_from({}).expect(\"cardinality overflow\")",
@@ -1190,13 +1181,7 @@ impl Compiler<'_> {
             },
         ))
     }
-    fn closed(
-        &mut self,
-        var: &str,
-        domain: &DomExpr,
-        body: &Expr,
-        env: &Env,
-    ) -> CodegenResult<Binding> {
+    fn closed(&mut self, var: &str, domain: &DomExpr, env: &Env) -> CodegenResult<Binding> {
         let dom = self.dom(domain)?;
         let info = self
             .checked
@@ -1205,9 +1190,7 @@ impl Compiler<'_> {
             .ok_or_else(|| unsupported("missing closed sum analysis"))?
             .clone();
         self.analytic_index += 1;
-        let mut inner = env.clone();
-        inner.insert(var.into(), (format!("v_{var}"), Ty::Index(domain.clone())));
-        let (_, ty) = self.expr(body, &inner)?;
+        let ty = info.ret_ty;
         match info.kind {
             AnalyticKind::Polynomial(weight) => {
                 let mut names = self.names.clone();
@@ -1246,53 +1229,50 @@ impl Compiler<'_> {
                     ty,
                 ))
             }
-            AnalyticKind::Exponential { .. } => self.exponential(var, &dom, body, &inner),
+            AnalyticKind::Oscillatory(plan) => {
+                let mut out = String::from("{ ");
+                let mut local = env.clone();
+                for (name, value, _) in &plan.hoisted {
+                    let (code, ty) = self.expr(value, &local)?;
+                    write!(out, "let v_{name} = {code}; ").unwrap();
+                    local.insert(name.clone(), (format!("v_{name}"), ty));
+                }
+                let d = dom.dim();
+                let brion = DiscreteBrion::compile(&dom)?;
+                out.push_str("let __eval_cone = |__eta: &[f64], __powers: &[usize]| -> Complex { ");
+                self.emit_cones(&mut out, &brion)?;
+                out.push_str("{ Complex::ZERO } }; let mut __total = Complex::ZERO; ");
+                for term in &plan.terms {
+                    let (coeff, _) = self.expr(&term.coeff, &local)?;
+                    let powers = term
+                        .powers
+                        .iter()
+                        .map(|p| format!("{p}usize"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if let Some(phase) = &term.phase {
+                        let mut inner = local.clone();
+                        inner.insert(var.into(), (format!("v_{var}"), Ty::Index(domain.clone())));
+                        let (code, _) = self.expr(phase, &inner)?;
+                        write!(out, "{{ let __phase = |v_{var}: Vec<i64>| -> f64 {{ {code} }};
+                            let __origin = __phase(vec![0; {d}]);
+                            let __eta = (0..{d}).map(|i| {{ let mut k = vec![0; {d}]; k[i] = 1; __phase(k) - __origin }}).collect::<Vec<_>>();
+                            __total = __total + ({coeff}) * Complex::exp_i(__origin) * __eval_cone(&__eta, &[{powers}]); }} ").unwrap();
+                    } else {
+                        write!(out, "__total = __total + ({coeff}) * __eval_cone(&[0.0; {d}], &[{powers}]); ").unwrap();
+                    }
+                }
+                out.push_str(if plan.ret_ty == Ty::Float {
+                    "__total.re }"
+                } else {
+                    "__total }"
+                });
+                Ok((out, plan.ret_ty))
+            }
         }
     }
-    fn exponential(
-        &mut self,
-        var: &str,
-        dom: &Dom,
-        body: &Expr,
-        env: &Env,
-    ) -> CodegenResult<Binding> {
-        let ExprKind::Unary(UnaryOp::ExpI, phase) = &body.kind else {
-            if let ExprKind::Unary(UnaryOp::Neg, inner) = &body.kind {
-                let code = self.exponential(var, dom, inner, env)?.0;
-                return Ok((format!("(-({code}))"), Ty::Complex));
-            }
-            if let ExprKind::Binary(op, a, b) = &body.kind {
-                let (lhs, rhs) = match op {
-                    BinaryOp::Add | BinaryOp::Sub => (
-                        self.exponential(var, dom, a, env)?.0,
-                        self.exponential(var, dom, b, env)?.0,
-                    ),
-                    BinaryOp::Mul => {
-                        if contains_exp_i(a) {
-                            (self.exponential(var, dom, a, env)?.0, self.expr(b, env)?.0)
-                        } else {
-                            (self.expr(a, env)?.0, self.exponential(var, dom, b, env)?.0)
-                        }
-                    }
-                    _ => return Err(unsupported("exponential integrand")),
-                };
-                let symbol = match op {
-                    BinaryOp::Add => "+",
-                    BinaryOp::Sub => "-",
-                    _ => "*",
-                };
-                return Ok((format!("(({lhs}) {symbol} ({rhs}))"), Ty::Complex));
-            }
-            return Err(unsupported("exponential integrand"));
-        };
-        let (phase, _) = self.expr(phase, env)?;
-        let d = dom.dim();
-        let brion = DiscreteBrion::compile(dom)?;
-        let card = math::polynomial(&brion.ehrhart_card()?, &self.params(), &[], false)?;
-        let mut out = format!(
-            "{{ let phase = |v_{var}: Vec<i64>| -> f64 {{ {phase} }}; let origin=phase(vec![0;{d}]); let eta=(0..{d}).map(|i| {{let mut k=vec![0;{d}]; k[i]=1; phase(k)-origin}}).collect::<Vec<_>>(); "
-        );
-        write!(out,"if eta.iter().all(|x| (x/std::f64::consts::TAU).fract() == 0.0) {{ Complex::exp_i(origin) * ({card} as f64) }} else ").unwrap();
+
+    fn emit_cones(&self, out: &mut String, brion: &DiscreteBrion) -> CodegenResult<()> {
         for chamber in brion.chambers() {
             let guard = math::guard(
                 &isl::Set::from_basic_set(chamber.chamber.clone()),
@@ -1323,10 +1303,9 @@ impl Compiler<'_> {
                     .join(", ");
                 cones.push(format!("({}, vec![{apex}], vec![{rays}])", cone.sign));
             }
-            write!(out, "if {guard} {{ __poly_rt::eval_unimodular_cone_exp(&eta, &[{}]) * Complex::exp_i(origin) }} else ",cones.join(", ")).unwrap();
+            write!(out, "if {guard} {{ __poly_rt::eval_unimodular_cone_poly_exp(__eta, __powers, &[{}]) }} else ",cones.join(", ")).unwrap();
         }
-        out.push_str("{ Complex::ZERO } }");
-        Ok((out, Ty::Complex))
+        Ok(())
     }
 }
 

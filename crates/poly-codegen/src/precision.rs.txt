@@ -200,12 +200,23 @@ impl Wide {
     }
     fn float(&self, precision: usize) -> f64 {
         let shift = self.bits().saturating_sub(53);
-        let mantissa = self
+        let mut mantissa = self
             .shr(shift)
             .words
             .iter()
             .rev()
             .fold(0.0, |a, &w| a * 4294967296.0 + f64::from(w));
+        // Round to nearest, ties to even. Truncation can lose one ulp
+        // when cancellation leaves an integer just below its exact value.
+        if shift > 0 {
+            let halfway = Wide::integer(1).shl(shift - 1);
+            let remainder = self.sub(&self.shr(shift).shl(shift));
+            match remainder.cmp_abs(&halfway) {
+                std::cmp::Ordering::Greater => mantissa += 1.0,
+                std::cmp::Ordering::Equal if mantissa % 2.0 != 0.0 => mantissa += 1.0,
+                _ => {}
+            }
+        }
         let leading = self.bits().min(53).saturating_sub(1) as i32;
         let value = (mantissa * 2.0_f64.powi(-leading))
             * 2.0_f64.powi(shift as i32 - precision as i32 + leading);
@@ -335,55 +346,167 @@ impl FixedPrecision {
             })
             .collect()
     }
+    // Invert 1-q exp(t), removing a leading t at a pole.
+    fn ray_series(&self, phase: &Wide, order: usize) -> Vec<WideComplex> {
+        let shift = usize::from(phase.zero());
+        let exp = self.exponential(phase);
+        let mut denominator = vec![WideComplex::default(); order + 1 + shift];
+        denominator[0] = self.real(1).add(&exp.clone().neg());
+        let mut coefficient = exp;
+        for (j, value) in denominator.iter_mut().enumerate().skip(1) {
+            coefficient = Self::divide_integer(&coefficient, j as i128);
+            *value = coefficient.clone().neg();
+        }
+        let denominator = &denominator[shift..];
+        let mut reciprocal = vec![WideComplex::default(); order + 1];
+        reciprocal[0] = self.div(&self.real(1), &denominator[0]);
+        for j in 1..=order {
+            let sum = (1..=j).fold(WideComplex::default(), |s, i| {
+                s.add(&self.mul(&denominator[i], &reciprocal[j - i]))
+            });
+            reciprocal[j] = self.div(&sum.neg(), &denominator[0]);
+        }
+        reciprocal
+    }
+
     fn cone(
         &self,
         sign: i8,
         apex: &[i128],
         rays: &[Vec<i128>],
         eta: &[Wide],
-        direction: &[i128],
+        direction: &mut [Wide],
+        powers: &[usize],
     ) -> WideComplex {
+        let exp_apex = self.exponential(&self.phase(apex, eta));
         let phases = rays.iter().map(|r| self.phase(r, eta)).collect::<Vec<_>>();
-        let order = phases.iter().filter(|p| p.zero()).count();
-        let delta = |v: &[i128]| v.iter().zip(direction).map(|(a, b)| a * b).sum::<i128>();
-        let mut series = vec![WideComplex::default(); order + 1];
-        series[0] = self.real(i128::from(sign));
-        for (ray, phase) in rays.iter().zip(phases) {
-            let shift = usize::from(phase.zero());
-            let exp = self.exponential(&phase);
-            let mut denominator = vec![WideComplex::default(); order + 1 + shift];
-            denominator[0] = self.real(1).add(&exp.clone().neg());
-            let step = self.real(delta(ray));
-            let mut coefficient = exp;
-            for (j, value) in denominator.iter_mut().enumerate().skip(1) {
-                coefficient = Self::divide_integer(&self.mul(&coefficient, &step), j as i128);
-                *value = coefficient.clone().neg();
-            }
-            let denominator = &denominator[shift..];
-            let mut reciprocal = vec![WideComplex::default(); order + 1];
-            reciprocal[0] = self.div(&self.real(1), &denominator[0]);
+        let order = phases.iter().filter(|p| p.zero()).count() + powers.iter().sum::<usize>();
+        let factors = phases
+            .iter()
+            .map(|p| (p.zero(), self.ray_series(p, order)))
+            .collect::<Vec<_>>();
+        let mut total = WideComplex::default();
+        shifts(direction, powers, 0, i64::from(sign), &mut |dir, weight| {
+            let step = project(apex, dir);
+            let mut series = vec![self.real(1)];
             for j in 1..=order {
-                let sum = (1..=j).fold(WideComplex::default(), |s, i| {
-                    s.add(&self.mul(&denominator[i], &reciprocal[j - i]))
-                });
-                reciprocal[j] = self.div(&sum.neg(), &denominator[0]);
+                series.push(Self::divide_integer(&series[j - 1].scale(&step), j as i128));
             }
-            series = self.multiply_series(&series, &reciprocal);
-        }
-        let mut numerator = vec![WideComplex::default(); order + 1];
-        numerator[0] = self.exponential(&self.phase(apex, eta));
-        let step = self.real(delta(apex));
-        for j in 1..=order {
-            numerator[j] = Self::divide_integer(&self.mul(&numerator[j - 1], &step), j as i128);
-        }
-        self.multiply_series(&series, &numerator).pop().unwrap()
+            for (ray, (pole, coefficients)) in rays.iter().zip(&factors) {
+                let c = project(ray, dir);
+                let mut power = Wide::integer(1);
+                let scaled = coefficients
+                    .iter()
+                    .enumerate()
+                    .map(|(j, b)| {
+                        // At a pole the regularized factor uses c^(j-1).
+                        if *pole && j == 0 {
+                            WideComplex {
+                                re: b.re.div(&c),
+                                im: Wide::default(),
+                            }
+                        } else {
+                            let term = b.scale(&power);
+                            power = power.mul(&c);
+                            term
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                series = self.multiply_series(&series, &scaled);
+            }
+            total = total.add(&series[order].scale(&Wide::integer(i128::from(weight))));
+        });
+        self.mul(&total, &exp_apex)
     }
 }
-fn precise_cones(
+
+impl WideComplex {
+    fn scale(&self, factor: &Wide) -> Self {
+        Self {
+            re: self.re.mul(factor),
+            im: self.im.mul(factor),
+        }
+    }
+}
+
+fn project(v: &[i128], dir: &[Wide]) -> Wide {
+    v.iter().zip(dir).fold(Wide::default(), |s, (&a, b)| {
+        s.add(&Wide::integer(a).mul(b))
+    })
+}
+
+// Mixed differences extract the monomial with the factorial already cancelled.
+fn shifts(
+    dir: &mut [Wide],
+    powers: &[usize],
+    i: usize,
+    weight: i64,
+    visit: &mut impl FnMut(&[Wide], i64),
+) {
+    if i == powers.len() {
+        visit(dir, weight);
+        return;
+    }
+    let original = dir[i].clone();
+    let mut binomial = weight;
+    for j in 0..=powers[i] {
+        dir[i] = original.add(&Wide::integer(j as i128));
+        let remaining = powers[i] - j;
+        let signed = if remaining.is_multiple_of(2) {
+            binomial
+        } else {
+            -binomial
+        };
+        shifts(dir, powers, i + 1, signed, visit);
+        binomial = binomial * remaining as i64 / (j + 1) as i64;
+    }
+    dir[i] = original;
+}
+
+fn precise_cones_poly(
     eta: &[f64],
+    powers: &[usize],
     cones: &[(i8, Vec<i128>, Vec<Vec<i128>>)],
-    direction: &[i128],
 ) -> Complex {
+    let degree = powers.iter().sum::<usize>();
+    let rays = || cones.iter().flat_map(|(_, _, rays)| rays);
+    let mut direction = (1i128..)
+        .map(|base| {
+            let mut power = Wide::integer(1);
+            (0..eta.len())
+                .map(|_| {
+                    let v = power.clone();
+                    power = power.mul(&Wide::integer(base));
+                    v
+                })
+                .collect::<Vec<_>>()
+        })
+        .find(|dir| rays().all(|r| !project(r, dir).zero()))
+        .unwrap();
+    // Keep projections nonzero for every shift, even with large signed rays.
+    let abs = |x| {
+        let mut v = Wide::integer(x);
+        v.negative = false;
+        v
+    };
+    let scale = rays()
+        .flatten()
+        .fold(Wide::integer(1), |s, &a| s.add(&abs(a)))
+        .mul(&Wide::integer((degree + 1) as i128));
+    for v in &mut direction {
+        *v = v.mul(&scale);
+    }
+    let max_dir = direction
+        .iter()
+        .zip(powers)
+        .map(|(v, &p)| v.add(&Wide::integer(p as i128)))
+        .collect::<Vec<_>>();
+    let bound = |v: &[i128]| {
+        v.iter()
+            .zip(&max_dir)
+            .fold(Wide::default(), |s, (&a, b)| s.add(&abs(a).mul(b)))
+            .bits()
+    };
     // Every finite binary64 is represented exactly with 1074 fractional bits.
     // Use that representation to estimate cancellation before choosing precision.
     let exact_eta = eta
@@ -407,18 +530,14 @@ fn precise_cones(
             .filter(|p| !p.zero())
             .map(|p| 1074usize.saturating_sub(p.bits()) + 1)
             .sum::<usize>();
-        let magnitude = apex
-            .iter()
-            .chain(rays.iter().flatten())
-            .map(|v| (v.unsigned_abs().checked_ilog2().unwrap_or(0) + 1) as usize)
-            .max()
-            .unwrap_or(1);
+        let magnitude = rays.iter().fold(bound(apex).max(1), |m, r| m.max(bound(r)));
+        let order = poles + degree;
         bits = bits.max(
-            128 + 2 * (poles + 3) * loss + 2 * (poles + 1) * (magnitude + 64) + 16 * rays.len(),
+            128 + 2 * (order + 3) * loss + 2 * (order + 1) * (magnitude + 64) + 16 * rays.len(),
         );
     }
     // Exact fractional inputs and enough extra bits for Laurent cancellation.
-    bits = bits.max(1074);
+    bits = bits.max(1074) + 2 * degree;
     let precision = FixedPrecision::new(bits);
     let eta = eta
         .iter()
@@ -427,7 +546,7 @@ fn precise_cones(
     let sum = cones
         .iter()
         .fold(WideComplex::default(), |sum, (sign, apex, rays)| {
-            sum.add(&precision.cone(*sign, apex, rays, &eta, direction))
+            sum.add(&precision.cone(*sign, apex, rays, &eta, &mut direction, powers))
         });
     Complex::new(sum.re.float(bits), sum.im.float(bits))
 }
