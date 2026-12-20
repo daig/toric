@@ -17,6 +17,7 @@ pub(crate) fn parse(parser: Parser) -> Result<Program> {
         params: Vec::new(),
         locals: BTreeMap::new(),
         coords: BTreeMap::new(),
+        poly_locals: BTreeMap::new(),
         kernels: BTreeMap::new(),
     };
     while !lower.parser.peek().is_empty() {
@@ -31,7 +32,21 @@ struct Lower {
     params: Vec<ParamDecl>,
     locals: BTreeMap<String, Ty>,
     coords: BTreeMap<String, (String, usize)>,
-    kernels: BTreeMap<String, (SpaceId, PolyExpr, bool)>,
+    poly_locals: BTreeMap<String, (SpaceId, PolyId)>,
+    kernels: BTreeMap<String, Kernel>,
+}
+
+// Space, polytope, inverse transform, Hausdorff measure.
+type Kernel = (SpaceId, PolyExpr, bool, bool);
+
+fn fourier_flags(name: &str) -> Option<(bool, bool)> {
+    match name {
+        "fourier" => Some((false, false)),
+        "inv_fourier" => Some((true, false)),
+        "hausdorff_fourier" => Some((false, true)),
+        "inv_hausdorff_fourier" => Some((true, true)),
+        _ => None,
+    }
 }
 
 type Aff = (BTreeMap<String, Rat>, Rat);
@@ -344,6 +359,24 @@ impl Lower {
     #[allow(clippy::many_single_char_names)]
     #[allow(clippy::too_many_lines)]
     fn poly(&mut self, n: &Node) -> Result<(SpaceId, PolyExpr)> {
+        let (base, args) = match &n.kind {
+            Kind::Index(base, args) => (base.as_ref(), args.as_slice()),
+            _ => (n, &[][..]),
+        };
+        if let Some(name) = base.atom()
+            && let Some(&(space, id)) = self.poly_locals.get(name)
+        {
+            if !args.is_empty() {
+                return Err(n.error("facet variable cannot take parameters"));
+            }
+            return Ok((
+                space,
+                PolyExpr::Ref {
+                    id,
+                    param_args: vec![],
+                },
+            ));
+        }
         if let Ok((name, args)) = reference(n)
             && let Some(i) = self.program.polys.iter().position(|p| p.name == name)
         {
@@ -428,6 +461,9 @@ impl Lower {
                 Ok((
                     s,
                     match name {
+                        "boundary" => PolyExpr::Boundary(p),
+                        "hull" | "convex_hull" => PolyExpr::ConvexHull(p),
+                        "polar" => PolyExpr::Polar(p),
                         "interior" => PolyExpr::Interior(p),
                         "rel_int" => PolyExpr::RelInt(p),
                         "closure" => PolyExpr::Closure(p),
@@ -894,6 +930,7 @@ impl Lower {
     ) -> Result<()> {
         self.locals.clear();
         self.coords.clear();
+        self.poly_locals.clear();
         self.kernels.clear();
         self.parser.expect("(")?;
         let mut args = Vec::new();
@@ -950,15 +987,15 @@ impl Lower {
                 None
             };
             self.parser.expect("=")?;
-            if matches!(self.parser.peek(), "fourier" | "inv_fourier") {
+            if fourier_flags(self.parser.peek()).is_some() {
                 let n = self.parser.expr(0)?;
                 if let Ok((kind, [p])) = call(&n)
-                    && matches!(kind, "fourier" | "inv_fourier")
+                    && let Some((inverse, hausdorff)) = fourier_flags(kind)
                 {
                     let (space, poly) = self.poly(p)?;
                     let old_kernel = self
                         .kernels
-                        .insert(name.clone(), (space, poly, kind == "inv_fourier"));
+                        .insert(name.clone(), (space, poly, inverse, hausdorff));
                     self.parser.expect(";")?;
                     let body = self.block(expected)?;
                     self.kernels.remove(&name);
@@ -1155,6 +1192,24 @@ impl Lower {
             | DomExpr::Translate { dom: a, .. } => self.dom_lattice(a),
         }
     }
+    fn vector_ty(&self, space: SpaceId) -> Ty {
+        Ty::VecR {
+            space,
+            dim: self.program.space(space).space.dim(),
+        }
+    }
+
+    fn body_ty(&mut self, name: &str, ty: Ty, body: &Expr) -> Option<Ty> {
+        let old = self.locals.insert(name.into(), ty);
+        let result = self.expr_ty(body);
+        if let Some(old) = old {
+            self.locals.insert(name.into(), old);
+        } else {
+            self.locals.remove(name);
+        }
+        result
+    }
+
     #[allow(clippy::too_many_lines)]
     fn expr_ty(&mut self, e: &Expr) -> Option<Ty> {
         match &e.kind {
@@ -1165,14 +1220,16 @@ impl Lower {
                 body,
             } => {
                 let ty = ty.clone().or_else(|| self.expr_ty(value))?;
-                let old = self.locals.insert(name.clone(), ty);
-                let result = self.expr_ty(body);
-                if let Some(old) = old {
-                    self.locals.insert(name.clone(), old);
-                } else {
-                    self.locals.remove(name);
-                }
-                result
+                self.body_ty(name, ty, body)
+            }
+            ExprKind::FacetSum {
+                facet_poly,
+                normal_var,
+                body,
+                ..
+            } => {
+                let space = self.program.poly(*facet_poly).space;
+                self.body_ty(normal_var, self.vector_ty(space), body)
             }
             ExprKind::RecTable {
                 dom,
@@ -1188,9 +1245,14 @@ impl Lower {
             ExprKind::IntLit(_)
             | ExprKind::ParamRef(_)
             | ExprKind::LatticeCoord { .. }
+            | ExprKind::PolyDim(_)
             | ExprKind::Card(_) => Some(Ty::Int),
-            ExprKind::FloatLit(_) | ExprKind::Vol(_) | ExprKind::LatticeDet(_) => Some(Ty::Float),
+            ExprKind::FloatLit(_)
+            | ExprKind::HausdorffVol(_)
+            | ExprKind::Vol(_)
+            | ExprKind::LatticeDet(_) => Some(Ty::Float),
             ExprKind::ComplexLit(_)
+            | ExprKind::HausdorffFourierEval { .. }
             | ExprKind::FourierEval { .. }
             | ExprKind::BandlimitedEval { .. } => Some(Ty::Complex),
             ExprKind::BoolLit(_) => Some(Ty::Bool),
@@ -1502,6 +1564,8 @@ impl Lower {
                     }
                 } else if self.locals.contains_key(s) {
                     ExprKind::Var(s.clone())
+                } else if self.poly_locals.contains_key(s) {
+                    return Err(n.error("expected a runtime value, found a facet polytope"));
                 } else if self.params.iter().any(|p| p.name == *s) {
                     ExprKind::ParamRef(s.clone())
                 } else if s == "true" || s == "false" {
@@ -1648,6 +1712,36 @@ impl Lower {
                 }
             }
             Kind::Call(base, args) => return self.runtime_call(n, base, args),
+            Kind::FacetSum(facet, normal, source, body) => {
+                let (space, poly) = self.poly(source)?;
+                let name = format!(
+                    "__facet_{}_{}_{facet}",
+                    self.program.polys.len(),
+                    n.span.start
+                );
+                let facet_poly = self
+                    .program
+                    .add_poly(name, space, vec![], PolyExpr::Empty(space));
+                let saved = (
+                    self.locals.clone(),
+                    self.coords.clone(),
+                    self.poly_locals.clone(),
+                );
+                self.coords.remove(facet);
+                self.coords.remove(normal);
+                self.locals.remove(facet);
+                self.poly_locals.remove(normal);
+                self.poly_locals.insert(facet.clone(), (space, facet_poly));
+                self.locals.insert(normal.clone(), self.vector_ty(space));
+                let body = self.runtime(body, expected);
+                (self.locals, self.coords, self.poly_locals) = saved;
+                ExprKind::FacetSum {
+                    poly,
+                    facet_poly,
+                    normal_var: normal.clone(),
+                    body: Box::new(body?),
+                }
+            }
             Kind::Comprehension(op, var, names, domain, body) => {
                 let dom = self.pattern_dom(names, domain)?;
                 let var = var.clone();
@@ -1702,30 +1796,33 @@ impl Lower {
         }
         Ok(e)
     }
+    fn fourier_eval(
+        &mut self,
+        (space, poly, inverse, hausdorff): Kernel,
+        arg: &Node,
+    ) -> Result<ExprKind> {
+        let arg = self.runtime(arg, Some(&self.vector_ty(space)))?;
+        let arg = Box::new(self.promote(arg));
+        Ok(if hausdorff {
+            ExprKind::HausdorffFourierEval { poly, arg, inverse }
+        } else {
+            ExprKind::FourierEval { poly, arg, inverse }
+        })
+    }
+
     #[allow(clippy::many_single_char_names)]
     #[allow(clippy::too_many_lines)]
     fn runtime_call(&mut self, n: &Node, base: &Node, args: &[Node]) -> Result<Expr> {
         if let Kind::Call(_, _) = &base.kind
             && let Ok((name, [p])) = call(base)
-            && matches!(name, "fourier" | "inv_fourier")
+            && let Some((inverse, hausdorff)) = fourier_flags(name)
         {
             let [arg] = args else {
                 return Err(n.error("expected Fourier argument"));
             };
             let (s, poly) = self.poly(p)?;
-            let ty = Ty::VecR {
-                space: s,
-                dim: self.program.space(s).space.dim(),
-            };
-            let arg = self.runtime(arg, Some(&ty))?;
-            return Ok(Expr::with_span(
-                ExprKind::FourierEval {
-                    poly,
-                    arg: Box::new(self.promote(arg)),
-                    inverse: name == "inv_fourier",
-                },
-                n.span,
-            ));
+            let kind = self.fourier_eval((s, poly, inverse, hausdorff), arg)?;
+            return Ok(Expr::with_span(kind, n.span));
         }
         if let Kind::Field(receiver, method) = &base.kind {
             let mut all = vec![receiver.as_ref().clone()];
@@ -1739,6 +1836,8 @@ impl Lower {
         let (name, param_args) = reference(base)?;
         let kind = match (name, args) {
             ("card", [a]) => ExprKind::Card(self.dom(a)?.1),
+            ("dim", [a]) => ExprKind::PolyDim(self.poly(a)?.1),
+            ("hausdorff_vol", [a]) => ExprKind::HausdorffVol(self.poly(a)?.1),
             ("vol", [a]) => ExprKind::Vol(self.poly(a)?.1),
             ("det", [a]) => ExprKind::LatticeDet(self.lattice(a)?),
             ("bandlimited", [p, l, w, s]) => ExprKind::BandlimitedMake {
@@ -1837,6 +1936,7 @@ impl Lower {
                 };
                 let phase = if name == "exp"
                     && !self.locals.contains_key("i")
+                    && !self.poly_locals.contains_key("i")
                     && !self.coords.contains_key("i")
                     && !self.params.iter().any(|p| p.name == "i")
                 {
@@ -1865,17 +1965,7 @@ impl Lower {
                 ExprKind::Unary(op, Box::new(a))
             }
             (name, [arg]) if self.kernels.contains_key(name) => {
-                let (space, poly, inverse) = self.kernels[name].clone();
-                let ty = Ty::VecR {
-                    space,
-                    dim: self.program.space(space).space.dim(),
-                };
-                let a = self.runtime(arg, Some(&ty))?;
-                ExprKind::FourierEval {
-                    poly,
-                    arg: Box::new(self.promote(a)),
-                    inverse,
-                }
+                self.fourier_eval(self.kernels[name].clone(), arg)?
             }
             _ => ExprKind::Call {
                 func: name.into(),

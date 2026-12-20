@@ -492,3 +492,184 @@ fn rational_witnesses() {
         assert!(!rendered.contains("RatVec") && !rendered.contains("Some("));
     }
 }
+
+fn assert_float(value: &Value, expected: f64) {
+    let Value::Float(x) = value else {
+        panic!("expected float, got {value:?}")
+    };
+    assert!((x - expected).abs() < 1e-11, "{x} != {expected}");
+}
+
+#[test]
+fn permutohedron_intrinsic_geometry() {
+    let p = checked(
+        r"
+        poly Perm3 = conv([1,2,3], [1,3,2], [2,1,3], [2,3,1], [3,1,2], [3,2,1]);
+        fn measures[t: Int | t >= 1]() -> (Int, Float, Float, Float, Int, Float) {
+            (dim(Perm3), vol(Perm3), hausdorff_vol(Perm3), hausdorff_vol(t * Perm3),
+             dim(boundary(Perm3)), hausdorff_vol(boundary(Perm3)))
+        }
+        fn transforms() -> (Complex, Complex, Complex, Complex) {
+            let hf = hausdorff_fourier(Perm3);
+            let inv = inv_hausdorff_fourier(Perm3);
+            (hf([0,0,0]), hausdorff_fourier(Perm3)([0.37,0.37,0.37]),
+             inv([0.37,0.37,0.37]), inv_hausdorff_fourier(Perm3)([0.37,0.37,0.37]))
+        }
+    ",
+    );
+    let ctx = isl::Context::new();
+    let Value::Tuple(m) = eval_function(&ctx, &p, "measures", &[3], &[]).unwrap() else {
+        panic!()
+    };
+    let area = 3. * 3f64.sqrt();
+    assert_eq!(m[0], Value::Int(2));
+    assert_float(&m[1], 0.);
+    assert_float(&m[2], area);
+    assert_float(&m[3], 9. * area);
+    assert_eq!(m[4], Value::Int(1));
+    assert_float(&m[5], 6. * 2f64.sqrt());
+    let Value::Tuple(v) = eval_function(&ctx, &p, "transforms", &[], &[]).unwrap() else {
+        panic!()
+    };
+    // Every point lies in x + y + z = 6, so this frequency has constant phase.
+    let phase = Complex::exp_i(-std::f64::consts::TAU * 6. * 0.37) * area;
+    assert!((complex(&v[0]) - Complex::from_real(area)).norm() < 1e-11);
+    assert!((complex(&v[1]) - phase).norm() < 1e-11);
+    assert!((complex(&v[2]) - phase.conj()).norm() < 1e-11);
+    assert!((complex(&v[3]) - phase.conj()).norm() < 1e-11);
+}
+
+#[test]
+fn picks_theorem() {
+    let p = checked(
+        r"
+        poly TriPick = conv([0,0], [4,0], [0,3]);
+        fn pick() -> Bool {
+            vol(TriPick) == float(card(interior(TriPick) @ Z^2))
+                + 0.5 * float(card(boundary(TriPick) @ Z^2)) - 1.0
+        }
+    ",
+    );
+    assert_eq!(
+        eval_function(&isl::Context::new(), &p, "pick", &[], &[]).unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn polar_and_convex_hull() {
+    let p = checked(
+        r"
+        poly Cube = { [x,y,z]: R^3 | -1 <= x <= 1 and -1 <= y <= 1 and -1 <= z <= 1 };
+        poly L_centered = { [x,y]: R^2 | -1 <= x <= 2 and -1 <= y <= 1 }
+                        | { [x,y]: R^2 | -1 <= x <= 1 and -1 <= y <= 2 };
+        fn duals() -> (Float, Float, Float) {
+            (vol(polar(Cube)), vol(polar(polar(L_centered)) \ hull(L_centered)),
+             vol(convex_hull(L_centered)))
+        }
+    ",
+    );
+    let Value::Tuple(v) = eval_function(&isl::Context::new(), &p, "duals", &[], &[]).unwrap()
+    else {
+        panic!()
+    };
+    assert_float(&v[0], 4. / 3.);
+    assert_float(&v[1], 0.);
+    assert_float(&v[2], 8.5);
+}
+
+#[test]
+fn geometry_diagnostics() {
+    for (function, message) in [
+        ("fn bad() -> Float { vol(polar(P)) }", "origin"),
+        (
+            "fn bad[t: Int | t >= 1]() -> Complex { hausdorff_fourier(t * P)([0,0]) }",
+            "hausdorff_fourier requires a non-parametric",
+        ),
+    ] {
+        let source = format!("poly P = {{ [x,y]: R^2 | 0 <= x <= 1 and 0 <= y <= 1 }}; {function}");
+        let p = parse_program(&source).unwrap();
+        let errors = check_program(&isl::Context::new(), &p, TypeckOptions::default()).unwrap_err();
+        assert!(errors[0].to_string().contains(message), "{errors:?}");
+    }
+    for (body, message) in [
+        (
+            "facet_sum (F,F) in P => dim(F)",
+            "duplicate facet_sum binding name",
+        ),
+        (
+            "facet_sum (F,n) in P => dim(F[1])",
+            "facet variable cannot take parameters",
+        ),
+    ] {
+        let source = format!("poly P = conv([0,0],[1,0],[0,1]); fn bad() -> Int {{ {body} }}");
+        assert_eq!(parse_program(&source).unwrap_err()[0].message, message);
+    }
+}
+
+#[test]
+fn assertion_parameters_inside_poly_operators() {
+    for op in ["boundary", "hull", "convex_hull", "polar"] {
+        let p = parse_program(&format!(
+            r"
+            poly P[t: Int] = {{ [x]: R^1 | -t <= x <= t }};
+            static_assert!(packs({op}(P[k]), Z^1));
+        "
+        ))
+        .unwrap();
+        assert_eq!(p.param_static_asserts[0].params[0].name, "k");
+    }
+}
+
+#[test]
+fn pyramid_stokes() {
+    let p = checked(
+        r"
+        poly Pyr = conv([0,0,0],[2,0,0],[0,2,0],[2,2,0],[1,1,2]);
+        fn stokes(xi: R^3, w: R^3) -> (Complex, Complex, R^3) {
+            let projected = facet_sum (F, n) in Pyr => dot(w, n) * hausdorff_fourier(F)(xi);
+            let vector = facet_sum (F, n) in Pyr => re(hausdorff_fourier(F)(xi)) * n;
+            (-2.0 * pi * i * fourier(Pyr)(xi), projected, vector)
+        }
+    ",
+    );
+    let xi = [0.19, -0.21, 0.31];
+    let w = [0.4, 0.7, -0.2];
+    let args = [xi, w].map(|v| Value::VecR {
+        space: SpaceId(0),
+        coords: v.to_vec(),
+    });
+    let Value::Tuple(v) = eval_function(&isl::Context::new(), &p, "stokes", &[], &args).unwrap()
+    else {
+        panic!()
+    };
+    let factor = complex(&v[0]);
+    let dot = xi.iter().zip(w).map(|(x, y)| x * y).sum::<f64>();
+    assert!((complex(&v[1]) - factor * dot).norm() < 1e-11);
+    let Value::VecR { coords, .. } = &v[2] else {
+        panic!()
+    };
+    assert_eq!(coords.len(), 3);
+    for (actual, x) in coords.iter().zip(xi) {
+        assert!((actual - factor.re * x).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn facet_bindings_shadow_and_restore_outer_names() {
+    let p = checked(
+        r"
+        poly F = conv([0,0], [1,0], [0,1]);
+        fn scoped(n: Int) -> (Int, Int, Int) {
+            let total = facet_sum (F, n) in F =>
+                dim(F) + dim(boundary(F)) + card(F @ Z^2);
+            (total, dim(F), n)
+        }
+    ",
+    );
+    // Each of the three edges has dimension one and two lattice points.
+    assert_eq!(
+        eval_function(&isl::Context::new(), &p, "scoped", &[], &[Value::Int(7)]).unwrap(),
+        Value::Tuple(vec![Value::Int(9), Value::Int(2), Value::Int(7)])
+    );
+}
