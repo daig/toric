@@ -8,11 +8,12 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const EXAMPLES: [&str; 4] = [
+const EXAMPLES: [&str; 5] = [
     "01_bcc_shannon_dealiasing.poly",
     "02_hexagonal_a2_sampling.poly",
     "03_robins_ehrhart_brion.poly",
     "04_wavefront_and_packed_tri.poly",
+    "05_permutohedron_stokes_polar.poly",
 ];
 
 struct Scratch(PathBuf);
@@ -130,6 +131,35 @@ fn run_spectral_examples() {
     );
     real_complex(&run(1, &["--fn", "dealiased", "--arg", "[0,0]"]), 0.75);
     assert!(run(1, &["--fn", "make"]).contains("Bandlimited"));
+    assert_eq!(run(4, &["--fn", "perm_dim"]), "2");
+    near(
+        run(4, &["--fn", "perm_area", "--params", "2"])
+            .parse()
+            .unwrap(),
+        12.0 * 3.0_f64.sqrt(),
+    );
+    near(
+        run(4, &["--fn", "perm_perimeter"]).parse().unwrap(),
+        6.0 * 2.0_f64.sqrt(),
+    );
+    near(run(4, &["--fn", "cross_vol"]).parse().unwrap(), 4.0 / 3.0);
+    near(run(4, &["--fn", "pick_residual"]).parse().unwrap(), 0.0);
+    near(
+        run(
+            4,
+            &[
+                "--fn",
+                "stokes_residual",
+                "--arg",
+                "[0.7,-0.3,1.1]",
+                "--arg",
+                "[0.23,-0.41,0.17]",
+            ],
+        )
+        .parse()
+        .unwrap(),
+        0.0,
+    );
 }
 
 #[test]

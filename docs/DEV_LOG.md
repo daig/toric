@@ -62,13 +62,22 @@ Stress-testing `poly` across all 15 chapters of Sinai Robins' *Fourier Analysis 
 
 ---
 
-## 4. Remaining High-Leverage v2 Candidates
+## 4. v2 Pass 2 — Intrinsic Lower-Dimensional Hausdorff Geometry, Oriented Facets, & Polar Duality (Completed)
 
-1. **Intrinsic Lower-Dimensional Hausdorff Geometry (`vol_k`, `fourier_k`), Face-Poset Queries, & Polar Duality (`polar(P)`):**
-   Expose $k$-dimensional Gram-restricted Hausdorff volume and Fourier kernels on codimension-$\ge 1$ polytopes (e.g., Permutohedron $\wp_3$) and boundary facets $G \subset \partial \mathcal{P}$ (Robins Ch. 12 Stokes vector identities, Ch. 9 surface bounds, and Ch. 8 reflexive polar duality).
+1. **Ambient vs. Intrinsic Hausdorff Measures (`poly-geom`, `poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
+   - Preserved `vol(P)` and `fourier(P)` as ambient $d$-dimensional Lebesgue measure while adding `dim(P)` (`-1` on empty, `0..=d` via LP equality rank without vertex enumeration), `hausdorff_vol(P)` (including Stage-1 positive dilations/translations $t^k \mathrm{vol}_k(P)$), and `hausdorff_fourier(P)` / `inv_hausdorff_fourier(P)` over the top-dimensional stratum $k = \dim(P)$.
+   - Unified `FourierSimplex` across all intrinsic dimensions $0 \le k \le d$ via exact rational Gram-restricted Jacobians $J_\Delta = \sqrt{\det(E^T G E)}$ and affine-flat grouping in $\mathbb{Q}^k$.
 
-2. **First-Class Finite Coset Quotient Index Sets (`L_fine / L_coarse : Ix`), Congruence `Dom`s, & Coset-Split Multi-Buffer Layouts:**
+2. **Relative `boundary(P)`, `hull(P)`, `polar(P)`, & Static `facet_sum` (`poly-geom`, `poly-typeck`, `poly-syntax`):**
+   - Added affine-flat-grouped `rel_int` and single-piece fast `boundary(P)` ($E_8$ 7D boundary dimension verified in ~0.8 s without vertex enumeration), $\mathbb{Q}^d$ `hull(P)` (`convex_hull`), and ambient-Gram `polar(P)` ($0 \in \mathrm{int}(\mathrm{hull}(P))$).
+   - Added compile-time unrolled `facet_sum (F, n) in P => body` over exterior oriented $(k-1)$-facets and $G$-unit outward normals (cancelling internal shared seams on non-convex NNC unions), showcased in `examples/05_permutohedron_stokes_polar.poly`.
+
+---
+
+## 5. Remaining High-Leverage v2 Candidates
+
+1. **First-Class Finite Coset Quotient Index Sets (`L_fine / L_coarse : Ix`), Congruence `Dom`s, & Coset-Split Multi-Buffer Layouts:**
    Expose `CosetGroup` (`type Coset = Z^2 / L2;`, `g.offset()`, `g.dual_freq()`) in surface syntax alongside discrete congruence domains and automatic coset-split SIMD buffers.
 
-3. **Parametric `fourier(t * P + v)` (Robins Lemmas 3.3–3.4), Stage-2 $\to$ Stage-1 Existential Unpacking, & Full `Bandlimited` Hilbert Space:**
+2. **Parametric `fourier(t * P + v)` (Robins Lemmas 3.3–3.4), Stage-2 $\to$ Stage-1 Existential Unpacking, & Full `Bandlimited` Hilbert Space:**
    Compile dilated/translated continuous Fourier transforms via analytic stretch/modulation, unpack runtime integers into Stage-1 proof contexts, and extend `Bandlimited<P, L, W>` with field addition over NNC spectral unions `P | Q`, Parseval inner products `f.inner(g)` (Robins Thm. 15.2), and exact lattice $\lambda_1(\mathcal{L}), \rho(\mathcal{L})$ invariants.
