@@ -367,6 +367,7 @@ fn non_cartesian_index_and_fourier() {
     p.add_function(f);
     let result = check_program(&ctx, &p, TypeckOptions::default()).unwrap();
     assert_eq!(result.fourier_kernels, 1);
+    assert_eq!(result.compiled_fourier.len(), result.fourier_kernels);
     if let ExprKind::FourierEval { arg, .. } = &mut p.functions[1].body.kind {
         **arg = Expr::int(0);
     }
@@ -619,4 +620,385 @@ fn bandlimited_type_equality_under_fixed_parameter() {
     });
     p.add_function(f);
     check_program(&ctx, &p, TypeckOptions::default()).unwrap();
+}
+
+fn triangle() -> PolyExpr {
+    PolyExpr::Vertices {
+        space: SpaceId(0),
+        vertices: vec![RatVec::zeros(2), RatVec::unit(2, 0), RatVec::unit(2, 1)],
+    }
+}
+
+fn dilation() -> PolyExpr {
+    PolyExpr::DilateParam {
+        poly: Box::new(triangle()),
+        param: "t".into(),
+    }
+}
+
+fn check(p: &Program) -> Result<poly_typeck::CheckedProgram, Vec<poly_typeck::TypeError>> {
+    check_program(&isl::Context::new(), p, TypeckOptions::default())
+}
+
+#[test]
+fn unused_templates_are_checked() {
+    let (mut p, ..) = grid();
+    let hex = p.add_space("Hex2", AmbientSpace::hexagonal_a2());
+    p.add_poly(
+        "Bad",
+        SpaceId(0),
+        vec![ParamDecl::new("t")],
+        PolyExpr::MinkowskiSum(
+            Box::new(PolyExpr::Universe(SpaceId(0))),
+            Box::new(PolyExpr::Universe(hex)),
+        ),
+    );
+    p.polys[0].span = Span::new(8, 20);
+    assert_eq!(check(&p).unwrap_err()[0].span, Span::new(8, 20));
+    p.polys[0].expr = dilation();
+    check(&p).unwrap();
+    p.polys[0]
+        .param_constraints
+        .push(ParamConstraint::ge("t", 0));
+    assert!(check(&p).unwrap_err()[0].to_string().contains("positive"));
+    p.polys[0].param_constraints.clear();
+    p.add_dom(
+        "Indirect",
+        LatticeId(0),
+        vec![ParamDecl::new("t")],
+        DomExpr::PolyAtLattice {
+            poly: PolyExpr::Ref {
+                id: PolyId(0),
+                param_args: vec![ParamAff::var("t")],
+            },
+            lattice: LatticeId(0),
+        },
+    );
+    assert!(check(&p).unwrap_err()[0].to_string().contains("positive"));
+    p.doms[0]
+        .param_constraints
+        .push(ParamConstraint::ge("t", 1));
+    check(&p).unwrap();
+}
+
+#[test]
+fn inferred_and_explicit_assertion_contexts() {
+    let (mut p, ..) = grid();
+    let params = vec![ParamDecl::new("t")];
+    let constraints = vec![ParamConstraint::ge("t", 1)];
+    let id = p.add_poly_constrained(
+        "Scaled",
+        SpaceId(0),
+        params.clone(),
+        constraints.clone(),
+        dilation(),
+    );
+    let poly = PolyExpr::Ref {
+        id,
+        param_args: vec![ParamAff::var("t")],
+    };
+    let mut domain = |name, poly| {
+        let id = p.add_dom_constrained(
+            name,
+            LatticeId(0),
+            params.clone(),
+            constraints.clone(),
+            DomExpr::PolyAtLattice {
+                poly,
+                lattice: LatticeId(0),
+            },
+        );
+        DomExpr::Ref {
+            id,
+            param_args: vec![ParamAff::new(vec![("N".into(), 1)], -2)],
+        }
+    };
+    let sub = domain("OpenTri", PolyExpr::Interior(Box::new(poly.clone())));
+    let sup = domain("Tri", poly);
+    p.add_param_static_assert(ParamStaticAssert {
+        params: vec![ParamDecl::new("N")],
+        param_constraints: vec![],
+        predicate: GeoPredicate::DomSubset {
+            sub,
+            sup,
+            span: Span::default(),
+        },
+        span: Span::new(4, 12),
+    });
+    assert_eq!(p.total_static_asserts(), 1);
+    check(&p).unwrap();
+    p.param_static_asserts[0].param_constraints = vec![ParamConstraint::ge("N", 3)];
+    check(&p).unwrap();
+    p.param_static_asserts[0].param_constraints = vec![ParamConstraint::ge("N", 2)];
+    let errors = check(&p).unwrap_err();
+    assert_eq!(errors[0].span, Span::new(4, 12));
+    assert!(errors[0].to_string().contains("requires"));
+    p.param_static_asserts.clear();
+    p.doms[0].param_constraints = vec![ParamConstraint::ge("t", 0)];
+    assert!(check(&p).unwrap_err()[0].to_string().contains("requires"));
+}
+
+#[test]
+fn template_dilation_checked_at_each_use() {
+    let (mut p, ..) = grid();
+    let id = p.add_dom(
+        "Tri",
+        LatticeId(0),
+        vec![ParamDecl::new("t")],
+        DomExpr::PolyAtLattice {
+            poly: dilation(),
+            lattice: LatticeId(0),
+        },
+    );
+    let card = |offset| {
+        Expr::new(ExprKind::Card(DomExpr::Ref {
+            id,
+            param_args: vec![ParamAff::new(vec![("N".into(), 1)], offset)],
+        }))
+    };
+    p.add_function(function(Ty::Int, card(-2)));
+    check(&p).unwrap();
+    p.functions[0].body = Expr::binary(BinaryOp::Add, card(-2), card(-3));
+    assert!(check(&p).unwrap_err()[0].to_string().contains("positive"));
+    p.functions.clear();
+    p.doms[0].param_constraints = vec![ParamConstraint::ge("t", 0)];
+    assert!(check(&p).unwrap_err()[0].to_string().contains("positive"));
+}
+
+#[test]
+fn duplicates_point_to_second_declaration() {
+    let (mut p, ..) = grid();
+    let span = Span::new(10, 11);
+    for _ in 0..2 {
+        p.add_poly("P", SpaceId(0), vec![], triangle());
+        p.add_dom("D", LatticeId(0), vec![], DomExpr::Empty(LatticeId(0)));
+        p.add_function(function(Ty::Int, Expr::int(1)));
+    }
+    p.add_space("R2", AmbientSpace::euclidean(2));
+    p.add_lattice(
+        "Z2",
+        SpaceId(0),
+        Lattice::standard(AmbientSpace::euclidean(2)),
+    );
+    p.spaces[1].span = span;
+    p.lattices[1].span = span;
+    p.polys[1].span = span;
+    p.doms[1].span = span;
+    p.functions[1].span = span;
+    p.functions[0].params.push(ParamDecl {
+        name: "N".into(),
+        span,
+    });
+    p.functions[0].args = vec![
+        ArgDecl::new("a", Ty::Int),
+        ArgDecl {
+            name: "a".into(),
+            ty: Ty::Float,
+            span,
+        },
+    ];
+    let errors = check(&p).unwrap_err();
+    assert_eq!(errors.len(), 7);
+    for e in errors {
+        assert_eq!(e.span, span);
+        assert!(
+            matches!(e.kind,TypeErrorKind::InvalidOperation(ref msg) if msg.starts_with("duplicate "))
+        );
+    }
+}
+
+#[test]
+fn elaborates_mixed_scalars_and_vectors() {
+    let (mut p, ..) = grid();
+    let vector = Ty::VecR {
+        space: SpaceId(0),
+        dim: 2,
+    };
+    let v = || Expr::var("v");
+    let mut integer = Expr::int(2);
+    integer.span = Span::new(7, 8);
+    let scalar = Expr::binary(
+        BinaryOp::Div,
+        Expr::binary(BinaryOp::Add, integer.clone(), Expr::float(3.0)),
+        Expr::unary(
+            UnaryOp::Exp,
+            Expr::binary(BinaryOp::Sub, Expr::var("z"), integer.clone()),
+        ),
+    );
+    let mut f = function(
+        Ty::Tuple(vec![
+            Ty::Complex,
+            vector.clone(),
+            vector.clone(),
+            vector.clone(),
+        ]),
+        Expr::new(ExprKind::Tuple(vec![
+            scalar,
+            Expr::binary(BinaryOp::Mul, Expr::int(2), Expr::unary(UnaryOp::Neg, v())),
+            Expr::binary(BinaryOp::Mul, v(), Expr::float(3.0)),
+            Expr::binary(BinaryOp::VecScale, Expr::int(1), v()),
+        ])),
+    );
+    f.args = vec![ArgDecl::new("v", vector), ArgDecl::new("z", Ty::Complex)];
+    p.add_function(f);
+    let out = check(&p).unwrap().elaborated;
+    let ExprKind::Tuple(items) = &out.functions[0].body.kind else {
+        panic!()
+    };
+    let mut float = Expr::unary(UnaryOp::IntToFloat, integer.clone());
+    float.span = integer.span;
+    let mut complex = Expr::unary(UnaryOp::FloatToComplex, float.clone());
+    complex.span = integer.span;
+    assert_eq!(
+        items[0],
+        Expr::binary(
+            BinaryOp::Div,
+            Expr::unary(
+                UnaryOp::FloatToComplex,
+                Expr::binary(BinaryOp::Add, float, Expr::float(3.0))
+            ),
+            Expr::unary(
+                UnaryOp::Exp,
+                Expr::binary(BinaryOp::Sub, Expr::var("z"), complex)
+            )
+        )
+    );
+    assert_eq!(
+        items[1],
+        Expr::binary(
+            BinaryOp::VecScale,
+            Expr::unary(UnaryOp::IntToFloat, Expr::int(2)),
+            Expr::unary(UnaryOp::Neg, v())
+        )
+    );
+    assert_eq!(
+        items[2],
+        Expr::binary(BinaryOp::VecScale, Expr::float(3.0), v())
+    );
+    assert_eq!(
+        items[3],
+        Expr::binary(
+            BinaryOp::VecScale,
+            Expr::unary(UnaryOp::IntToFloat, Expr::int(1)),
+            v()
+        )
+    );
+    assert_eq!(check(&out).unwrap().elaborated, out);
+}
+
+#[test]
+fn exponential_metadata_uses_elaborated_body() {
+    let (mut p, dom, ..) = grid();
+    let phase = Expr::unary(
+        UnaryOp::ExpI,
+        Expr::unary(
+            UnaryOp::IntToFloat,
+            Expr::new(ExprKind::LatticeCoord {
+                var: "k".into(),
+                axis: 0,
+            }),
+        ),
+    );
+    let sum = |body| {
+        Expr::new(ExprKind::ClosedSum {
+            var: "k".into(),
+            dom: dom.clone(),
+            body: Box::new(body),
+        })
+    };
+    let neg = Expr::unary(UnaryOp::Neg, phase.clone());
+    p.add_function(function(
+        Ty::Tuple(vec![Ty::Complex, Ty::Complex]),
+        Expr::new(ExprKind::Tuple(vec![
+            sum(neg.clone()),
+            sum(Expr::binary(BinaryOp::Mul, Expr::float(2.0), phase.clone())),
+        ])),
+    ));
+    let checked = check(&p).unwrap();
+    assert_eq!(checked.closed_sums.len(), 2);
+    let scaled = Expr::binary(
+        BinaryOp::Mul,
+        Expr::unary(UnaryOp::FloatToComplex, Expr::float(2.0)),
+        phase,
+    );
+    for (info, expected) in checked.closed_sums.iter().zip([neg, scaled]) {
+        let poly_typeck::AnalyticKind::Exponential { freq_expr_kind } = &info.kind else {
+            panic!()
+        };
+        assert_eq!(*freq_expr_kind, expected.kind);
+    }
+}
+
+#[test]
+fn repeated_vertex_references_share_hull() {
+    let cost = |count| {
+        let ctx = isl::Context::new();
+        let (mut p, ..) = grid();
+        let id = p.add_poly("P", SpaceId(0), vec![], triangle());
+        let volume = Expr::new(ExprKind::Vol(PolyExpr::Ref {
+            id,
+            param_args: vec![],
+        }));
+        let mut f = function(
+            Ty::Tuple(vec![Ty::Float; count]),
+            Expr::new(ExprKind::Tuple(vec![volume; count])),
+        );
+        f.params.clear();
+        f.param_constraints.clear();
+        p.add_function(f);
+        check_program(&ctx, &p, TypeckOptions::default()).unwrap();
+        ctx.operations()
+    };
+    let once = cost(1);
+    let repeated = cost(8);
+    assert!(repeated < 3 * once, "{once} vs {repeated}");
+}
+
+#[test]
+fn parameter_context_has_an_empty_set_tuple() {
+    let ctx = isl::Context::new();
+    let empty = poly_typeck::build_param_context(&ctx, &[], &[]).unwrap();
+    assert!(empty.is_equal(ctx.read_set("{ [] }").unwrap()).unwrap());
+    let params =
+        poly_typeck::build_param_context(&ctx, &["t".into()], &[ParamConstraint::ge("t", 1)])
+            .unwrap();
+    assert!(
+        params
+            .is_equal(ctx.read_set("[t] -> { [] : t >= 1 }").unwrap())
+            .unwrap()
+    );
+}
+
+#[test]
+fn fourier_order_follows_elaborated_vector_scaling() {
+    let (mut p, ..) = grid();
+    let vector = Ty::VecR {
+        space: SpaceId(0),
+        dim: 2,
+    };
+    let real = |poly| {
+        Expr::unary(
+            UnaryOp::Re,
+            Expr::new(ExprKind::FourierEval {
+                poly,
+                arg: Box::new(Expr::var("v")),
+                inverse: false,
+            }),
+        )
+    };
+    let lhs = Expr::new(ExprKind::VecLit {
+        space: SpaceId(0),
+        elements: vec![real(triangle()), Expr::float(0.0)],
+    });
+    let rhs = real(PolyExpr::BoxClosed {
+        space: SpaceId(0),
+        bounds: vec![(Rat::zero(), Rat::one()); 2],
+    });
+    let mut f = function(vector.clone(), Expr::binary(BinaryOp::Mul, lhs, rhs));
+    f.args.push(ArgDecl::new("v", vector));
+    p.add_function(f);
+    let out = check(&p).unwrap();
+    assert_eq!(out.fourier_kernels, 2);
+    assert!((out.compiled_fourier[0].volume() - 1.0).abs() < 1e-10);
+    assert!((out.compiled_fourier[1].volume() - 0.5).abs() < 1e-10);
 }
