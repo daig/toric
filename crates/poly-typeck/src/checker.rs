@@ -1,0 +1,1404 @@
+use crate::geometry::{Resolver, affine_text, invalid, prefix, unknown};
+use crate::{AnalyticKind, AnalyticSumInfo, CheckedProgram, Result, TypeError, TypeErrorKind as K};
+use isl::{Context, Map, ScheduleConstraints, Set, SetDim, UnionMap, UnionSet};
+use poly_geom::{ConstraintRel, CoverageError, Dom, Rat, RatMat, RatVec};
+use poly_ir::{
+    BinaryOp, DomExpr, Expr, ExprKind, GeoPredicate, IndexExpr, LayoutHint, ParamConstraint,
+    PolyExpr, Program, ScheduleHint, SpaceId, Span, Ty, UnaryOp,
+};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+fn math_names(prefix: &str, n: usize, reserved: &[String]) -> Vec<String> {
+    (0..n)
+        .map(|i| {
+            let mut name = format!("{prefix}{i}");
+            while reserved.contains(&name) {
+                name.push('_');
+            }
+            name
+        })
+        .collect()
+}
+fn context(ctx: &Context, names: &[String], constraints: &[ParamConstraint]) -> Result<Set> {
+    let mut predicates = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if name.is_empty() || names[..i].contains(name) {
+            return Err(invalid("duplicate or empty parameter name"));
+        }
+    }
+    for c in constraints {
+        for (n, _) in &c.lhs.terms {
+            if !names.contains(n) {
+                return Err(unknown(n));
+            }
+        }
+        let rel = match c.rel {
+            ConstraintRel::Ge => ">=",
+            ConstraintRel::Gt => ">",
+            ConstraintRel::Le => "<=",
+            ConstraintRel::Lt => "<",
+            ConstraintRel::Eq => "=",
+        };
+        predicates.push(format!("{} {rel} 0", affine_text(&c.lhs)));
+    }
+    let guard = if predicates.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", predicates.join(" and "))
+    };
+    Ok(ctx.read_set(&format!("{}{{ [] {guard} }}", prefix(names)))?)
+}
+#[allow(clippy::too_many_lines)]
+pub(crate) fn check(
+    ctx: &Context,
+    p: &Program,
+) -> std::result::Result<CheckedProgram, Vec<TypeError>> {
+    let mut out = CheckedProgram::default();
+    let mut errors = Vec::new();
+    let empty = context(ctx, &[], &[]).map_err(|e| vec![e])?;
+    let checker = Checker {
+        r: Resolver {
+            ctx,
+            program: p,
+            names: &[],
+            context: &empty,
+        },
+        vars: HashMap::new(),
+        indices: Vec::new(),
+        rec: Vec::new(),
+        rec_bindings: HashMap::new(),
+        index_bindings: HashMap::new(),
+        out: &mut out,
+    };
+    for lattice in &p.lattices {
+        match checker.r.space(lattice.space) {
+            Ok(space) if &space == lattice.lattice.space() => {}
+            Ok(_) => errors.push(TypeError {
+                span: lattice.span,
+                kind: K::GeoError("lattice ambient space mismatch".into()),
+            }),
+            Err(mut error) => {
+                error.span = lattice.span;
+                errors.push(error);
+            }
+        }
+    }
+    for definition in &p.polys {
+        if definition.params.is_empty() {
+            let result = checker.r.poly(&definition.expr).and_then(|poly| {
+                if *poly.space() == checker.r.space(definition.space)? {
+                    Ok(())
+                } else {
+                    Err(invalid("polytope definition ambient space mismatch"))
+                }
+            });
+            if let Err(mut error) = result {
+                error.span = definition.span;
+                errors.push(error);
+            }
+        }
+    }
+    for definition in &p.doms {
+        if definition.params.is_empty() {
+            let result = checker.r.dom(&definition.expr).and_then(|dom| {
+                if dom.lattice() == checker.r.lattice(definition.lattice)? {
+                    Ok(())
+                } else {
+                    Err(invalid("domain definition lattice mismatch"))
+                }
+            });
+            if let Err(mut error) = result {
+                error.span = definition.span;
+                errors.push(error);
+            }
+        }
+    }
+    for pred in &p.static_asserts {
+        if let Err(e) = checker.predicate(pred) {
+            errors.push(e);
+        }
+    }
+    for f in &p.functions {
+        let names = f.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let result: Result<()> = (|| {
+            let params = context(ctx, &names, &f.param_constraints)?;
+            let mut c = Checker {
+                r: Resolver {
+                    ctx,
+                    program: p,
+                    names: &names,
+                    context: &params,
+                },
+                vars: HashMap::new(),
+                indices: Vec::new(),
+                rec: Vec::new(),
+                rec_bindings: HashMap::new(),
+                index_bindings: HashMap::new(),
+                out: &mut out,
+            };
+            for arg in &f.args {
+                c.validate_type(&arg.ty)?;
+                if c.vars.insert(arg.name.clone(), arg.ty.clone()).is_some() {
+                    return Err(invalid("duplicate function argument"));
+                }
+                if let Ty::Index(dom) = &arg.ty {
+                    c.index_bindings.insert(arg.name.clone(), c.indices.len());
+                    c.indices.push((arg.name.clone(), c.r.dom(dom)?));
+                }
+            }
+            for pred in &f.geo_obligations {
+                c.predicate(pred)?;
+            }
+            c.validate_type(&f.ret_ty)?;
+            let body = c.expr(&f.body)?;
+            c.equal(&f.ret_ty, &body)?;
+            c.out.func_types.push((f.name.clone(), f.ret_ty.clone()));
+            Ok(())
+        })();
+        if let Err(mut e) = result {
+            if e.span == Span::default() {
+                e.span = f.span;
+            }
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+type IndexBlocks = Vec<(String, usize, usize)>;
+struct Rec {
+    name: String,
+    consumer: usize,
+    deps: Vec<Map>,
+}
+struct Checker<'a, 'b> {
+    r: Resolver<'a>,
+    vars: HashMap<String, Ty>,
+    indices: Vec<(String, Dom)>,
+    rec: Vec<Rec>,
+    rec_bindings: HashMap<String, usize>,
+    index_bindings: HashMap<String, usize>,
+    out: &'b mut CheckedProgram,
+}
+fn restore_binding(bindings: &mut HashMap<String, usize>, name: &str, old: Option<usize>) {
+    if let Some(index) = old {
+        bindings.insert(name.into(), index);
+    } else {
+        bindings.remove(name);
+    }
+}
+fn mismatch(expected: &Ty, actual: &Ty) -> TypeError {
+    K::TypeMismatch {
+        expected: expected.to_string(),
+        actual: actual.to_string(),
+    }
+    .into()
+}
+fn numeric(t: &Ty) -> bool {
+    matches!(t, Ty::Int | Ty::Float | Ty::Complex)
+}
+fn table(dom: &DomExpr, elem: Ty, layout: &LayoutHint) -> Ty {
+    Ty::Table {
+        dom: dom.clone(),
+        elem: Box::new(elem),
+        layout: layout.clone(),
+    }
+}
+fn sample_parameters(point: &isl::Point, names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let values = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("{name}={}", point.coordinate(SetDim::Param, i)))
+        .collect::<Vec<_>>();
+    format!(" at {}", values.join(", "))
+}
+fn index_failure(s: &Set, names: &[String], message: &str) -> Result<TypeError> {
+    let point = s.sample_point()?;
+    let witness_coords = point.as_ref().and_then(|p| {
+        (0..s.set_space().n_set())
+            .map(|i| p.coordinate(SetDim::Set, i).to_i64())
+            .collect()
+    });
+    let parameters = point
+        .as_ref()
+        .map_or_else(String::new, |p| sample_parameters(p, names));
+    Ok(K::IndexOutOfBounds {
+        witness_coords,
+        message: format!("{message}{parameters}"),
+    }
+    .into())
+}
+fn ambient_sample(d: &Dom) -> Result<Option<(RatVec, String)>> {
+    let Some(point) = d.raw_coords().sample_point()? else {
+        return Ok(None);
+    };
+    let coordinates = RatVec::new(
+        (0..d.dim())
+            .map(|i| Rat::from_isl_val(&point.coordinate(SetDim::Set, i)).expect("finite sample"))
+            .collect(),
+    );
+    Ok(Some((
+        d.lattice().to_ambient_coords(&coordinates)?,
+        sample_parameters(&point, d.param_names()),
+    )))
+}
+fn packed(p: &poly_geom::NncPoly, l: &poly_geom::Lattice) -> Result<()> {
+    poly_geom::packs(p, l)?.map_err(|witness| K::PackingFailed { witness }.into())
+}
+impl Checker<'_, '_> {
+    #[allow(clippy::many_single_char_names)]
+    fn equal(&self, a: &Ty, b: &Ty) -> Result<()> {
+        let same = match (a, b) {
+            (
+                Ty::Table {
+                    dom: a, elem: x, ..
+                },
+                Ty::Table {
+                    dom: b, elem: y, ..
+                },
+            ) => {
+                self.equal(x, y)?;
+                self.r.dom(a)?.is_equal(&self.r.dom(b)?)?
+            }
+            (Ty::Index(a), Ty::Index(b)) => self.r.dom(a)?.is_equal(&self.r.dom(b)?)?,
+            (
+                Ty::Bandlimited {
+                    poly: a,
+                    lattice: l,
+                    window: w,
+                },
+                Ty::Bandlimited {
+                    poly: b,
+                    lattice: m,
+                    window: v,
+                },
+            ) => {
+                self.r.lattice(*l)? == self.r.lattice(*m)?
+                    && self.poly_equal(a, b)?
+                    && self.poly_equal(w, v)?
+            }
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                if a.len() == b.len() {
+                    for (x, y) in a.iter().zip(b) {
+                        self.equal(x, y)?;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => a == b,
+        };
+        if same { Ok(()) } else { Err(mismatch(a, b)) }
+    }
+    fn poly_equal(&self, lhs: &PolyExpr, rhs: &PolyExpr) -> Result<bool> {
+        let lhs = self.r.poly(lhs)?;
+        let rhs = self.r.poly(rhs)?;
+        if lhs.space() != rhs.space() {
+            return Ok(false);
+        }
+        if self.r.names.is_empty() {
+            return Ok(lhs.is_equal(&rhs)?);
+        }
+        // Project rational ambient coordinates away before discretizing the
+        // remaining parameter-only set. This tests all rational points in
+        // each fiber, including differences between lattice points.
+        for difference in [lhs.subtract(&rhs)?, rhs.subtract(&lhs)?] {
+            let parameters = difference
+                .apply_linear(&RatMat::zeros(0, lhs.dim()))?
+                .intersect_integer_lattice()?
+                .intersect_params(self.r.context)?;
+            if !parameters.is_empty()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn static_poly(&self, p: &PolyExpr) -> Result<poly_geom::NncPoly> {
+        let c = self.r.ctx.read_set("{ [] }")?;
+        let result = Resolver {
+            ctx: self.r.ctx,
+            program: self.r.program,
+            names: &[],
+            context: &c,
+        }
+        .poly(p);
+        // Some stage-1 expressions become stage-0 constants under a
+        // singleton parameter context. In that case use the exact fiber.
+        if matches!(&result, Err(error) if matches!(error.kind, K::UnknownIdentifier(_)))
+            && let Some(point) = self.r.context.sample_point()?
+        {
+            let mut fixed = self.r.context.clone();
+            let mut parameters = Vec::new();
+            for i in 0..self.r.names.len() {
+                let value = point.coordinate(SetDim::Param, i);
+                parameters.push(Rat::from_isl_val(&value).expect("finite parameter"));
+                fixed = fixed.fix_val(SetDim::Param, i, value)?;
+            }
+            if self.r.context.is_subset(&fixed)? {
+                return self.r.specialize(&self.r.poly(p)?, &parameters);
+            }
+        }
+        result
+    }
+    fn prove_packing(&self, expression: &PolyExpr, lattice: &poly_geom::Lattice) -> Result<()> {
+        match self.static_poly(expression) {
+            Ok(poly) => return packed(&poly, lattice),
+            Err(error) if matches!(error.kind, K::UnknownIdentifier(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let poly = self.r.poly(expression)?;
+        if poly.space() != lattice.space() || !poly.is_bounded()? {
+            return Err(invalid(
+                "packing requires bounded geometry in the lattice ambient space",
+            ));
+        }
+        let interior = poly.interior()?;
+        let differences = interior.minkowski_diff(&interior)?.at(lattice)?;
+        let zero = vec!["0"; poly.dim()].join(",");
+        let origin = self
+            .r
+            .ctx
+            .read_set(&format!("{}{{ [{zero}] }}", prefix(self.r.names)))?;
+        let overlapping = differences
+            .raw_coords()
+            .clone()
+            .intersect_params(self.r.context)?
+            .subtract(origin)?;
+        let Some(point) = overlapping.sample_point()? else {
+            return Ok(());
+        };
+        let parameters = (0..self.r.names.len())
+            .map(|i| {
+                Rat::from_isl_val(&point.coordinate(SetDim::Param, i))
+                    .expect("finite sample parameter")
+            })
+            .collect::<Vec<_>>();
+        let concrete = self.r.specialize(&poly, &parameters)?;
+        packed(&concrete, lattice)?;
+        Err(K::GeoError("symbolic packing counterexample could not be reproduced".into()).into())
+    }
+    fn validate_type(&self, t: &Ty) -> Result<()> {
+        match t {
+            Ty::Table { dom, elem, layout } => {
+                self.layout(&self.r.dom(dom)?, layout)?;
+                self.validate_type(elem)?;
+            }
+            Ty::Index(d) => {
+                self.r.dom(d)?;
+            }
+            Ty::Bandlimited {
+                poly,
+                lattice,
+                window,
+            } => {
+                self.prove_packing(poly, &self.r.lattice(*lattice)?.dual()?)?;
+                self.r.poly(window)?;
+            }
+            Ty::Tuple(ts) => {
+                for t in ts {
+                    self.validate_type(t)?;
+                }
+            }
+            Ty::VecR { space, dim } if self.r.space(*space)?.dim() != *dim => {
+                return Err(invalid("vector dimension mismatch"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn predicate(&self, p: &GeoPredicate) -> Result<()> {
+        let span = match p {
+            GeoPredicate::Packs { span, .. }
+            | GeoPredicate::Tiles { span, .. }
+            | GeoPredicate::DomSubset { span, .. }
+            | GeoPredicate::DomDisjoint { span, .. }
+            | GeoPredicate::DomPartition { span, .. } => *span,
+        };
+        self.prove_predicate(p).map_err(|mut error| {
+            error.span = span;
+            error
+        })
+    }
+    fn prove_predicate(&self, p: &GeoPredicate) -> Result<()> {
+        let (span, result) = match p {
+            GeoPredicate::Packs {
+                poly,
+                lattice,
+                span,
+            } => (*span, self.prove_packing(poly, self.r.lattice(*lattice)?)),
+            GeoPredicate::Tiles {
+                poly,
+                lattice,
+                level,
+                span,
+            } => (
+                *span,
+                poly_geom::tiles(&self.static_poly(poly)?, self.r.lattice(*lattice)?, *level)?
+                    .map_err(|failure| K::TilingFailed { failure }.into()),
+            ),
+            GeoPredicate::DomSubset { sub, sup, span } => (
+                *span,
+                Self::predicate_empty(&self.r.dom(sub)?.subtract(&self.r.dom(sup)?)?),
+            ),
+            GeoPredicate::DomDisjoint { lhs, rhs, span } => (
+                *span,
+                Self::predicate_empty(&self.r.dom(lhs)?.intersect(&self.r.dom(rhs)?)?),
+            ),
+            GeoPredicate::DomPartition {
+                target,
+                pieces,
+                span,
+            } => (
+                *span,
+                self.partition(&self.r.dom(target)?, pieces)
+                    .map(|_| ())
+                    .map_err(|e| {
+                        if matches!(e.kind, K::PartitionInvalid { .. }) {
+                            K::PredicateFailed {
+                                message: e.to_string(),
+                            }
+                            .into()
+                        } else {
+                            e
+                        }
+                    }),
+            ),
+        };
+        result.map_err(|mut e| {
+            e.span = span;
+            e
+        })
+    }
+    fn predicate_empty(d: &Dom) -> Result<()> {
+        if let Some((point, parameters)) = ambient_sample(d)? {
+            Err(K::PredicateFailed {
+                message: format!("counterexample {point:?}{parameters}"),
+            }
+            .into())
+        } else {
+            Ok(())
+        }
+    }
+    fn partition(&self, d: &Dom, pieces: &[DomExpr]) -> Result<Vec<Dom>> {
+        let pieces = pieces
+            .iter()
+            .map(|p| self.r.dom(p))
+            .collect::<Result<Vec<_>>>()?;
+        let fail = |coverage, parameters: String| {
+            Err(K::PartitionInvalid {
+                coverage: Some(coverage),
+                message: format!("invalid domain partition{parameters}"),
+            }
+            .into())
+        };
+        let mut covered = d.subtract(d)?;
+        for (i, p) in pieces.iter().enumerate() {
+            if p.lattice() != d.lattice() {
+                return Err(K::PartitionInvalid {
+                    coverage: None,
+                    message: format!("piece {i} uses an incompatible lattice"),
+                }
+                .into());
+            }
+            if let Some((point, parameters)) = ambient_sample(&p.subtract(d)?)? {
+                return fail(
+                    CoverageError::OutOfDomain {
+                        piece_index: i,
+                        point,
+                    },
+                    parameters,
+                );
+            }
+            for (j, q) in pieces[..i].iter().enumerate() {
+                if let Some((point, parameters)) = ambient_sample(&p.intersect(q)?)? {
+                    return fail(
+                        CoverageError::Overlap {
+                            first_piece: j,
+                            second_piece: i,
+                            point,
+                        },
+                        parameters,
+                    );
+                }
+            }
+            covered = covered.union(p)?;
+        }
+        if let Some((point, parameters)) = ambient_sample(&d.subtract(&covered)?)? {
+            return fail(CoverageError::Uncovered { point }, parameters);
+        }
+        Ok(pieces)
+    }
+    // Build an integer graph using cleared denominators. A domain difference
+    // exposes any input for which the rational affine image is nonintegral.
+    fn affine_map(
+        &self,
+        domain: &Set,
+        m: &RatMat,
+        offset: &RatVec,
+        params: &RatMat,
+    ) -> Result<Map> {
+        let n = domain.set_space().n_set();
+        if m.cols() != n
+            || m.rows() != offset.len()
+            || params.rows() != m.rows()
+            || params.cols() != self.r.names.len()
+        {
+            return Err(invalid("affine map dimension mismatch"));
+        }
+        let xs = math_names("tcx", n, self.r.names);
+        let ys = math_names("tcy", m.rows(), self.r.names);
+        let mut equations = Vec::new();
+        for i in 0..m.rows() {
+            let mut coefficients = vec![offset[i].clone()];
+            coefficients.extend(m.row(i).into_vec());
+            coefficients.extend(params.row(i).into_vec());
+            let (ints, den) = RatVec::new(coefficients).clear_denominators();
+            let mut rhs = ints[0].to_string();
+            for (v, c) in xs.iter().chain(self.r.names).zip(&ints[1..]) {
+                write!(rhs, " + {c} * {v}").unwrap();
+            }
+            equations.push(format!("{den} * {} = {rhs}", ys[i]));
+        }
+        let guard = if equations.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", equations.join(" and "))
+        };
+        Ok(self
+            .r
+            .ctx
+            .read_map(&format!(
+                "{}{{ [{}] -> [{}] {guard} }}",
+                prefix(self.r.names),
+                xs.join(","),
+                ys.join(",")
+            ))?
+            .intersect_domain(domain)?)
+    }
+    fn layout(&self, d: &Dom, layout: &LayoutHint) -> Result<()> {
+        if let LayoutHint::Custom { matrix, offset } = layout {
+            let map = self.affine_map(
+                d.raw_coords(),
+                matrix,
+                offset,
+                &RatMat::zeros(matrix.rows(), self.r.names.len()),
+            )?;
+            if !map.clone().domain()?.is_equal(d.raw_coords())? || !map.is_injective()? {
+                return Err(K::NonInjectiveLayout {
+                    message: "layout is not a total injective integer map".into(),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+    fn index_map(&self, target: &Dom, index: &IndexExpr) -> Result<(Map, IndexBlocks)> {
+        let total = self.indices.iter().map(|(_, d)| d.dim()).sum();
+        let mut combined = self.r.context.clone().insert_set_dims(0, total);
+        let mut blocks = Vec::new();
+        let mut start = 0;
+        for (name, d) in &self.indices {
+            combined = combined.intersect(
+                d.raw_coords()
+                    .clone()
+                    .insert_set_dims(0, start)
+                    .insert_set_dims(start + d.dim(), total - start - d.dim()),
+            )?;
+            blocks.push((name.clone(), start, d.dim()));
+            start += d.dim();
+        }
+        let mut matrix = RatMat::zeros(target.dim(), total);
+        let mut params = RatMat::zeros(target.dim(), self.r.names.len());
+        let inv = target.lattice().basis_inv();
+        for (name, m) in &index.var_terms {
+            if !matches!(self.vars.get(name), Some(Ty::Index(_))) {
+                return Err(invalid(format!("{name} is not an index variable")));
+            }
+            let pos = *self.index_bindings.get(name).ok_or_else(|| unknown(name))?;
+            let d = &self.indices[pos].1;
+            if d.space() != target.space() {
+                return Err(invalid("index ambient space mismatch"));
+            }
+            let mat = inv.mul_mat(m)?.mul_mat(d.lattice().basis())?;
+            for i in 0..mat.rows() {
+                for j in 0..mat.cols() {
+                    let k = blocks[pos].1 + j;
+                    matrix.set(i, k, matrix.get(i, k) + mat.get(i, j));
+                }
+            }
+        }
+        for (name, v) in &index.param_terms {
+            let j = self
+                .r
+                .names
+                .iter()
+                .position(|n| n == name)
+                .ok_or_else(|| unknown(name))?;
+            let v = inv.mul_vec(v)?;
+            for i in 0..v.len() {
+                params.set(i, j, params.get(i, j) + &v[i]);
+            }
+        }
+        let map = self.affine_map(&combined, &matrix, &inv.mul_vec(&index.offset)?, &params)?;
+        let missing = combined.subtract(&map.clone().domain()?)?;
+        if !missing.is_empty()? {
+            return Err(index_failure(
+                &missing,
+                self.r.names,
+                "index does not lie on target lattice",
+            )?);
+        }
+        let outside = map.clone().range()?.subtract(target.raw_coords())?;
+        if !outside.is_empty()? {
+            return Err(index_failure(
+                &outside,
+                self.r.names,
+                "index outside table domain",
+            )?);
+        }
+        Ok((map, blocks))
+    }
+    fn bind(&mut self, var: &str, dom: &DomExpr, d: Dom, body: &Expr) -> Result<Ty> {
+        let old = self.vars.insert(var.into(), Ty::Index(dom.clone()));
+        let old_rec = self.rec_bindings.remove(var);
+        let old_index = self.index_bindings.insert(var.into(), self.indices.len());
+        self.indices.push((var.into(), d));
+        let result = self.expr(body);
+        self.indices.pop();
+        restore_binding(&mut self.rec_bindings, var, old_rec);
+        restore_binding(&mut self.index_bindings, var, old_index);
+        if let Some(t) = old {
+            self.vars.insert(var.into(), t);
+        } else {
+            self.vars.remove(var);
+        }
+        result
+    }
+    fn expr(&mut self, e: &Expr) -> Result<Ty> {
+        self.infer(e).map_err(|mut err| {
+            if err.span == Span::default() {
+                err.span = e.span;
+            }
+            err
+        })
+    }
+    #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+    fn infer(&mut self, e: &Expr) -> Result<Ty> {
+        Ok(match &e.kind {
+            ExprKind::IntLit(_) => Ty::Int,
+            ExprKind::FloatLit(_) => Ty::Float,
+            ExprKind::ComplexLit(_) => Ty::Complex,
+            ExprKind::BoolLit(_) => Ty::Bool,
+            ExprKind::ParamRef(n) => {
+                if !self.r.names.contains(n) {
+                    return Err(unknown(n));
+                }
+                Ty::Int
+            }
+            ExprKind::Var(n) => {
+                if self.rec_bindings.contains_key(n) {
+                    return Err(invalid(
+                        "a recurrence table may only be read by direct indexing inside its definition",
+                    ));
+                }
+                self.vars.get(n).cloned().ok_or_else(|| unknown(n))?
+            }
+            ExprKind::VecLit { space, elements } => {
+                let dim = self.r.space(*space)?.dim();
+                if dim != elements.len() {
+                    return Err(invalid("vector dimension mismatch"));
+                }
+                for e in elements {
+                    let t = self.expr(e)?;
+                    self.equal(&Ty::Float, &t)?;
+                }
+                Ty::VecR { space: *space, dim }
+            }
+            ExprKind::LatticeCoord { var, axis } => {
+                let d = &self.indices[*self.index_bindings.get(var).ok_or_else(|| unknown(var))?].1;
+                if *axis >= d.dim() {
+                    return Err(invalid("coordinate axis out of range"));
+                }
+                Ty::Int
+            }
+            ExprKind::IndexToVecR(var) => {
+                let d = &self.indices[*self.index_bindings.get(var).ok_or_else(|| unknown(var))?].1;
+                let space = self
+                    .r
+                    .program
+                    .spaces
+                    .iter()
+                    .position(|s| &s.space == d.space())
+                    .ok_or_else(|| invalid("unknown ambient space"))?;
+                Ty::VecR {
+                    space: SpaceId(space),
+                    dim: d.dim(),
+                }
+            }
+            ExprKind::Unary(op, x) => {
+                let t = self.expr(x)?;
+                match op {
+                    UnaryOp::Neg if numeric(&t) => t,
+                    UnaryOp::Not if t == Ty::Bool => Ty::Bool,
+                    UnaryOp::Conj if t == Ty::Complex => Ty::Complex,
+                    UnaryOp::Re | UnaryOp::Im if t == Ty::Complex => Ty::Float,
+                    UnaryOp::Norm if matches!(t, Ty::Complex | Ty::VecR { .. }) => Ty::Float,
+                    UnaryOp::Exp | UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Sqrt
+                        if t == Ty::Float =>
+                    {
+                        Ty::Float
+                    }
+                    UnaryOp::ExpI | UnaryOp::FloatToComplex if t == Ty::Float => Ty::Complex,
+                    UnaryOp::IntToFloat if t == Ty::Int => Ty::Float,
+                    _ => return Err(invalid(format!("invalid {op:?} operand {t}"))),
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                let x = self.expr(a)?;
+                let y = self.expr(b)?;
+                match op {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+                        if numeric(&x) && numeric(&y) =>
+                    {
+                        if x == Ty::Complex || y == Ty::Complex {
+                            Ty::Complex
+                        } else if x == Ty::Float || y == Ty::Float {
+                            Ty::Float
+                        } else {
+                            Ty::Int
+                        }
+                    }
+                    BinaryOp::Mod if x == Ty::Int && y == Ty::Int => Ty::Int,
+                    BinaryOp::Eq | BinaryOp::Ne => {
+                        self.equal(&x, &y)?;
+                        Ty::Bool
+                    }
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+                        if matches!(x, Ty::Int | Ty::Float) && x == y =>
+                    {
+                        Ty::Bool
+                    }
+                    BinaryOp::And | BinaryOp::Or if x == Ty::Bool && y == Ty::Bool => Ty::Bool,
+                    BinaryOp::Dot | BinaryOp::VecAdd | BinaryOp::VecSub
+                        if matches!(x, Ty::VecR { .. }) && x == y =>
+                    {
+                        if *op == BinaryOp::Dot {
+                            Ty::Float
+                        } else {
+                            x
+                        }
+                    }
+                    BinaryOp::VecScale if x == Ty::Float && matches!(y, Ty::VecR { .. }) => y,
+                    _ => return Err(invalid(format!("invalid {op:?} operands {x}, {y}"))),
+                }
+            }
+            ExprKind::Let {
+                name,
+                ty,
+                value,
+                body,
+            } => {
+                let v = self.expr(value)?;
+                if let Some(t) = ty {
+                    self.equal(t, &v)?;
+                }
+                let previous_len = self.indices.len();
+                let alias = if let Ty::Index(dom) = &v {
+                    if let ExprKind::Var(source) = &value.kind {
+                        Some(
+                            *self
+                                .index_bindings
+                                .get(source)
+                                .ok_or_else(|| unknown(source))?,
+                        )
+                    } else {
+                        self.indices.push((name.clone(), self.r.dom(dom)?));
+                        Some(previous_len)
+                    }
+                } else {
+                    None
+                };
+                let old_index = self.index_bindings.remove(name);
+                if let Some(index) = alias {
+                    self.index_bindings.insert(name.clone(), index);
+                }
+                let old_rec = self.rec_bindings.remove(name);
+                let old = self.vars.insert(name.clone(), v);
+                let result = self.expr(body);
+                self.indices.truncate(previous_len);
+                restore_binding(&mut self.index_bindings, name, old_index);
+                restore_binding(&mut self.rec_bindings, name, old_rec);
+                if let Some(t) = old {
+                    self.vars.insert(name.clone(), t);
+                } else {
+                    self.vars.remove(name);
+                }
+                result?
+            }
+            ExprKind::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let c = self.expr(cond)?;
+                self.equal(&Ty::Bool, &c)?;
+                let t = self.expr(then_br)?;
+                let f = self.expr(else_br)?;
+                self.equal(&t, &f)?;
+                t
+            }
+            ExprKind::Tuple(es) => {
+                Ty::Tuple(es.iter().map(|e| self.expr(e)).collect::<Result<_>>()?)
+            }
+            ExprKind::TupleField(e, i) => {
+                let Ty::Tuple(ts) = self.expr(e)? else {
+                    return Err(invalid("expected tuple"));
+                };
+                ts.get(*i)
+                    .cloned()
+                    .ok_or_else(|| invalid("tuple field out of range"))?
+            }
+            ExprKind::Call {
+                func,
+                param_args,
+                args,
+            } => {
+                let f = self.r.program.function(func).ok_or_else(|| unknown(func))?;
+                if f.params.len() != param_args.len() || f.args.len() != args.len() {
+                    return Err(invalid("incorrect call arity"));
+                }
+                self.r.prove_call_context(f, param_args)?;
+                for predicate in &f.geo_obligations {
+                    self.predicate(
+                        &self
+                            .r
+                            .instantiate_predicate(predicate, &f.params, param_args)?,
+                    )?;
+                }
+                for (a, b) in f.args.iter().zip(args) {
+                    let t = self.expr(b)?;
+                    let expected = self.r.instantiate_type(&a.ty, &f.params, param_args)?;
+                    self.equal(&expected, &t)?;
+                }
+                self.r.instantiate_type(&f.ret_ty, &f.params, param_args)?
+            }
+            ExprKind::TableFor {
+                var,
+                dom,
+                body,
+                layout,
+            } => {
+                let d = self.r.dom(dom)?;
+                self.layout(&d, layout)?;
+                let t = self.bind(var, dom, d, body)?;
+                table(dom, t, layout)
+            }
+            ExprKind::TableMatch {
+                var,
+                dom,
+                arms,
+                layout,
+            } => {
+                let d = self.r.dom(dom)?;
+                self.layout(&d, layout)?;
+                let t = self.arms(var, &d, arms, None)?;
+                table(dom, t, layout)
+            }
+            ExprKind::RecTable {
+                name,
+                elem_ty,
+                var,
+                dom,
+                arms,
+                layout,
+                schedule_hint,
+            } => {
+                let d = self.r.dom(dom)?;
+                self.layout(&d, layout)?;
+                let t = table(dom, *elem_ty.clone(), layout);
+                let old = self.vars.insert(name.clone(), t.clone());
+                let old_index = self.index_bindings.remove(name);
+                let old_rec = self.rec_bindings.insert(name.clone(), self.rec.len());
+                self.rec.push(Rec {
+                    name: name.clone(),
+                    consumer: self.indices.len(),
+                    deps: Vec::new(),
+                });
+                let result = self.arms(var, &d, arms, Some(elem_ty));
+                let rec = self.rec.pop().unwrap();
+                restore_binding(&mut self.index_bindings, name, old_index);
+                restore_binding(&mut self.rec_bindings, name, old_rec);
+                if let Some(t) = old {
+                    self.vars.insert(name.clone(), t);
+                } else {
+                    self.vars.remove(name);
+                }
+                result?;
+                self.schedule(&d, rec, schedule_hint.as_ref())?;
+                t
+            }
+            ExprKind::Index { table: expr, index } => {
+                let table_type = if let ExprKind::Var(name) = &expr.kind {
+                    self.vars.get(name).cloned().ok_or_else(|| unknown(name))?
+                } else {
+                    self.expr(expr)?
+                };
+                let Ty::Table { dom, elem, .. } = table_type else {
+                    return Err(invalid("indexing requires table"));
+                };
+                let (map, blocks) =
+                    self.index_map(&self.r.dom(&dom)?, index)
+                        .map_err(|mut error| {
+                            if index.span != Span::default() {
+                                error.span = index.span;
+                            }
+                            error
+                        })?;
+                if let ExprKind::Var(n) = &expr.kind
+                    && let Some(rec_index) = self.rec_bindings.get(n)
+                {
+                    let rec = &mut self.rec[*rec_index];
+                    let (_, start, dim) = blocks
+                        .get(rec.consumer)
+                        .ok_or_else(|| invalid("missing recurrence consumer"))?;
+                    let total = map.clone().domain()?.set_space().n_set();
+                    let dep = map
+                        .project_out(isl::MapDim::In, start + dim, total - start - dim)?
+                        .project_out(isl::MapDim::In, 0, *start)?
+                        .reverse();
+                    rec.deps.push(dep);
+                }
+                *elem
+            }
+            ExprKind::Sum { var, dom, body } | ExprKind::ClosedSum { var, dom, body } => {
+                let d = self.r.dom(dom)?;
+                if !d.is_bounded()? {
+                    return Err(invalid("sum domain must be bounded"));
+                }
+                if matches!(e.kind, ExprKind::ClosedSum { .. }) {
+                    let info = self.analytic(var, &d, body, e.span)?;
+                    self.out.closed_sums.push(info);
+                }
+                let t = self.bind(var, dom, d, body)?;
+                if !numeric(&t) {
+                    return Err(invalid("sum requires numeric body"));
+                }
+                t
+            }
+            ExprKind::Card(d) => {
+                if !self.r.dom(d)?.is_bounded()? {
+                    return Err(invalid("cardinality requires bounded domain"));
+                }
+                Ty::Int
+            }
+            ExprKind::Vol(p) => {
+                if !self.r.poly(p)?.is_bounded()? {
+                    return Err(invalid("volume requires bounded polytope"));
+                }
+                Ty::Float
+            }
+            ExprKind::LatticeDet(l) => {
+                self.r.lattice(*l)?;
+                Ty::Float
+            }
+            ExprKind::FourierEval { poly, arg, .. } => {
+                let p = self.static_poly(poly)?;
+                let t = self.expr(arg)?;
+                self.vector(&t, p.space())?;
+                poly_geom::PolyFourier::compile(&p)?;
+                self.out.fourier_kernels += 1;
+                Ty::Complex
+            }
+            ExprKind::BandlimitedMake {
+                poly,
+                lattice,
+                window,
+                samples,
+            } => {
+                self.prove_packing(poly, &self.r.lattice(*lattice)?.dual()?)?;
+                let expected = table(
+                    &DomExpr::PolyAtLattice {
+                        poly: window.clone(),
+                        lattice: *lattice,
+                    },
+                    Ty::Complex,
+                    &LayoutHint::Affine,
+                );
+                let t = self.expr(samples)?;
+                self.equal(&expected, &t)?;
+                Ty::Bandlimited {
+                    poly: poly.clone(),
+                    lattice: *lattice,
+                    window: window.clone(),
+                }
+            }
+            ExprKind::BandlimitedEval { field, point } => {
+                let Ty::Bandlimited { lattice, .. } = self.expr(field)? else {
+                    return Err(invalid("expected bandlimited field"));
+                };
+                let t = self.expr(point)?;
+                self.vector(&t, self.r.lattice(lattice)?.space())?;
+                Ty::Complex
+            }
+            ExprKind::BandlimitedSamples(field) => {
+                let Ty::Bandlimited {
+                    lattice, window, ..
+                } = self.expr(field)?
+                else {
+                    return Err(invalid("expected bandlimited field"));
+                };
+                table(
+                    &DomExpr::PolyAtLattice {
+                        poly: window,
+                        lattice,
+                    },
+                    Ty::Complex,
+                    &LayoutHint::Affine,
+                )
+            }
+            ExprKind::BandlimitedMulResample {
+                lhs,
+                rhs,
+                out_lattice,
+            } => {
+                let Ty::Bandlimited {
+                    poly: p, window: w, ..
+                } = self.expr(lhs)?
+                else {
+                    return Err(invalid("expected bandlimited field"));
+                };
+                let Ty::Bandlimited {
+                    poly: q, window: v, ..
+                } = self.expr(rhs)?
+                else {
+                    return Err(invalid("expected bandlimited field"));
+                };
+                let poly = PolyExpr::MinkowskiSum(Box::new(p), Box::new(q));
+                self.prove_packing(&poly, &self.r.lattice(*out_lattice)?.dual()?)?;
+                Ty::Bandlimited {
+                    poly,
+                    lattice: *out_lattice,
+                    window: PolyExpr::Intersect(Box::new(w), Box::new(v)),
+                }
+            }
+        })
+    }
+    fn vector(&self, t: &Ty, space: &poly_geom::AmbientSpace) -> Result<()> {
+        if let Ty::VecR { space: id, dim } = t
+            && self.r.space(*id)? == *space
+            && *dim == space.dim()
+        {
+            return Ok(());
+        }
+        Err(invalid("vector ambient space mismatch"))
+    }
+    fn arms(
+        &mut self,
+        var: &str,
+        d: &Dom,
+        arms: &[(DomExpr, Expr)],
+        expected: Option<&Ty>,
+    ) -> Result<Ty> {
+        let pieces = self.partition(d, &arms.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>())?;
+        let mut ty = expected.cloned();
+        for ((dom, e), piece) in arms.iter().zip(pieces) {
+            let t = self.bind(var, dom, piece, e)?;
+            if let Some(expected) = &ty {
+                self.equal(expected, &t)?;
+            } else {
+                ty = Some(t);
+            }
+        }
+        ty.ok_or_else(|| invalid("cannot infer type of empty match"))
+    }
+    fn schedule(&mut self, d: &Dom, rec: Rec, hint: Option<&ScheduleHint>) -> Result<()> {
+        let fail = |message: String| {
+            K::RecurrenceCycle {
+                table: rec.name.clone(),
+                message,
+            }
+            .into()
+        };
+        let xs = math_names("a", d.dim(), self.r.names);
+        let ys = math_names("b", d.dim(), self.r.names);
+        let mut dep = self.r.ctx.read_map(&format!(
+            "{}{{ [{}] -> [{}] : 1 = 0 }}",
+            prefix(self.r.names),
+            xs.join(","),
+            ys.join(",")
+        ))?;
+        for m in rec.deps {
+            dep = dep.union(&m)?;
+        }
+        let identity = self.affine_map(
+            d.raw_coords(),
+            &RatMat::identity(d.dim()),
+            &RatVec::zeros(d.dim()),
+            &RatMat::zeros(d.dim(), self.r.names.len()),
+        )?;
+        if !dep.clone().intersect(&identity)?.is_empty()? {
+            return Err(fail("self dependence".into()));
+        }
+        let (closure, exact) = dep.clone().transitive_closure()?;
+        if exact && !closure.intersect(&identity)?.is_empty()? {
+            return Err(fail("cyclic dependence".into()));
+        }
+        if let Some(ScheduleHint::Affine(m)) = hint {
+            let (rows, _) = m.clear_denominators();
+            let matrix = RatMat::from_rows(
+                rows.into_iter()
+                    .map(|row| row.into_iter().map(Rat::from).collect())
+                    .collect(),
+            )?;
+            let map = self.affine_map(
+                d.raw_coords(),
+                &matrix,
+                &RatVec::zeros(m.rows()),
+                &RatMat::zeros(m.rows(), self.r.names.len()),
+            )?;
+            if !map.clone().domain()?.is_equal(d.raw_coords())? || !self.strict(&dep, &map)? {
+                return Err(fail("affine schedule hint is not strictly causal".into()));
+            }
+        }
+        let schedule = ScheduleConstraints::on_domain(UnionSet::from_set(d.raw_coords().clone()))
+            .set_validity(UnionMap::from_map(dep.clone()))
+            .compute_schedule()
+            .map_err(|e| match e {
+                isl::ScheduleError::Limit(l) => l.into(),
+                _ => fail(e.to_string()),
+            })?;
+        if !dep.is_empty()? {
+            let schedule_map = schedule.map().map_err(|e| match e {
+                isl::ScheduleError::Limit(l) => l.into(),
+                _ => fail(e.to_string()),
+            })?;
+            let map = schedule_map
+                .entries()
+                .next()
+                .ok_or_else(|| fail("empty schedule".into()))?;
+            if !d.raw_coords().is_subset(&map.clone().domain()?)? || !self.strict(&dep, &map)? {
+                return Err(fail(
+                    "schedule does not strictly carry every dependence".into(),
+                ));
+            }
+        }
+        self.out.rec_schedules.push((rec.name, schedule));
+        Ok(())
+    }
+    fn strict(&self, dep: &Map, s: &Map) -> Result<bool> {
+        let n = s.clone().range()?.set_space().n_set();
+        let a = math_names("sa", n, self.r.names);
+        let b = math_names("sb", n, self.r.names);
+        let clauses = (0..n)
+            .map(|i| {
+                let mut eq = (0..i)
+                    .map(|j| format!("{} = {}", a[j], b[j]))
+                    .collect::<Vec<_>>();
+                eq.push(format!("{} < {}", a[i], b[i]));
+                format!("({})", eq.join(" and "))
+            })
+            .collect::<Vec<_>>();
+        if clauses.is_empty() {
+            return Ok(dep.is_empty()?);
+        }
+        let lt = self.r.ctx.read_map(&format!(
+            "{}{{ [{}] -> [{}] : {} }}",
+            prefix(self.r.names),
+            a.join(","),
+            b.join(","),
+            clauses.join(" or ")
+        ))?;
+        let relation = s.clone().reverse().apply_range(dep)?.apply_range(s)?;
+        Ok(relation.is_subset(&lt)?)
+    }
+    fn analytic(&self, var: &str, d: &Dom, e: &Expr, span: Span) -> Result<AnalyticSumInfo> {
+        // Runtime scalar coefficients are formal polynomial parameters. Their
+        // names are distinct from the integer parameters of the geometric domain.
+        let mut coefficients = Vec::new();
+        self.collect_coefficients(e, &mut coefficients);
+        coefficients.retain(|name| name != var);
+        let mut names = self.r.names.to_vec();
+        let mut scalar_parameters = Vec::new();
+        for (i, coefficient) in coefficients.iter().enumerate() {
+            let mut name = format!("poly_scalar_{i}");
+            while names.contains(&name) {
+                name.push('_');
+            }
+            scalar_parameters.push((coefficient.clone(), name.clone()));
+            names.push(name);
+        }
+        let model = context(self.r.ctx, &names, &[])?;
+        let domain = d.raw_coords().clone().align_params(model.space());
+        let symbolic = Dom::from_lattice_coords(d.lattice().clone(), names, domain)?;
+        if let Some(q) = self.polynomial(var, &symbolic, e, &coefficients)? {
+            return Ok(AnalyticSumInfo {
+                span,
+                kind: AnalyticKind::Polynomial(isl::PwQPolynomial::from_piece(
+                    symbolic.raw_coords().clone(),
+                    q,
+                )),
+                scalar_parameters,
+            });
+        }
+        if exponential(var, e, &self.vars) {
+            return Ok(AnalyticSumInfo {
+                span,
+                kind: AnalyticKind::Exponential {
+                    freq_expr_kind: e.kind.clone(),
+                },
+                scalar_parameters: Vec::new(),
+            });
+        }
+        Err(K::NotAnalyticIntegrand {
+            reason: "expected polynomial or affine-phase exponential".into(),
+        }
+        .into())
+    }
+    fn collect_coefficients(&self, expression: &Expr, coefficients: &mut Vec<String>) {
+        match &expression.kind {
+            ExprKind::Var(name)
+                if matches!(self.vars.get(name), Some(Ty::Int | Ty::Float))
+                    && !coefficients.contains(name) =>
+            {
+                coefficients.push(name.clone());
+            }
+            ExprKind::Unary(_, operand) => self.collect_coefficients(operand, coefficients),
+            ExprKind::Binary(_, lhs, rhs) => {
+                self.collect_coefficients(lhs, coefficients);
+                self.collect_coefficients(rhs, coefficients);
+            }
+            _ => {}
+        }
+    }
+    #[allow(clippy::many_single_char_names)]
+    fn polynomial(
+        &self,
+        var: &str,
+        d: &Dom,
+        e: &Expr,
+        coefficients: &[String],
+    ) -> Result<Option<isl::QPolynomial>> {
+        use isl::QPolynomial as Q;
+        let s = d.raw_coords().set_space();
+        let q = match &e.kind {
+            ExprKind::IntLit(n) => Q::val_on_domain(s, *n),
+            ExprKind::FloatLit(n) => {
+                if !n.is_finite() {
+                    return Ok(None);
+                }
+                let bits = n.to_bits();
+                let exponent = ((bits >> 52) & 0x7ff) as i64;
+                let significand =
+                    (bits & ((1 << 52) - 1)) | if exponent == 0 { 0 } else { 1 << 52 };
+                let signed = if n.is_sign_negative() {
+                    -(significand as i64)
+                } else {
+                    significand as i64
+                };
+                let value = self.r.ctx.val(signed) * self.r.ctx.val(exponent.max(1) - 1075).pow2();
+                Q::val_on_domain(s, value)
+            }
+            ExprKind::ParamRef(n) => Q::var_on_domain(
+                s,
+                SetDim::Param,
+                self.r
+                    .names
+                    .iter()
+                    .position(|p| p == n)
+                    .ok_or_else(|| unknown(n))?,
+            ),
+            ExprKind::Var(name) if name != var && coefficients.contains(name) => Q::var_on_domain(
+                s,
+                SetDim::Param,
+                self.r.names.len() + coefficients.iter().position(|n| n == name).unwrap(),
+            ),
+            ExprKind::LatticeCoord { var: v, axis } if v == var && *axis < d.dim() => {
+                Q::var_on_domain(s, SetDim::Set, *axis)
+            }
+            ExprKind::Unary(UnaryOp::Neg | UnaryOp::IntToFloat, x) => {
+                let Some(q) = self.polynomial(var, d, x, coefficients)? else {
+                    return Ok(None);
+                };
+                if matches!(e.kind, ExprKind::Unary(UnaryOp::Neg, _)) {
+                    q.neg()?
+                } else {
+                    q
+                }
+            }
+            ExprKind::Binary(op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul), a, b) => {
+                let (Some(a), Some(b)) = (
+                    self.polynomial(var, d, a, coefficients)?,
+                    self.polynomial(var, d, b, coefficients)?,
+                ) else {
+                    return Ok(None);
+                };
+                match op {
+                    BinaryOp::Add => a.add(b)?,
+                    BinaryOp::Sub => a.add(b.neg()?)?,
+                    _ => a.mul(b)?,
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(q))
+    }
+}
+fn analytic_degree(var: &str, e: &Expr, vars: &HashMap<String, Ty>) -> Option<usize> {
+    match &e.kind {
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::ComplexLit(_)
+        | ExprKind::ParamRef(_) => Some(0),
+        ExprKind::Var(v)
+            if v == var
+                || matches!(
+                    vars.get(v),
+                    Some(Ty::Int | Ty::Float | Ty::Complex | Ty::VecR { .. })
+                ) =>
+        {
+            Some(usize::from(v == var))
+        }
+        ExprKind::IndexToVecR(v) | ExprKind::LatticeCoord { var: v, .. } => {
+            Some(usize::from(v == var))
+        }
+        ExprKind::VecLit { elements, .. } => elements
+            .iter()
+            .map(|e| analytic_degree(var, e, vars))
+            .try_fold(0, |a, b| Some(a.max(b?))),
+        ExprKind::Unary(UnaryOp::Neg | UnaryOp::IntToFloat | UnaryOp::FloatToComplex, e) => {
+            analytic_degree(var, e, vars)
+        }
+        ExprKind::Binary(
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::VecAdd | BinaryOp::VecSub,
+            a,
+            b,
+        ) => Some(analytic_degree(var, a, vars)?.max(analytic_degree(var, b, vars)?)),
+        ExprKind::Binary(BinaryOp::Mul | BinaryOp::Dot | BinaryOp::VecScale, a, b) => {
+            Some(analytic_degree(var, a, vars)?.saturating_add(analytic_degree(var, b, vars)?))
+        }
+        _ => None,
+    }
+}
+fn exponential(var: &str, e: &Expr, vars: &HashMap<String, Ty>) -> bool {
+    match &e.kind {
+        ExprKind::Unary(UnaryOp::ExpI, theta) => {
+            analytic_degree(var, theta, vars).is_some_and(|d| d <= 1)
+        }
+        ExprKind::Binary(BinaryOp::Add | BinaryOp::Sub, a, b) => {
+            exponential(var, a, vars) && exponential(var, b, vars)
+        }
+        ExprKind::Binary(BinaryOp::Mul, a, b) => {
+            (analytic_degree(var, a, vars) == Some(0) && exponential(var, b, vars))
+                || (analytic_degree(var, b, vars) == Some(0) && exponential(var, a, vars))
+        }
+        _ => false,
+    }
+}
