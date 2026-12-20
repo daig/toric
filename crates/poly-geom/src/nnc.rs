@@ -133,6 +133,29 @@ fn integer_basic(basic: &BasicSet) -> GeomResult<BasicSet> {
     Ok(result)
 }
 
+// The caller supplies a nonparametric rational closure, without slack.
+pub(crate) fn piece_dim(basic: &BasicSet) -> GeomResult<isize> {
+    if basic.is_empty()? {
+        return Ok(-1);
+    }
+    let d = basic.set_space().n_set();
+    let equations: Vec<_> = basic
+        .clone()
+        .detect_equalities()?
+        .constraints()
+        .into_iter()
+        .filter(Constraint::is_equality)
+        .collect();
+    let mut matrix = isl::IntMat::zero(basic.ctx(), equations.len(), d);
+    for (i, eq) in equations.iter().enumerate() {
+        let coefficients = eq.coefficients();
+        for j in 0..d {
+            matrix = matrix.set_element(i, j, coefficients.element(j + 1));
+        }
+    }
+    Ok((d - matrix.rank()) as isize)
+}
+
 impl NncPoly {
     /// Discretize this polyhedron on a lattice.
     pub fn at(&self, lattice: &crate::Lattice) -> GeomResult<crate::Dom> {
@@ -534,6 +557,35 @@ impl NncPoly {
     }
 
     pub fn rel_int(&self) -> GeomResult<Self> {
+        if self.n_params() == 0 && self.set.n_basic_set() > 1 {
+            // Adjacent pieces can contain neighborhoods across a seam. Group
+            // by affine hull before taking interiors, preserving strict fibers.
+            // Positive slack varies over an interval in every live disjunct,
+            // so the lifted affine hull has a free slack coordinate.
+            let mut groups = Vec::<(BasicSet, Self)>::new();
+            for basic in self.live_pieces()? {
+                let hull = basic.clone().affine_hull()?;
+                let piece = self.with_set(Set::from_basic_set(basic));
+                if let Some((_, group)) = groups.iter_mut().find(|(a, _)| a.plain_is_equal(&hull)) {
+                    *group = group.union(&piece)?;
+                } else {
+                    groups.push((hull, piece));
+                }
+            }
+            let mut result = Self::empty(self.ctx(), self.space.clone());
+            for (hull, group) in groups {
+                let inner = if group.set.n_basic_set() == 1 {
+                    group.rel_int()?
+                } else {
+                    let flat = self.with_set(Set::from_basic_set(
+                        hull.intersect(slack_bounds(self.set.set_space()))?,
+                    ));
+                    group.subtract(&flat.subtract(&group)?.closure()?)?
+                };
+                result = result.union(&inner)?;
+            }
+            return Ok(result);
+        }
         let space = self.set.set_space();
         let mut result = empty_set(space.clone());
         for original in self.set.basic_sets() {
@@ -575,6 +627,109 @@ impl NncPoly {
             result = result.union(inner.set)?;
         }
         Ok(self.with_set(result))
+    }
+
+    /// Relative boundary, retaining the parameter space.
+    pub fn boundary(&self) -> GeomResult<Self> {
+        if self.n_params() != 0 || self.set.basic_sets().len() != 1 {
+            return self.closure()?.subtract(&self.rel_int()?);
+        }
+        // For one convex piece, subtracting the relative interior amounts
+        // to making each non-universal inequality tight in turn. Avoid
+        // constructing and simplifying a large strict complement.
+        let mut result = empty_set(self.set.set_space());
+        for basic in self.closure_rational_set()?.basic_sets() {
+            let closed = basic.detect_equalities()?;
+            let lifted = closed
+                .clone()
+                .add_set_dims(1)
+                .intersect(slack_bounds(self.set.set_space()))?;
+            for c in closed.constraints() {
+                if !c.is_equality() {
+                    let mut coefficients = row(&c);
+                    coefficients.push(Rat::zero());
+                    let face = add_row(lifted.clone(), coefficients, true)?;
+                    result = result.add_basic_set(face);
+                }
+            }
+        }
+        Ok(self.with_set(result))
+    }
+
+    /// Closed rational convex hull, computed before lifting back to slack space.
+    pub fn convex_hull(&self) -> GeomResult<Self> {
+        let closed = self.closure()?.closure_rational_set()?;
+        if closed.is_empty()? {
+            return Ok(self.with_set(empty_set(self.set.set_space())));
+        }
+        let lifted = closed
+            .convex_hull()?
+            .set_rational(true)
+            .add_set_dims(1)
+            .intersect(slack_bounds(self.set.set_space()))?;
+        Ok(self.with_set(Set::from_basic_set(lifted)))
+    }
+
+    /// Maximum affine dimension of a live piece, or -1 for the empty set.
+    pub fn intrinsic_dim(&self) -> GeomResult<isize> {
+        self.nonparametric("intrinsic_dim")?;
+        let mut k = -1;
+        for basic in self.set.basic_sets() {
+            // A visible coordinate equality bounds the dimension even
+            // before solving for positive slack (common on large boundaries).
+            if k >= 0
+                && k == self.dim() as isize - 1
+                && basic.n_equality() > 0
+                && basic
+                    .constraints()
+                    .iter()
+                    .any(|c| c.is_equality() && row(c)[1..=self.dim()].iter().any(|a| !a.is_zero()))
+            {
+                continue;
+            }
+            let piece = self.with_set(Set::from_basic_set(basic));
+            for closed in piece.closure_rational_set()?.basic_sets() {
+                k = k.max(piece_dim(&closed)?);
+            }
+            if k == self.dim() as isize {
+                break;
+            }
+        }
+        Ok(k)
+    }
+
+    /// Hausdorff measure in the highest dimension present.
+    pub fn hausdorff_volume(&self) -> GeomResult<f64> {
+        Ok(crate::PolyFourier::compile_hausdorff(self)?.volume())
+    }
+
+    /// Polar with respect to the ambient inner product.
+    pub fn polar(&self) -> GeomResult<Self> {
+        self.nonparametric("polar")?;
+        if self.is_empty()? {
+            return Err(GeomError::InvalidInput(
+                "polar requires a non-empty bounded polytope".into(),
+            ));
+        }
+        if !self.is_bounded()? {
+            return Err(GeomError::UnboundedPolytope);
+        }
+        let hull = self.convex_hull()?;
+        if !hull
+            .interior()?
+            .contains_point(&RatVec::zeros(self.dim()))?
+        {
+            return Err(GeomError::InvalidInput(
+                "polar(P) requires the origin 0 to lie strictly inside interior(hull(P))".into(),
+            ));
+        }
+        let mut halfspaces = Vec::new();
+        for basic in hull.closure_rational_set()?.basic_sets() {
+            for v in crate::fourier::vertices(&basic, self.dim())? {
+                halfspaces.push(HalfSpace::le(self.space.gram().mul_vec(&v)?, Rat::one()));
+            }
+        }
+        Self::from_halfspaces(self.ctx(), self.space.clone(), &halfspaces)
     }
 
     pub fn is_bounded(&self) -> GeomResult<bool> {

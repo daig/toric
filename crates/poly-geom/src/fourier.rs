@@ -28,30 +28,58 @@ fn edges(vertices: &[RatVec]) -> GeomResult<RatMat> {
     )
 }
 
-/// A full-dimensional simplex with exact coordinate geometry.
+/// An embedded simplex with exact coordinate geometry.
 #[derive(Clone, Debug)]
 pub struct FourierSimplex {
     pub vertices: Vec<Vec<f64>>,
     pub exact_vertices: Vec<RatVec>,
     pub det_abs: f64,
     pub exact_det_abs: Rat,
+    pub jacobian: f64,
+    pub exact_jacobian_sq: Rat,
 }
 
 impl FourierSimplex {
-    fn new(exact_vertices: Vec<RatVec>) -> GeomResult<Self> {
-        let exact_det_abs = edges(&exact_vertices)?.det()?.abs();
+    fn new(space: &AmbientSpace, exact_vertices: Vec<RatVec>) -> GeomResult<Self> {
+        let k = exact_vertices.len() - 1;
+        let e = edges(&exact_vertices)?;
+        let exact_det_abs = if k == space.dim() {
+            e.det()?.abs()
+        } else {
+            Rat::zero()
+        };
+        let exact_jacobian_sq = if k == 0 {
+            Rat::one()
+        } else {
+            e.transpose()
+                .mul_mat(space.gram())?
+                .mul_mat(&e)?
+                .det()?
+                .abs()
+        };
         Ok(Self {
             vertices: exact_vertices.iter().map(RatVec::to_f64_vec).collect(),
             det_abs: exact_det_abs.to_f64(),
             exact_vertices,
             exact_det_abs,
+            jacobian: exact_jacobian_sq.to_f64().sqrt(),
+            exact_jacobian_sq,
         })
     }
 
     /// Evaluate using coordinate frequency (the metric is applied by `PolyFourier`).
     pub fn eval(&self, eta: &[f64]) -> Complex {
+        self.kernel(eta).scale(self.det_abs)
+    }
+
+    /// Evaluate Hausdorff measure at the coordinate covector eta = G xi.
+    pub fn eval_metric(&self, eta: &[f64]) -> Complex {
+        self.kernel(eta).scale(self.jacobian)
+    }
+
+    fn kernel(&self, eta: &[f64]) -> Complex {
         let phases: Vec<_> = self.vertices.iter().map(|v| -TAU * dot(eta, v)).collect();
-        divided_difference(&phases).scale(self.det_abs)
+        divided_difference(&phases)
     }
 }
 
@@ -277,7 +305,7 @@ fn disjoint_pieces(poly: &NncPoly) -> GeomResult<Vec<BasicSet>> {
     Ok(pieces)
 }
 
-fn vertices(basic: &BasicSet, d: usize) -> GeomResult<Vec<RatVec>> {
+pub(crate) fn vertices(basic: &BasicSet, d: usize) -> GeomResult<Vec<RatVec>> {
     let mut points = Vec::new();
     basic.compute_vertices()?.foreach_vertex(|vertex| {
         let expr = vertex.expr()?;
@@ -474,6 +502,133 @@ impl Incidence {
     }
 }
 
+// Disjointify only within a common affine hull. Distinct k-flats meet
+// in dimension at most k-1, so their measures add without slicing.
+struct Flat {
+    origin: RatVec,
+    basis: RatMat,
+    projection: RatMat,
+    union: NncPoly,
+}
+
+impl Flat {
+    fn new(poly: &NncPoly, points: &[RatVec]) -> GeomResult<Self> {
+        let vectors = orthogonal_basis(poly.space(), points)?;
+        let basis = RatMat::from_cols(vectors.into_iter().map(RatVec::into_vec).collect())?;
+        let dual = basis.transpose().mul_mat(poly.space().gram())?;
+        let projection = dual.mul_mat(&basis)?.inv()?.mul_mat(&dual)?;
+        Ok(Self {
+            origin: points[0].clone(),
+            union: NncPoly::empty(poly.ctx(), AmbientSpace::euclidean(basis.cols())),
+            basis,
+            projection,
+        })
+    }
+
+    fn lift(&self, y: &RatVec) -> GeomResult<RatVec> {
+        self.origin.add(&self.basis.mul_vec(y)?)
+    }
+
+    fn insert(&mut self, points: &[RatVec]) -> GeomResult<bool> {
+        let mut projected = Vec::new();
+        for x in points {
+            let y = self.projection.mul_vec(&x.sub(&self.origin)?)?;
+            if self.lift(&y)? != *x {
+                return Ok(false);
+            }
+            projected.push(y);
+        }
+        self.union = self.union.union(&NncPoly::from_vertices(
+            self.union.ctx(),
+            self.union.space().clone(),
+            &projected,
+        )?)?;
+        Ok(true)
+    }
+}
+
+fn intrinsic_pieces(poly: &NncPoly, k: isize) -> GeomResult<Vec<Incidence>> {
+    if k == poly.dim() as isize {
+        return disjoint_pieces(poly)?
+            .iter()
+            .map(|b| Incidence::new(b, poly.dim()))
+            .collect();
+    }
+    let mut pieces = Vec::new();
+    let mut flats = Vec::<Flat>::new();
+    let mut seen = std::collections::HashSet::new();
+    'piece: for basic in poly.closure_rational_set()?.basic_sets() {
+        if k < 0 || crate::nnc::piece_dim(&basic)? != k {
+            continue;
+        }
+        let points = vertices(&basic, poly.dim())?;
+        if k == 0 {
+            if seen.insert(points[0].clone()) {
+                pieces.push(Incidence {
+                    points,
+                    tight: Vec::new(),
+                });
+            }
+            continue;
+        }
+        for flat in &mut flats {
+            if flat.insert(&points)? {
+                continue 'piece;
+            }
+        }
+        let mut flat = Flat::new(poly, &points)?;
+        flat.insert(&points)?;
+        flats.push(flat);
+    }
+    for flat in flats {
+        for basic in disjoint_pieces(&flat.union)? {
+            let mut piece = Incidence::new(&basic, k as usize)?;
+            // Incidence and pulling triangulations are invariant under the lift.
+            for point in &mut piece.points {
+                *point = flat.lift(point)?;
+            }
+            pieces.push(piece);
+        }
+    }
+    Ok(pieces)
+}
+
+impl NncPoly {
+    /// Exterior facets with outward metric unit normals tangent to each piece.
+    pub fn oriented_facets(&self) -> GeomResult<Vec<(Self, Vec<f64>)>> {
+        if self.n_params() != 0 {
+            return Err(GeomError::ParametricNotSupported("oriented_facets"));
+        }
+        if !self.is_bounded()? {
+            return Err(GeomError::UnboundedPolytope);
+        }
+        let k = self.intrinsic_dim()?;
+        if k < 1 {
+            return Err(GeomError::InvalidInput(
+                "oriented_facets requires intrinsic dimension >= 1".into(),
+            ));
+        }
+        let pieces = intrinsic_pieces(self, k)?;
+        let boundary = (pieces.len() > 1).then(|| self.boundary()).transpose()?;
+        let mut result = Vec::new();
+        for piece in pieces {
+            let nodes = piece.compile_faces(self.space())?.faces;
+            for (j, normal) in &nodes.last().unwrap().facets {
+                let mut facet =
+                    Self::from_vertices(self.ctx(), self.space().clone(), &nodes[*j].vertices)?;
+                if let Some(boundary) = &boundary {
+                    facet = facet.intersect(boundary)?;
+                    if facet.intrinsic_dim()? != k - 1 {
+                        continue;
+                    }
+                }
+                result.push((facet, normal.clone()));
+            }
+        }
+        Ok(result)
+    }
+}
+
 /// Compiled continuous Fourier transform of a bounded rational NNC polytope.
 #[derive(Clone, Debug)]
 pub struct PolyFourier {
@@ -483,12 +638,21 @@ pub struct PolyFourier {
     face_posets: OnceLock<Vec<FacePoset>>,
     vertex_cones: Vec<BrionVertexCone>,
     gram: Vec<Vec<f64>>,
-    sqrt_gram_det: f64,
+    intrinsic_dim: isize,
     volume: f64,
 }
 
 impl PolyFourier {
     pub fn compile(poly: &NncPoly) -> GeomResult<Self> {
+        Self::compile_measure(poly, false)
+    }
+
+    /// Transform of Hausdorff measure on the highest-dimensional pieces.
+    pub fn compile_hausdorff(poly: &NncPoly) -> GeomResult<Self> {
+        Self::compile_measure(poly, true)
+    }
+
+    fn compile_measure(poly: &NncPoly, intrinsic: bool) -> GeomResult<Self> {
         if poly.n_params() != 0 {
             return Err(GeomError::ParametricNotSupported("fourier"));
         }
@@ -499,6 +663,13 @@ impl PolyFourier {
         let d = space.dim();
         let gram = (0..d).map(|i| space.gram().row(i).to_f64_vec()).collect();
         let sqrt_gram_det = space.gram_det().to_f64().sqrt();
+        let k = if intrinsic {
+            poly.intrinsic_dim()?
+        } else if poly.is_empty()? {
+            -1
+        } else {
+            d as isize
+        };
         let mut result = Self {
             space,
             simplices: Vec::new(),
@@ -506,16 +677,18 @@ impl PolyFourier {
             face_posets: OnceLock::new(),
             vertex_cones: Vec::new(),
             gram,
-            sqrt_gram_det,
+            intrinsic_dim: k,
             volume: 0.0,
         };
-        for basic in disjoint_pieces(poly)? {
-            let piece = Incidence::new(&basic, d)?;
+        if k < 0 {
+            return Ok(result);
+        }
+        for piece in intrinsic_pieces(poly, k)? {
             let root: Vec<_> = (0..piece.points.len()).collect();
             let mut cache = BTreeMap::new();
             piece.triangulate(&root, false, &mut cache);
             for indices in &cache[&root].simplices {
-                let simplex = FourierSimplex::new(piece.vertices(indices))?;
+                let simplex = FourierSimplex::new(&result.space, piece.vertices(indices))?;
                 for (j, vertex) in simplex.vertices.iter().enumerate() {
                     let edges = simplex
                         .exact_vertices
@@ -527,12 +700,21 @@ impl PolyFourier {
                     result.vertex_cones.push(BrionVertexCone {
                         vertex: vertex.clone(),
                         edges,
-                        det_abs: simplex.det_abs,
+                        det_abs: if k == d as isize {
+                            simplex.det_abs
+                        } else {
+                            simplex.jacobian
+                        },
                     });
                 }
                 result.simplices.push(simplex);
             }
             result.pieces.push(piece);
+        }
+        if k != d as isize {
+            result.volume =
+                result.simplices.iter().map(|s| s.jacobian).sum::<f64>() / factorial(k as usize);
+            return Ok(result);
         }
         let det_sum = result
             .simplices
@@ -541,6 +723,10 @@ impl PolyFourier {
         let factorial = (1..=d).fold(Rat::one(), |a, k| a * Rat::from_int(k));
         result.volume = (det_sum / factorial).to_f64() * sqrt_gram_det;
         Ok(result)
+    }
+
+    pub fn intrinsic_dim(&self) -> isize {
+        self.intrinsic_dim
     }
 
     pub fn dim(&self) -> usize {
@@ -595,8 +781,7 @@ impl PolyFourier {
         let value = self
             .simplices
             .iter()
-            .fold(Complex::ZERO, |sum, s| sum + s.eval(&eta))
-            .scale(self.sqrt_gram_det);
+            .fold(Complex::ZERO, |sum, s| sum + s.eval_metric(&eta));
         if !value.is_finite() {
             return Err(GeomError::InvalidInput(
                 "Fourier evaluation exceeds floating-point range".into(),
@@ -626,7 +811,13 @@ impl PolyFourier {
             .try_fold(Complex::ZERO, |sum, cone| {
                 Some(sum + cone.eval_brion_generic(&eta, tol)?)
             })
-            .map(|v| v.scale(self.sqrt_gram_det)))
+            .map(|v| {
+                if self.intrinsic_dim == self.dim() as isize {
+                    v.scale(self.space.gram_det().to_f64().sqrt())
+                } else {
+                    v
+                }
+            }))
     }
 
     pub fn is_real_valued_at(&self, xi: &[f64], tol: f64) -> GeomResult<bool> {
