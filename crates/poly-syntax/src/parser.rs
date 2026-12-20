@@ -22,6 +22,7 @@ pub(crate) enum Kind {
     List(Vec<Node>),
     Tuple(Vec<Node>),
     Set(Vec<String>, Box<Node>, Box<Node>),
+    FacetSum(String, String, Box<Node>, Box<Node>),
     Comprehension(String, String, Vec<String>, Box<Node>, Box<Node>),
 }
 impl Node {
@@ -275,6 +276,20 @@ impl Parser {
             token = self.take()?;
         }
         let kind = match token.as_str() {
+            "facet_sum" => {
+                self.expect("(")?;
+                let facet = self.name()?;
+                self.expect(",")?;
+                if self.peek() == facet {
+                    return Err(self.error("duplicate facet_sum binding name"));
+                }
+                let normal = self.name()?;
+                self.expect(")")?;
+                self.expect("in")?;
+                let poly = self.expr(0)?;
+                self.expect("=>")?;
+                Kind::FacetSum(facet, normal, Box::new(poly), Box::new(self.expr(0)?))
+            }
             "for" | "sum" | "closed_sum" => {
                 let (var, names, domain) = self.pattern()?;
                 self.expect("=>")?;
