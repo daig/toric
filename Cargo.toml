@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "crates/poly-geom",
+    "crates/poly-ir",
+    "crates/poly-typeck",
+    "crates/poly-eval",
 ]
 
 [workspace.package]
@@ -12,6 +15,8 @@ license = "MIT"
 
 [workspace.dependencies]
 isl = { path = ".." }
+poly-geom = { path = "crates/poly-geom" }
+poly-ir = { path = "crates/poly-ir" }
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"

@@ -1,0 +1,18 @@
+[package]
+name = "poly-typeck"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Presburger typechecker, geometric proof obligation verifier, and recurrence dependence analyzer for poly-ir"
+
+[dependencies]
+isl = { workspace = true }
+poly-geom = { workspace = true }
+poly-ir = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true
