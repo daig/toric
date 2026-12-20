@@ -1,1 +1,713 @@
-//! Exact reference interpreter for `poly-ir` programs.
+//! Reference interpreter for typed poly-ir programs.
+#![forbid(unsafe_code)]
+#![allow(clippy::enum_glob_use)]
+
+mod geometry;
+mod reduction;
+mod scalar;
+
+use poly_geom::ConstraintRel::{Eq, Ge, Gt, Le, Lt};
+use poly_geom::{Complex, DiscreteBrion, Dom, GeomError, NncPoly, PolyFourier, Rat, RatVec};
+use poly_ir::{
+    BinaryOp, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, ParamAff, ParamDecl, PolyExpr,
+    Program, SpaceId, Ty, UnaryOp,
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt,
+    rc::Rc,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // The public IR value API stores the field by value.
+pub enum Value {
+    Int(i64),
+    Float(f64),
+    Complex(Complex),
+    Bool(bool),
+    VecR {
+        space: SpaceId,
+        coords: Vec<f64>,
+    },
+    Index {
+        lattice: LatticeId,
+        lattice_coords: Vec<i64>,
+        ambient_coords: Vec<f64>,
+    },
+    Table(TableValue),
+    Bandlimited(BandlimitedValue),
+    Tuple(Vec<Value>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableValue {
+    pub lattice: LatticeId,
+    pub entries: BTreeMap<Vec<i64>, Value>,
+}
+impl TableValue {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn get(&self, k: &[i64]) -> Option<&Value> {
+        self.entries.get(k)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BandlimitedValue {
+    pub poly: NncPoly,
+    pub lattice: LatticeId,
+    pub window: NncPoly,
+    pub fourier: PolyFourier,
+    pub samples: TableValue,
+}
+impl PartialEq for BandlimitedValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.lattice == other.lattice && self.samples == other.samples
+    }
+}
+
+#[derive(Debug)]
+pub enum EvalError {
+    Geom(GeomError),
+    Isl(isl::IslError),
+    UnknownFunction(String),
+    UnknownVar(String),
+    TypeMismatch(String),
+    OutOfBounds(Vec<i64>),
+    NonExhaustiveMatch(Vec<i64>),
+    CyclicRecurrence(String),
+    DivisionByZero,
+    ParamConstraintViolated(String),
+    InvalidArgs(String),
+}
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Geom(e) => e.fmt(f),
+            Self::Isl(e) => e.fmt(f),
+            Self::UnknownFunction(n) => write!(f, "unknown function {n}"),
+            Self::UnknownVar(n) => write!(f, "unknown variable {n}"),
+            Self::TypeMismatch(n) => write!(f, "type mismatch: {n}"),
+            Self::OutOfBounds(k) => write!(f, "out of bounds: {k:?}"),
+            Self::NonExhaustiveMatch(k) => write!(f, "non-exhaustive match at {k:?}"),
+            Self::CyclicRecurrence(n) => write!(f, "cyclic recurrence {n}"),
+            Self::DivisionByZero => write!(f, "division by zero"),
+            Self::ParamConstraintViolated(n) => write!(f, "parameter constraint violated: {n}"),
+            Self::InvalidArgs(n) => write!(f, "invalid arguments: {n}"),
+        }
+    }
+}
+impl std::error::Error for EvalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Geom(error) => Some(error),
+            Self::Isl(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+impl From<GeomError> for EvalError {
+    fn from(e: GeomError) -> Self {
+        Self::Geom(e)
+    }
+}
+impl From<isl::IslError> for EvalError {
+    fn from(e: isl::IslError) -> Self {
+        Self::Isl(e)
+    }
+}
+impl From<isl::LimitError> for EvalError {
+    fn from(e: isl::LimitError) -> Self {
+        Self::Geom(e.into())
+    }
+}
+impl From<isl::ScanError> for EvalError {
+    fn from(e: isl::ScanError) -> Self {
+        Self::Geom(e.into())
+    }
+}
+pub type EvalResult<T> = Result<T, EvalError>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClosedSumMode {
+    #[default]
+    DiscreteBrion,
+    /// Enumerate the domain independently of the generating function.
+    BruteForce,
+}
+
+type Params = BTreeMap<String, i64>;
+type Env = HashMap<String, Binding>;
+#[derive(Clone)]
+enum Binding {
+    Value(Rc<Value>, Option<Ty>),
+    Rec(Rc<Recurrence>),
+}
+struct Recurrence {
+    name: String,
+    var: String,
+    elem_ty: Ty,
+    lattice: LatticeId,
+    dom: Dom,
+    arms: Vec<(Dom, Expr)>,
+    env: Env,
+    params: Params,
+    memo: RefCell<BTreeMap<Vec<i64>, Value>>,
+    visiting: RefCell<BTreeSet<Vec<i64>>>,
+    pending: RefCell<Option<Vec<i64>>>,
+}
+
+fn bind(env: &mut Env, name: &str, value: Value) {
+    env.insert(name.to_owned(), Binding::Value(Rc::new(value), None));
+}
+fn mismatch(msg: &str) -> EvalError {
+    EvalError::TypeMismatch(msg.into())
+}
+fn invalid(msg: &str) -> EvalError {
+    EvalError::InvalidArgs(msg.into())
+}
+fn lookup<'a>(env: &'a Env, name: &str) -> EvalResult<&'a Binding> {
+    env.get(name)
+        .ok_or_else(|| EvalError::UnknownVar(name.into()))
+}
+fn param(params: &Params, name: &str) -> EvalResult<i64> {
+    params
+        .get(name)
+        .copied()
+        .ok_or_else(|| EvalError::UnknownVar(name.into()))
+}
+fn affine(p: &ParamAff, params: &Params) -> EvalResult<i64> {
+    let mut result = i128::from(p.constant);
+    for (name, coeff) in &p.terms {
+        result = result
+            .checked_add(i128::from(*coeff) * i128::from(param(params, name)?))
+            .ok_or_else(|| invalid("parameter overflow"))?;
+    }
+    i64::try_from(result).map_err(|_| invalid("parameter overflow"))
+}
+fn parameters(decls: &[ParamDecl], values: &[i64]) -> EvalResult<Params> {
+    if decls.len() != values.len() {
+        return Err(invalid("parameter count"));
+    }
+    Ok(decls
+        .iter()
+        .zip(values)
+        .map(|(d, v)| (d.name.clone(), *v))
+        .collect())
+}
+fn points(dom: &Dom) -> EvalResult<Vec<Vec<i64>>> {
+    if !dom.is_bounded()? {
+        return Err(GeomError::UnboundedPolytope.into());
+    }
+    dom.raw_coords()
+        .points()?
+        .map(|p| {
+            let p = p?;
+            (0..dom.dim())
+                .map(|i| {
+                    p.coordinate(isl::SetDim::Set, i)
+                        .to_i64()
+                        .ok_or_else(|| invalid("lattice coordinate overflow"))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub fn eval_function(
+    ctx: &isl::Context,
+    program: &Program,
+    func_name: &str,
+    param_values: &[i64],
+    args: &[Value],
+) -> EvalResult<Value> {
+    Evaluator::new(ctx, program).call(func_name, param_values, args)
+}
+
+pub struct Evaluator<'a> {
+    ctx: &'a isl::Context,
+    program: &'a Program,
+    pub closed_sum_mode: ClosedSumMode,
+    fourier_cache: Vec<(PolyExpr, Params, PolyFourier)>,
+    brion_cache: Vec<(DomExpr, Params, DiscreteBrion)>,
+}
+impl<'a> Evaluator<'a> {
+    pub fn new(ctx: &'a isl::Context, program: &'a Program) -> Self {
+        Self {
+            ctx,
+            program,
+            closed_sum_mode: ClosedSumMode::default(),
+            fourier_cache: Vec::new(),
+            brion_cache: Vec::new(),
+        }
+    }
+    pub fn with_closed_sum_mode(mut self, mode: ClosedSumMode) -> Self {
+        self.closed_sum_mode = mode;
+        self
+    }
+    pub fn set_closed_sum_mode(&mut self, mode: ClosedSumMode) {
+        self.closed_sum_mode = mode;
+    }
+
+    pub fn call(
+        &mut self,
+        func_name: &str,
+        param_values: &[i64],
+        args: &[Value],
+    ) -> EvalResult<Value> {
+        let func = self
+            .program
+            .function(func_name)
+            .ok_or_else(|| EvalError::UnknownFunction(func_name.into()))?;
+        let params = parameters(&func.params, param_values)?;
+        for c in &func.param_constraints {
+            let v = affine(&c.lhs, &params)?;
+            if !match c.rel {
+                Le => v <= 0,
+                Lt => v < 0,
+                Ge => v >= 0,
+                Gt => v > 0,
+                Eq => v == 0,
+            } {
+                return Err(EvalError::ParamConstraintViolated(format!("{:?}", c.lhs)));
+            }
+        }
+        if args.len() != func.args.len() {
+            return Err(invalid("argument count"));
+        }
+        let mut env = Env::new();
+        for (decl, value) in func.args.iter().zip(args) {
+            env.insert(
+                decl.name.clone(),
+                Binding::Value(Rc::new(value.clone()), Some(decl.ty.clone())),
+            );
+        }
+        self.eval(&func.body, &params, &env)
+    }
+
+    fn ambient(&self, lattice: LatticeId, k: &[i64]) -> EvalResult<RatVec> {
+        Ok(self
+            .program
+            .lattice(lattice)
+            .lattice
+            .to_ambient_coords(&RatVec::from_ints(k))?)
+    }
+    fn index_value(&self, lattice: LatticeId, k: &[i64]) -> EvalResult<Value> {
+        Ok(Value::Index {
+            lattice,
+            lattice_coords: k.to_vec(),
+            ambient_coords: self.ambient(lattice, k)?.to_f64_vec(),
+        })
+    }
+    fn index_key(
+        &self,
+        lattice: LatticeId,
+        index: &IndexExpr,
+        params: &Params,
+        env: &Env,
+    ) -> EvalResult<Vec<i64>> {
+        let mut x = index.offset.clone();
+        for (name, mat) in &index.var_terms {
+            let Binding::Value(v, _) = lookup(env, name)? else {
+                return Err(mismatch("index"));
+            };
+            let Value::Index {
+                lattice,
+                lattice_coords,
+                ..
+            } = v.as_ref()
+            else {
+                return Err(mismatch("index"));
+            };
+            x = x.add(&mat.mul_vec(&self.ambient(*lattice, lattice_coords)?)?)?;
+        }
+        for (name, vec) in &index.param_terms {
+            x = x.add(&vec.scale(&Rat::from_int(param(params, name)?)))?;
+        }
+        let k = self
+            .program
+            .lattice(lattice)
+            .lattice
+            .to_lattice_coords(&x)?;
+        k.as_slice()
+            .iter()
+            .map(|r| {
+                if !r.is_integer() {
+                    return Err(EvalError::OutOfBounds(Vec::new()));
+                }
+                r.num()
+                    .to_string()
+                    .parse()
+                    .map_err(|_| invalid("lattice coordinate overflow"))
+            })
+            .collect()
+    }
+    fn choose_arm<'b>(
+        &self,
+        arms: &'b [(Dom, Expr)],
+        lattice: LatticeId,
+        k: &[i64],
+    ) -> EvalResult<&'b Expr> {
+        let x = self.ambient(lattice, k)?;
+        let mut selected = None;
+        for (dom, expr) in arms {
+            if dom.contains_point(&x)? {
+                if selected.is_some() {
+                    return Err(invalid("overlapping match arms"));
+                }
+                selected = Some(expr);
+            }
+        }
+        selected.ok_or_else(|| EvalError::NonExhaustiveMatch(k.to_vec()))
+    }
+    // Suspend a pure arm expression when it needs a new point. The driver
+    // evaluates that dependency on its explicit stack, then retries the arm.
+    // This keeps long dependence chains off the native call stack.
+    fn rec_lookup(&self, rec: &Recurrence, k: &[i64]) -> EvalResult<Value> {
+        if let Some(v) = rec.memo.borrow().get(k) {
+            return Ok(v.clone());
+        }
+        if rec.visiting.borrow().contains(k) {
+            return Err(EvalError::CyclicRecurrence(rec.name.clone()));
+        }
+        if !rec.dom.contains_point(&self.ambient(rec.lattice, k)?)? {
+            return Err(EvalError::OutOfBounds(k.to_vec()));
+        }
+        rec.pending.replace(Some(k.to_vec()));
+        Err(invalid("suspended recurrence dependency"))
+    }
+
+    fn rec_point(&mut self, rec: &Rc<Recurrence>, root: &[i64]) -> EvalResult<Value> {
+        if let Some(v) = rec.memo.borrow().get(root) {
+            return Ok(v.clone());
+        }
+        let mut stack = vec![root.to_vec()];
+        rec.visiting.borrow_mut().insert(root.to_vec());
+        while let Some(k) = stack.last() {
+            let expr = self.choose_arm(&rec.arms, rec.lattice, k)?;
+            let mut env = rec.env.clone();
+            env.insert(rec.name.clone(), Binding::Rec(Rc::clone(rec)));
+            bind(&mut env, &rec.var, self.index_value(rec.lattice, k)?);
+            let result = self.eval(expr, &rec.params, &env);
+            if let Some(dependency) = rec.pending.take() {
+                rec.visiting.borrow_mut().insert(dependency.clone());
+                stack.push(dependency);
+                continue;
+            }
+            let value = result?;
+            rec.visiting.borrow_mut().remove(k);
+            rec.memo.borrow_mut().insert(k.clone(), value);
+            stack.pop();
+        }
+        Ok(rec.memo.borrow()[root].clone())
+    }
+    fn eval_arms(&self, arms: &[(DomExpr, Expr)], params: &Params) -> EvalResult<Vec<(Dom, Expr)>> {
+        arms.iter()
+            .map(|(d, e)| Ok((self.resolve_dom(d, params)?.1, e.clone())))
+            .collect()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
+        use ExprKind::*;
+        Ok(match &expr.kind {
+            IntLit(v) => Value::Int(*v),
+            FloatLit(v) => Value::Float(*v),
+            ComplexLit(v) => Value::Complex(*v),
+            BoolLit(v) => Value::Bool(*v),
+            ParamRef(n) => Value::Int(param(params, n)?),
+            Var(n) => match lookup(env, n)? {
+                Binding::Value(v, _) => v.as_ref().clone(),
+                Binding::Rec(_) => return Err(mismatch("recurrence requires indexed access")),
+            },
+            VecLit { space, elements } => Value::VecR {
+                space: *space,
+                coords: elements
+                    .iter()
+                    .map(|e| self.eval(e, params, env)?.float())
+                    .collect::<EvalResult<_>>()?,
+            },
+            LatticeCoord { var, axis } => {
+                let Value::Index { lattice_coords, .. } =
+                    self.eval(&Expr::var(var), params, env)?
+                else {
+                    return Err(mismatch("index"));
+                };
+                Value::Int(
+                    *lattice_coords
+                        .get(*axis)
+                        .ok_or_else(|| invalid("coordinate axis"))?,
+                )
+            }
+            IndexToVecR(var) => {
+                let Value::Index {
+                    lattice,
+                    ambient_coords,
+                    ..
+                } = self.eval(&Expr::var(var), params, env)?
+                else {
+                    return Err(mismatch("index"));
+                };
+                Value::VecR {
+                    space: self.program.lattice(lattice).space,
+                    coords: ambient_coords,
+                }
+            }
+            Unary(op, e) => scalar::unary(*op, self.eval(e, params, env)?)?,
+            Binary(op, a, b) => scalar::binary(
+                self.program,
+                *op,
+                self.eval(a, params, env)?,
+                self.eval(b, params, env)?,
+            )?,
+            Let {
+                name,
+                value,
+                body,
+                ty,
+            } => {
+                let v = self.eval(value, params, env)?;
+                let mut inner = env.clone();
+                inner.insert(
+                    name.clone(),
+                    Binding::Value(Rc::new(v), ty.clone().or_else(|| self.expr_ty(value, env))),
+                );
+                self.eval(body, params, &inner)?
+            }
+            If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let Value::Bool(c) = self.eval(cond, params, env)? else {
+                    return Err(mismatch("boolean condition"));
+                };
+                self.eval(if c { then_br } else { else_br }, params, env)?
+            }
+            Tuple(items) => Value::Tuple(
+                items
+                    .iter()
+                    .map(|e| self.eval(e, params, env))
+                    .collect::<EvalResult<_>>()?,
+            ),
+            TupleField(e, i) => {
+                let Value::Tuple(items) = self.eval(e, params, env)? else {
+                    return Err(mismatch("tuple"));
+                };
+                items
+                    .get(*i)
+                    .cloned()
+                    .ok_or_else(|| invalid("tuple field"))?
+            }
+            Call {
+                func,
+                param_args,
+                args,
+            } => {
+                let values = param_args
+                    .iter()
+                    .map(|p| affine(p, params))
+                    .collect::<EvalResult<Vec<_>>>()?;
+                let args = args
+                    .iter()
+                    .map(|e| self.eval(e, params, env))
+                    .collect::<EvalResult<Vec<_>>>()?;
+                self.call(func, &values, &args)?
+            }
+            TableFor { var, dom, body, .. } => {
+                let (lattice, d) = self.resolve_dom(dom, params)?;
+                let mut entries = BTreeMap::new();
+                let mut inner = env.clone();
+                for k in points(&d)? {
+                    bind(&mut inner, var, self.index_value(lattice, &k)?);
+                    entries.insert(k, self.eval(body, params, &inner)?);
+                }
+                Value::Table(TableValue { lattice, entries })
+            }
+            TableMatch { var, dom, arms, .. } => {
+                let (lattice, d) = self.resolve_dom(dom, params)?;
+                let arms = self.eval_arms(arms, params)?;
+                let mut entries = BTreeMap::new();
+                let mut inner = env.clone();
+                for k in points(&d)? {
+                    bind(&mut inner, var, self.index_value(lattice, &k)?);
+                    let v = self.eval(self.choose_arm(&arms, lattice, &k)?, params, &inner)?;
+                    entries.insert(k, v);
+                }
+                Value::Table(TableValue { lattice, entries })
+            }
+            RecTable {
+                name,
+                elem_ty,
+                var,
+                dom,
+                arms,
+                ..
+            } => {
+                let (lattice, dom) = self.resolve_dom(dom, params)?;
+                let rec = Rc::new(Recurrence {
+                    name: name.clone(),
+                    var: var.clone(),
+                    elem_ty: elem_ty.as_ref().clone(),
+                    lattice,
+                    dom,
+                    arms: self.eval_arms(arms, params)?,
+                    env: env.clone(),
+                    params: params.clone(),
+                    memo: RefCell::default(),
+                    visiting: RefCell::default(),
+                    pending: RefCell::default(),
+                });
+                for k in points(&rec.dom)? {
+                    self.rec_point(&rec, &k)?;
+                }
+                Value::Table(TableValue {
+                    lattice,
+                    entries: rec.memo.take(),
+                })
+            }
+            Index { table, index } => {
+                if let Var(name) = &table.kind {
+                    match lookup(env, name)? {
+                        Binding::Rec(rec) => {
+                            let k = self.index_key(rec.lattice, index, params, env)?;
+                            return self.rec_lookup(rec, &k);
+                        }
+                        Binding::Value(v, _) => {
+                            let Value::Table(t) = v.as_ref() else {
+                                return Err(mismatch("table"));
+                            };
+                            let k = self.index_key(t.lattice, index, params, env)?;
+                            return t.get(&k).cloned().ok_or(EvalError::OutOfBounds(k));
+                        }
+                    }
+                }
+                let Value::Table(t) = self.eval(table, params, env)? else {
+                    return Err(mismatch("table"));
+                };
+                let k = self.index_key(t.lattice, index, params, env)?;
+                t.get(&k).cloned().ok_or(EvalError::OutOfBounds(k))?
+            }
+            Sum { var, dom, body } | ClosedSum { var, dom, body } => self.sum(
+                var,
+                dom,
+                body,
+                params,
+                env,
+                matches!(&expr.kind, ClosedSum { .. }),
+            )?,
+            Card(dom) => {
+                let brion = self.brion(dom, params)?;
+                Value::Int(
+                    reduction::eval_poly(&brion.ehrhart_card()?)?
+                        .to_i64()
+                        .ok_or_else(|| invalid("cardinality overflow"))?,
+                )
+            }
+            Vol(poly) => Value::Float(
+                self.resolve_poly(poly, params)?
+                    .volume_squared()?
+                    .to_f64()
+                    .sqrt(),
+            ),
+            LatticeDet(lid) => Value::Float(self.program.lattice(*lid).lattice.det_f64()?),
+            FourierEval { poly, arg, inverse } => {
+                let Value::VecR { coords, .. } = self.eval(arg, params, env)? else {
+                    return Err(mismatch("Fourier argument"));
+                };
+                let fourier = self.fourier(poly, params)?;
+                Value::Complex(if *inverse {
+                    fourier.eval_inverse(&coords)?
+                } else {
+                    fourier.eval(&coords)?
+                })
+            }
+            BandlimitedMake {
+                poly,
+                lattice,
+                window,
+                samples,
+            } => {
+                let Value::Table(samples) = self.eval(samples, params, env)? else {
+                    return Err(mismatch("samples"));
+                };
+                if samples.lattice != *lattice {
+                    return Err(mismatch("sample lattice"));
+                }
+                Value::Bandlimited(BandlimitedValue {
+                    poly: self.resolve_poly(poly, params)?,
+                    lattice: *lattice,
+                    window: self.resolve_poly(window, params)?,
+                    fourier: self.fourier(poly, params)?.clone(),
+                    samples,
+                })
+            }
+            BandlimitedEval { field, point } => {
+                let Value::Bandlimited(field) = self.eval(field, params, env)? else {
+                    return Err(mismatch("bandlimited field"));
+                };
+                let Value::VecR { coords, .. } = self.eval(point, params, env)? else {
+                    return Err(mismatch("field point"));
+                };
+                Value::Complex(self.reconstruct(&field, &coords)?)
+            }
+            BandlimitedSamples(field) => {
+                let Value::Bandlimited(field) = self.eval(field, params, env)? else {
+                    return Err(mismatch("bandlimited field"));
+                };
+                Value::Table(field.samples)
+            }
+            BandlimitedMulResample {
+                lhs,
+                rhs,
+                out_lattice,
+            } => {
+                let Value::Bandlimited(lhs) = self.eval(lhs, params, env)? else {
+                    return Err(mismatch("bandlimited field"));
+                };
+                let Value::Bandlimited(rhs) = self.eval(rhs, params, env)? else {
+                    return Err(mismatch("bandlimited field"));
+                };
+                let poly = lhs.poly.minkowski_sum(&rhs.poly)?;
+                let window = lhs.window.intersect(&rhs.window)?;
+                let d = window.at(&self.program.lattice(*out_lattice).lattice)?;
+                let mut entries = BTreeMap::new();
+                for k in points(&d)? {
+                    let x = self.ambient(*out_lattice, &k)?.to_f64_vec();
+                    entries.insert(
+                        k,
+                        Value::Complex(self.reconstruct(&lhs, &x)? * self.reconstruct(&rhs, &x)?),
+                    );
+                }
+                let fourier = PolyFourier::compile(&poly)?;
+                Value::Bandlimited(BandlimitedValue {
+                    poly,
+                    window,
+                    fourier,
+                    lattice: *out_lattice,
+                    samples: TableValue {
+                        lattice: *out_lattice,
+                        entries,
+                    },
+                })
+            }
+        })
+    }
+    fn reconstruct(&self, field: &BandlimitedValue, x: &[f64]) -> EvalResult<Complex> {
+        if x.len() != field.fourier.dim() {
+            return Err(mismatch("field point dimension"));
+        }
+        let mut result = Complex::ZERO;
+        for (k, v) in &field.samples.entries {
+            let n = self.ambient(field.lattice, k)?.to_f64_vec();
+            let delta = x.iter().zip(n).map(|(a, b)| a - b).collect::<Vec<_>>();
+            result = result + v.complex()? * field.fourier.eval_inverse(&delta)?;
+        }
+        Ok(result * self.program.lattice(field.lattice).lattice.det_f64()?)
+    }
+}
