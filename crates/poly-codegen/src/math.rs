@@ -95,66 +95,114 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
     }
     a
 }
+fn integer_piece(q: &isl::QPolynomial, params: usize, coords: usize) -> CodegenResult<I> {
+    let mut denominator = 1i128;
+    let mut terms = Vec::new();
+    for term in q.terms()? {
+        let coefficient = term.coefficient();
+        let n = integer(&coefficient.numerator().unwrap())?;
+        let d = integer(&coefficient.denominator().unwrap())?;
+        denominator = (denominator / gcd(denominator, d))
+            .checked_mul(d)
+            .ok_or_else(|| {
+                CodegenError::Unsupported("polynomial denominator exceeds i128".into())
+            })?;
+        let mut factors = Vec::new();
+        for (dim, count) in [(LocalSpaceDim::Param, params), (LocalSpaceDim::Set, coords)] {
+            for i in 0..count {
+                let exp = term.exponent(dim, i);
+                if exp > 0 {
+                    let var = if dim == LocalSpaceDim::Param {
+                        I::Parameter(i)
+                    } else {
+                        I::Coordinate(i)
+                    };
+                    factors.push(I::Pow(Box::new(var), exp));
+                }
+            }
+        }
+        for i in 0..term.dim(LocalSpaceDim::Div) {
+            let exp = term.exponent(LocalSpaceDim::Div, i);
+            if exp > 0 {
+                factors.push(I::Pow(
+                    Box::new(integer_affine(&term.div(i), params, coords)?),
+                    exp,
+                ));
+            }
+        }
+        terms.push((n, d, factors));
+    }
+    let mut sum = Vec::new();
+    for (n, d, mut factors) in terms {
+        let scaled = n.checked_mul(denominator / d).ok_or_else(|| {
+            CodegenError::Unsupported("scaled polynomial coefficient exceeds i128".into())
+        })?;
+        factors.insert(0, I::Constant(scaled));
+        sum.push(I::Mul(factors));
+    }
+    Ok(I::ExactDiv(Box::new(I::Add(sum)), denominator).simplify())
+}
+
+// Boundary pieces may be specializations of the interior polynomial. Try the
+// richest piece, and prove equality on each chamber using its affine hull.
+fn common_rank(poly: &PwQPolynomial, domain: &Set) -> CodegenResult<Option<isl::QPolynomial>> {
+    let mut candidate = None;
+    let mut most = 0;
+    for (_, q) in poly.pieces() {
+        let count = q
+            .terms()?
+            .filter(|term| {
+                (0..term.dim(LocalSpaceDim::Set)).any(|i| term.exponent(LocalSpaceDim::Set, i) > 0)
+            })
+            .count();
+        if candidate.is_none() || count > most {
+            candidate = Some(q);
+            most = count;
+        }
+    }
+    let Some(candidate) = candidate else {
+        return Ok(None);
+    };
+    let mut uncovered = domain.clone();
+    for (set, q) in poly.pieces() {
+        if !candidate.plain_is_equal(&q) && !candidate.clone().sub(q)?.gist(&set)?.is_zero() {
+            return Ok(None);
+        }
+        uncovered = uncovered.subtract(set)?;
+    }
+    // isl can omit the first point of each fiber because its rank is zero.
+    if !uncovered.is_empty()? && !candidate.clone().gist(uncovered)?.is_zero() {
+        return Ok(None);
+    }
+    Ok(Some(candidate))
+}
+
 pub(crate) fn integer_polynomial(
     poly: &PwQPolynomial,
     params: usize,
     coords: usize,
+    rank_domain: Option<&Set>,
 ) -> CodegenResult<I> {
-    let pieces = poly.pieces().collect::<Vec<_>>();
-    let mut result = I::Constant(0);
-    for (set, q) in pieces.into_iter().rev() {
-        let mut denominator = 1i128;
-        let mut terms = Vec::new();
-        for term in q.terms()? {
-            let coefficient = term.coefficient();
-            let n = integer(&coefficient.numerator().unwrap())?;
-            let d = integer(&coefficient.denominator().unwrap())?;
-            denominator = (denominator / gcd(denominator, d))
-                .checked_mul(d)
-                .ok_or_else(|| {
-                    CodegenError::Unsupported("polynomial denominator exceeds i128".into())
-                })?;
-            let mut factors = Vec::new();
-            for (dim, count) in [(LocalSpaceDim::Param, params), (LocalSpaceDim::Set, coords)] {
-                for i in 0..count {
-                    let exp = term.exponent(dim, i);
-                    if exp > 0 {
-                        let var = if dim == LocalSpaceDim::Param {
-                            I::Parameter(i)
-                        } else {
-                            I::Coordinate(i)
-                        };
-                        factors.push(I::Pow(Box::new(var), exp));
-                    }
-                }
-            }
-            for i in 0..term.dim(LocalSpaceDim::Div) {
-                let exp = term.exponent(LocalSpaceDim::Div, i);
-                if exp > 0 {
-                    factors.push(I::Pow(
-                        Box::new(integer_affine(&term.div(i), params, coords)?),
-                        exp,
-                    ));
-                }
-            }
-            terms.push((n, d, factors));
-        }
-        let mut sum = Vec::new();
-        for (n, d, mut factors) in terms {
-            let scaled = n.checked_mul(denominator / d).ok_or_else(|| {
-                CodegenError::Unsupported("scaled polynomial coefficient exceeds i128".into())
-            })?;
-            factors.insert(0, I::Constant(scaled));
-            sum.push(I::Mul(factors));
-        }
-        let value = I::ExactDiv(Box::new(I::Add(sum)), denominator);
-        result = I::Select(
-            Box::new(predicate(&set, params, coords)?),
-            Box::new(value),
-            Box::new(result),
-        );
+    if let Some(domain) = rank_domain
+        && let Some(q) = common_rank(poly, domain)?
+    {
+        return integer_piece(&q, params, coords);
     }
-    Ok(result)
+    let mut groups: Vec<(I, Vec<P>)> = Vec::new();
+    for (set, q) in poly.pieces() {
+        let value = integer_piece(&q, params, coords)?;
+        let guard = predicate(&set, params, coords)?;
+        if let Some((_, guards)) = groups.iter_mut().find(|(v, _)| *v == value) {
+            guards.push(guard);
+        } else {
+            groups.push((value, vec![guard]));
+        }
+    }
+    let mut result = I::Constant(0);
+    for (value, guards) in groups.into_iter().rev() {
+        result = I::Select(Box::new(P::Or(guards)), Box::new(value), Box::new(result));
+    }
+    Ok(result.simplify())
 }
 pub(crate) fn polynomial(
     poly: &PwQPolynomial,
@@ -163,7 +211,7 @@ pub(crate) fn polynomial(
     float: bool,
 ) -> CodegenResult<String> {
     if !float {
-        return Ok(integer_polynomial(poly, p.len(), k.len())?.rust(p, k));
+        return Ok(integer_polynomial(poly, p.len(), k.len(), None)?.rust(p, k));
     }
     let mut out = String::new();
     for (set, q) in poly.pieces() {

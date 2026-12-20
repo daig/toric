@@ -229,9 +229,23 @@ pub fn eval_function(
     Evaluator::new(ctx, program).call(func_name, param_values, args)
 }
 
+pub fn eval_function_with_max_ops(
+    ctx: &isl::Context,
+    program: &Program,
+    func_name: &str,
+    param_values: &[i64],
+    args: &[Value],
+    max_operations: u64,
+) -> EvalResult<Value> {
+    Evaluator::new(ctx, program)
+        .with_max_operations(max_operations)
+        .call(func_name, param_values, args)
+}
+
 pub struct Evaluator<'a> {
     ctx: &'a isl::Context,
     program: &'a Program,
+    max_operations: Option<u64>,
     pub closed_sum_mode: ClosedSumMode,
     fourier_cache: Vec<(PolyExpr, Params, PolyFourier)>,
     brion_cache: Vec<(DomExpr, Params, DiscreteBrion)>,
@@ -241,10 +255,15 @@ impl<'a> Evaluator<'a> {
         Self {
             ctx,
             program,
+            max_operations: None,
             closed_sum_mode: ClosedSumMode::default(),
             fourier_cache: Vec::new(),
             brion_cache: Vec::new(),
         }
+    }
+    pub fn with_max_operations(mut self, max_operations: u64) -> Self {
+        self.max_operations = Some(max_operations);
+        self
     }
     pub fn with_closed_sum_mode(mut self, mode: ClosedSumMode) -> Self {
         self.closed_sum_mode = mode;
@@ -255,6 +274,19 @@ impl<'a> Evaluator<'a> {
     }
 
     pub fn call(
+        &mut self,
+        func_name: &str,
+        param_values: &[i64],
+        args: &[Value],
+    ) -> EvalResult<Value> {
+        if let Some(max) = self.max_operations.filter(|&n| n > 0) {
+            self.ctx
+                .with_max_operations(max, |_| self.call_inner(func_name, param_values, args))
+        } else {
+            self.call_inner(func_name, param_values, args)
+        }
+    }
+    fn call_inner(
         &mut self,
         func_name: &str,
         param_values: &[i64],
@@ -458,7 +490,7 @@ impl<'a> Evaluator<'a> {
                     coords: ambient_coords,
                 }
             }
-            Unary(op, e) => scalar::unary(*op, self.eval(e, params, env)?)?,
+            Unary(op, e) => scalar::unary(self.program, *op, self.eval(e, params, env)?)?,
             Binary(op, a, b) => scalar::binary(
                 self.program,
                 *op,
@@ -517,7 +549,7 @@ impl<'a> Evaluator<'a> {
                     .iter()
                     .map(|e| self.eval(e, params, env))
                     .collect::<EvalResult<Vec<_>>>()?;
-                self.call(func, &values, &args)?
+                self.call_inner(func, &values, &args)?
             }
             TableFor { var, dom, body, .. } => {
                 let (lattice, d) = self.resolve_dom(dom, params)?;
@@ -602,6 +634,15 @@ impl<'a> Evaluator<'a> {
                 matches!(&expr.kind, ClosedSum { .. }),
             )?,
             Card(dom) => {
+                let (_, resolved) = self.resolve_dom(dom, params)?;
+                let count = resolved
+                    .raw_coords()
+                    .count_upto(257)?
+                    .to_i64()
+                    .ok_or_else(|| invalid("cardinality overflow"))?;
+                if count < 257 {
+                    return Ok(Value::Int(count));
+                }
                 let brion = self.brion(dom, params)?;
                 Value::Int(
                     reduction::eval_poly(&brion.ehrhart_card()?)?

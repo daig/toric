@@ -1,6 +1,13 @@
 use super::{BinaryOp, Complex, EvalError, EvalResult, Program, UnaryOp, Value, invalid, mismatch};
 
 impl Value {
+    pub(super) fn promoted_complex(&self) -> EvalResult<Complex> {
+        match self {
+            Self::Int(n) => Ok(Complex::from_real(*n as f64)),
+            Self::Float(x) => Ok(Complex::from_real(*x)),
+            _ => self.complex(),
+        }
+    }
     pub(super) fn float(&self) -> EvalResult<f64> {
         match self {
             Self::Float(v) => Ok(*v),
@@ -15,7 +22,7 @@ impl Value {
     }
 }
 
-pub(super) fn unary(op: UnaryOp, value: Value) -> EvalResult<Value> {
+pub(super) fn unary(program: &Program, op: UnaryOp, value: Value) -> EvalResult<Value> {
     use UnaryOp::*;
     use Value::*;
     Ok(match (op, value) {
@@ -30,6 +37,9 @@ pub(super) fn unary(op: UnaryOp, value: Value) -> EvalResult<Value> {
         (Conj, Complex(v)) => Complex(v.conj()),
         (Re, Complex(v)) => Float(v.re),
         (Im, Complex(v)) => Float(v.im),
+        (Norm, VecR { space, coords }) => {
+            Float(dot(program, space, &coords, &coords)?.max(0.0).sqrt())
+        }
         (Norm, Complex(v)) => Float(v.norm()),
         (Exp, Complex(v)) => Complex(v.exp()),
         (Exp, Float(v)) => Float(v.exp()),
@@ -56,8 +66,8 @@ pub(super) fn binary(program: &Program, op: BinaryOp, lhs: Value, rhs: Value) ->
                 Sub => a.checked_sub(b),
                 Mul => a.checked_mul(b),
                 Div | Mod if b == 0 => return Err(EvalError::DivisionByZero),
-                Div => a.checked_div(b),
-                Mod => a.checked_rem(b),
+                Div => a.checked_div_euclid(b),
+                Mod => a.checked_rem_euclid(b),
                 Lt => return Ok(Bool(a < b)),
                 Le => return Ok(Bool(a <= b)),
                 Gt => return Ok(Bool(a > b)),
@@ -86,9 +96,27 @@ pub(super) fn binary(program: &Program, op: BinaryOp, lhs: Value, rhs: Value) ->
             Div => Complex(a / b),
             _ => return Err(mismatch("complex operator")),
         },
+        (Add | Sub | Mul | Div, Int(a), Float(b)) => {
+            return binary(program, op, Float(a as f64), Float(b));
+        }
+        (Add | Sub | Mul | Div, Float(a), Int(b)) => {
+            return binary(program, op, Float(a), Float(b as f64));
+        }
+        (Add | Sub | Mul | Div, a @ Complex(_), b) | (Add | Sub | Mul | Div, a, b @ Complex(_)) => {
+            return binary(
+                program,
+                op,
+                Complex(a.promoted_complex()?),
+                Complex(b.promoted_complex()?),
+            );
+        }
         (And, Bool(a), Bool(b)) => Bool(a && b),
         (Or, Bool(a), Bool(b)) => Bool(a || b),
-        (VecScale, Float(a), VecR { space, coords }) => VecR {
+        (VecScale | Mul, Int(n), v @ VecR { .. }) | (VecScale | Mul, v @ VecR { .. }, Int(n)) => {
+            return binary(program, VecScale, Float(n as f64), v);
+        }
+        (VecScale | Mul, Float(a), VecR { space, coords })
+        | (VecScale | Mul, VecR { space, coords }, Float(a)) => VecR {
             space,
             coords: coords.into_iter().map(|v| a * v).collect(),
         },
@@ -100,29 +128,31 @@ pub(super) fn binary(program: &Program, op: BinaryOp, lhs: Value, rhs: Value) ->
                 coords: b,
             },
         ) if s == space && a.len() == b.len() => match op {
-            VecAdd => VecR {
+            VecAdd | Add => VecR {
                 space,
                 coords: a.iter().zip(b).map(|(x, y)| x + y).collect(),
             },
-            VecSub => VecR {
+            VecSub | Sub => VecR {
                 space,
                 coords: a.iter().zip(b).map(|(x, y)| x - y).collect(),
             },
-            Dot => {
-                let g = program.space(space).space.gram();
-                if a.len() != g.rows() {
-                    return Err(mismatch("vector dimension"));
-                }
-                let mut dot = 0.0;
-                for (i, x) in a.iter().enumerate() {
-                    for (j, y) in b.iter().enumerate() {
-                        dot += x * g.get(i, j).to_f64() * y;
-                    }
-                }
-                Float(dot)
-            }
+            Dot => Float(dot(program, space, &a, &b)?),
             _ => return Err(mismatch("vector operator")),
         },
         _ => return Err(mismatch("binary operands")),
     })
+}
+
+fn dot(program: &Program, space: poly_ir::SpaceId, a: &[f64], b: &[f64]) -> EvalResult<f64> {
+    let g = program.space(space).space.gram();
+    if a.len() != g.rows() || b.len() != g.cols() {
+        return Err(mismatch("vector dimension"));
+    }
+    let mut dot = 0.0;
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            dot += x * g.get(i, j).to_f64() * y;
+        }
+    }
+    Ok(dot)
 }

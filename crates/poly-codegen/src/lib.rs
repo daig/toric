@@ -135,6 +135,16 @@ pub fn lower_program(
 ) -> CodegenResult<LoweredModule> {
     rust_backend::lower(ctx, program, checked)
 }
+pub fn lower_program_with_options(
+    ctx: &isl::Context,
+    program: &Program,
+    checked: &CheckedProgram,
+    options: TypeckOptions,
+) -> CodegenResult<LoweredModule> {
+    ctx.with_max_operations(options.max_operations, |ctx| {
+        rust_backend::lower(ctx, program, checked)
+    })
+}
 pub fn emit_rust(
     ctx: &isl::Context,
     program: &Program,
@@ -142,7 +152,9 @@ pub fn emit_rust(
 ) -> CodegenResult<String> {
     let checked =
         poly_typeck::check_program(ctx, program, options.typeck).map_err(CodegenError::Typeck)?;
-    emit_rust_checked(ctx, program, &checked, options.emit_runtime_prelude)
+    let mut module = lower_program_with_options(ctx, program, &checked, options.typeck)?;
+    module.emit_runtime_prelude = options.emit_runtime_prelude;
+    RustBackend.emit_module(&module)
 }
 pub fn emit_rust_checked(
     ctx: &isl::Context,

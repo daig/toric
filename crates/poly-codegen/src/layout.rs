@@ -33,11 +33,12 @@ pub fn plan_layout(dom: &Dom, hint: &LayoutHint) -> CodegenResult<StorageLayout>
     match hint {
         LayoutHint::Packed => Ok(StorageLayout {
             strategy: LayoutStrategy::PackedEhrhart,
-            alloc_size: math::integer_polynomial(&ehrhart_card(dom)?, dom.n_params(), 0)?,
+            alloc_size: math::integer_polynomial(&ehrhart_card(dom)?, dom.n_params(), 0, None)?,
             flat_index: math::integer_polynomial(
                 &ehrhart_lex_rank(dom)?,
                 dom.n_params(),
                 dom.dim(),
+                Some(dom.raw_coords()),
             )?,
         }),
         LayoutHint::Affine => affine_box(dom.raw_coords(), dom.param_names()),

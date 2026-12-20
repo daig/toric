@@ -29,6 +29,80 @@ fn overflow() -> CodegenError {
 }
 
 impl IntegerExpr {
+    pub(crate) fn simplify(self) -> Self {
+        use IntegerExpr::{Add, Constant, ExactDiv, FloorDiv, Max, Mul, Pow, Select, Sub};
+        let result = match self {
+            Add(xs) => return Self::combine(xs, false),
+            Mul(xs) => return Self::combine(xs, true),
+            Sub(a, b) => match b.simplify() {
+                Constant(0) => return a.simplify(),
+                b => Sub(Box::new(a.simplify()), Box::new(b)),
+            },
+            FloorDiv(a, 1) | ExactDiv(a, 1) | Pow(a, 1) => return a.simplify(),
+            FloorDiv(a, d) => FloorDiv(Box::new(a.simplify()), d),
+            ExactDiv(a, d) => ExactDiv(Box::new(a.simplify()), d),
+            Pow(_, 0) => return Constant(1),
+            Pow(a, d) => Pow(Box::new(a.simplify()), d),
+            Max(a, b) => Max(Box::new(a.simplify()), Box::new(b.simplify())),
+            Select(p, a, b) => {
+                let p = p.simplify();
+                if let Some(truth) = p.truth() {
+                    return if truth { a.simplify() } else { b.simplify() };
+                }
+                let (a, b) = (a.simplify(), b.simplify());
+                return if a == b {
+                    a
+                } else {
+                    Select(Box::new(p), Box::new(a), Box::new(b))
+                };
+            }
+            other => return other,
+        };
+        // Keep invalid or overflowing expressions for the checked evaluator.
+        result.evaluate(&[], &[]).map_or(result, Constant)
+    }
+
+    fn combine(items: Vec<Self>, product: bool) -> Self {
+        let identity = i128::from(product);
+        let mut constant = identity;
+        let mut flat = Vec::new();
+        for item in items.into_iter().map(Self::simplify) {
+            match item {
+                Self::Mul(xs) if product => flat.extend(xs),
+                Self::Add(xs) if !product => flat.extend(xs),
+                x => flat.push(x),
+            }
+        }
+        let mut terms = Vec::new();
+        for term in flat {
+            if let Self::Constant(n) = term {
+                if product && n == 0 {
+                    return Self::Constant(0);
+                }
+                let folded = if product {
+                    constant.checked_mul(n)
+                } else {
+                    constant.checked_add(n)
+                };
+                if let Some(value) = folded {
+                    constant = value;
+                    continue;
+                }
+            }
+            terms.push(term);
+        }
+        if constant != identity || terms.is_empty() {
+            terms.insert(0, Self::Constant(constant));
+        }
+        if terms.len() == 1 {
+            terms.remove(0)
+        } else if product {
+            Self::Mul(terms)
+        } else {
+            Self::Add(terms)
+        }
+    }
+
     pub fn evaluate(&self, params: &[i64], coords: &[i64]) -> CodegenResult<i128> {
         let eval = |e: &Self| e.evaluate(params, coords);
         Ok(match self {
@@ -89,14 +163,20 @@ impl IntegerExpr {
             Self::Coordinate(i) => format!("({} as i128)", coords[*i]),
             Self::Add(items) => format!(
                 "({})",
-                std::iter::once("0i128".to_owned())
+                items
+                    .is_empty()
+                    .then(|| "0i128".to_owned())
+                    .into_iter()
                     .chain(items.iter().map(emit))
                     .collect::<Vec<_>>()
                     .join(" + ")
             ),
             Self::Mul(items) => format!(
                 "({})",
-                std::iter::once("1i128".to_owned())
+                items
+                    .is_empty()
+                    .then(|| "1i128".to_owned())
+                    .into_iter()
                     .chain(items.iter().map(emit))
                     .collect::<Vec<_>>()
                     .join(" * ")
@@ -117,6 +197,44 @@ impl IntegerExpr {
 }
 
 impl Predicate {
+    // Empty conjunctions and disjunctions encode true and false.
+    fn truth(&self) -> Option<bool> {
+        match self {
+            Self::And(xs) if xs.is_empty() => Some(true),
+            Self::Or(xs) if xs.is_empty() => Some(false),
+            _ => None,
+        }
+    }
+    pub(crate) fn simplify(self) -> Self {
+        let and = matches!(self, Self::And(_));
+        let atom = match self {
+            Self::And(xs) | Self::Or(xs) => {
+                let mut terms = Vec::new();
+                for x in xs.into_iter().map(Self::simplify) {
+                    match x.truth() {
+                        Some(t) if t != and => return x,
+                        Some(_) => (),
+                        None => terms.push(x),
+                    }
+                }
+                return if terms.len() == 1 {
+                    terms.remove(0)
+                } else if and {
+                    Self::And(terms)
+                } else {
+                    Self::Or(terms)
+                };
+            }
+            Self::EqualZero(e) => Self::EqualZero(e.simplify()),
+            Self::Nonnegative(e) => Self::Nonnegative(e.simplify()),
+        };
+        match atom.evaluate(&[], &[]) {
+            Ok(true) => Self::And(vec![]),
+            Ok(false) => Self::Or(vec![]),
+            Err(_) => atom,
+        }
+    }
+
     pub fn evaluate(&self, params: &[i64], coords: &[i64]) -> CodegenResult<bool> {
         Ok(match self {
             Self::And(items) => {
@@ -161,14 +279,20 @@ impl Predicate {
         match self {
             Self::And(items) => format!(
                 "({})",
-                std::iter::once("true".to_owned())
+                items
+                    .is_empty()
+                    .then(|| "true".to_owned())
+                    .into_iter()
                     .chain(items.iter().map(|p| p.rust(params, coords)))
                     .collect::<Vec<_>>()
                     .join(" && ")
             ),
             Self::Or(items) => format!(
                 "({})",
-                std::iter::once("false".to_owned())
+                items
+                    .is_empty()
+                    .then(|| "false".to_owned())
+                    .into_iter()
                     .chain(items.iter().map(|p| p.rust(params, coords)))
                     .collect::<Vec<_>>()
                     .join(" || ")

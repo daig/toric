@@ -17,8 +17,10 @@ impl Backend for RustBackend {
     fn emit_module(&self, module: &LoweredModule) -> CodegenResult<String> {
         let mut result = "#![forbid(unsafe_code)]\n#![allow(unused_parens, unused_variables, unused_mut, non_snake_case, dead_code)]\n".to_owned();
         if module.emit_runtime_prelude {
+            result.push_str("#[doc(hidden)] pub mod __poly_rt {\n");
             result.push_str(include_str!("runtime.rs.txt"));
             result.push_str(include_str!("precision.rs.txt"));
+            result.push_str("\n}\npub use __poly_rt::{Complex, Table, Bandlimited};\n");
         }
         for f in &module.functions {
             let mut args = f
@@ -34,7 +36,7 @@ impl Backend for RustBackend {
             writeln!(
                 result,
                 "pub fn {}({}) -> {} {{\n{}\n}}",
-                f.name,
+                rust_ident(&f.name),
                 args.join(", "),
                 rust_ty(&f.ret_ty),
                 indent_body(&f.body)
@@ -51,6 +53,28 @@ impl Backend for RustBackend {
             result.push_str(&emit_fourier(kernel));
         }
         Ok(result)
+    }
+}
+
+fn contains_exp_i(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Unary(UnaryOp::ExpI, _) => true,
+        ExprKind::Unary(_, x) => contains_exp_i(x),
+        ExprKind::Binary(_, a, b) => contains_exp_i(a) || contains_exp_i(b),
+        _ => false,
+    }
+}
+
+fn rust_ident(name: &str) -> String {
+    match name {
+        "self" | "super" | "crate" | "Self" => format!("fn_{name}"),
+        "as" | "break" | "const" | "continue" | "else" | "enum" | "extern" | "false" | "fn"
+        | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut"
+        | "pub" | "ref" | "return" | "static" | "struct" | "trait" | "true" | "type" | "unsafe"
+        | "use" | "where" | "while" | "async" | "await" | "dyn" | "abstract" | "become" | "box"
+        | "do" | "final" | "macro" | "override" | "priv" | "typeof" | "unsized" | "virtual"
+        | "yield" | "try" | "gen" => format!("r#{name}"),
+        _ => name.to_owned(),
     }
 }
 
@@ -117,7 +141,7 @@ fn emit_fourier(kernel: &LoweredFourier) -> String {
             .iter()
             .map(|v| {
                 format!(
-                    "{} * dot(&eta, &{v:?})",
+                    "{} * __poly_rt::dot(&eta, &{v:?})",
                     if kernel.inverse {
                         "std::f64::consts::TAU"
                     } else {
@@ -128,7 +152,7 @@ fn emit_fourier(kernel: &LoweredFourier) -> String {
             .collect::<Vec<_>>();
         write!(
             body,
-            "total = total + opitz_divided_difference(&[{}]) * {}; ",
+            "total = total + __poly_rt::opitz_divided_difference(&[{}]) * {}; ",
             phases.join(", "),
             float(simplex.det_abs * factor)
         )
@@ -276,6 +300,7 @@ struct Compiler<'a> {
     helpers: Vec<LoweredFourier>,
     loops: Vec<LoweredLoop>,
     layouts: Vec<LoweredLayout>,
+    fourier_index: usize,
     analytic_index: usize,
     rec_index: usize,
     next_buffer: usize,
@@ -390,7 +415,10 @@ impl Compiler<'_> {
                             )
                         })
                         .collect::<Vec<_>>();
-                    determinants.push(format!("determinant(vec![{}]).abs()", columns.join(", ")));
+                    determinants.push(format!(
+                        "__poly_rt::determinant(vec![{}]).abs()",
+                        columns.join(", ")
+                    ));
                 }
                 write!(
                     out,
@@ -458,7 +486,9 @@ impl Compiler<'_> {
                 concrete
             }
         };
-        let kernel = PolyFourier::compile(&poly)?;
+        Ok(self.register_kernel(&PolyFourier::compile(&poly)?, inverse))
+    }
+    fn register_kernel(&mut self, kernel: &PolyFourier, inverse: bool) -> String {
         let mut name = format!("__poly_kernel_{}", self.helpers.len());
         while self.program.function(&name).is_some() {
             name.push('_');
@@ -466,11 +496,11 @@ impl Compiler<'_> {
         self.helpers.push(LoweredFourier {
             name: name.clone(),
             inverse,
-            metric: poly.space().gram().clone(),
+            metric: kernel.space().gram().clone(),
             volume: kernel.volume(),
             simplices: kernel.simplices().to_vec(),
         });
-        Ok(name)
+        name
     }
     fn schedule_ast(
         &self,
@@ -792,12 +822,25 @@ impl Compiler<'_> {
                     UnaryOp::Neg if matches!(t, Ty::VecR { .. }) => {
                         (format!("({v}).map(|x| -x)"), t)
                     }
+                    UnaryOp::Neg if t == Ty::Int => (
+                        format!(r#"({v}).checked_neg().expect("integer overflow")"#),
+                        t,
+                    ),
                     UnaryOp::Neg => (format!("(-({v}))"), t),
                     UnaryOp::Not => (format!("(!({v}))"), Ty::Bool),
                     UnaryOp::Conj => (format!("({v}).conj()"), Ty::Complex),
                     UnaryOp::Re => (format!("({v}).re"), Ty::Float),
                     UnaryOp::Im => (format!("({v}).im"), Ty::Float),
-                    UnaryOp::Norm => (format!("({v}).norm()"), Ty::Float),
+                    UnaryOp::Norm => match t {
+                        Ty::VecR { space, .. } => (
+                            format!(
+                                "{{ let v = {v}; __poly_rt::dot(&v, &{}).max(0.0).sqrt() }}",
+                                matrix_vector(self.program.space(space).space.gram(), "v")
+                            ),
+                            Ty::Float,
+                        ),
+                        _ => (format!("({v}).norm()"), Ty::Float),
+                    },
                     UnaryOp::Exp => (format!("({v}).exp()"), t),
                     UnaryOp::ExpI => (format!("Complex::exp_i({v})"), Ty::Complex),
                     UnaryOp::Sin => (format!("({v}).sin()"), Ty::Float),
@@ -810,6 +853,24 @@ impl Compiler<'_> {
             Binary(op, a, b) => {
                 let (a, ta) = self.expr(a, env)?;
                 let (b, tb) = self.expr(b, env)?;
+                if ta == Ty::Int && tb == Ty::Int {
+                    let method = match op {
+                        BinaryOp::Add => Some("checked_add"),
+                        BinaryOp::Sub => Some("checked_sub"),
+                        BinaryOp::Mul => Some("checked_mul"),
+                        BinaryOp::Div => Some("checked_div_euclid"),
+                        BinaryOp::Mod => Some("checked_rem_euclid"),
+                        _ => None,
+                    };
+                    if let Some(method) = method {
+                        let msg = if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                            "division by zero or integer overflow"
+                        } else {
+                            "integer overflow"
+                        };
+                        return Ok((format!(r#"({a}).{method}({b}).expect("{msg}")"#), Ty::Int));
+                    }
+                }
                 let symbol = match op {
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
@@ -828,7 +889,7 @@ impl Compiler<'_> {
                         return if let Ty::VecR { space, .. } = ta {
                             Ok((
                                 format!(
-                                    "{{ let rhs = {b}; dot(&{a}, &{}) }}",
+                                    "{{ let rhs = {b}; __poly_rt::dot(&{a}, &{}) }}",
                                     matrix_vector(self.program.space(space).space.gram(), "rhs")
                                 ),
                                 Ty::Float,
@@ -926,7 +987,7 @@ impl Compiler<'_> {
                     values.push(self.expr(a, env)?.0);
                 }
                 (
-                    format!("{func}({})", values.join(", ")),
+                    format!("{}({})", rust_ident(func), values.join(", ")),
                     self.program
                         .function(func)
                         .ok_or_else(|| unsupported("function"))?
@@ -1018,9 +1079,17 @@ impl Compiler<'_> {
                 float(self.program.lattice(*l).lattice.det_f64()?),
                 Ty::Float,
             ),
-            FourierEval { poly, arg, inverse } => {
+            FourierEval { arg, inverse, .. } => {
                 let (v, _) = self.expr(arg, env)?;
-                let kernel = self.kernel(poly, *inverse)?;
+                let compiled = self
+                    .checked
+                    .compiled_fourier
+                    .get(self.fourier_index)
+                    .ok_or_else(|| {
+                        CodegenError::Internal("missing compiled Fourier kernel".into())
+                    })?;
+                self.fourier_index += 1;
+                let kernel = self.register_kernel(compiled, *inverse);
                 (format!("{kernel}(&{v})"), Ty::Complex)
             }
             BandlimitedMake {
@@ -1188,6 +1257,10 @@ impl Compiler<'_> {
         env: &Env,
     ) -> CodegenResult<Binding> {
         let ExprKind::Unary(UnaryOp::ExpI, phase) = &body.kind else {
+            if let ExprKind::Unary(UnaryOp::Neg, inner) = &body.kind {
+                let code = self.exponential(var, dom, inner, env)?.0;
+                return Ok((format!("(-({code}))"), Ty::Complex));
+            }
             if let ExprKind::Binary(op, a, b) = &body.kind {
                 let (lhs, rhs) = match op {
                     BinaryOp::Add | BinaryOp::Sub => (
@@ -1195,8 +1268,8 @@ impl Compiler<'_> {
                         self.exponential(var, dom, b, env)?.0,
                     ),
                     BinaryOp::Mul => {
-                        if let Ok((value, _)) = self.exponential(var, dom, a, env) {
-                            (value, self.expr(b, env)?.0)
+                        if contains_exp_i(a) {
+                            (self.exponential(var, dom, a, env)?.0, self.expr(b, env)?.0)
                         } else {
                             (self.expr(a, env)?.0, self.exponential(var, dom, b, env)?.0)
                         }
@@ -1250,7 +1323,7 @@ impl Compiler<'_> {
                     .join(", ");
                 cones.push(format!("({}, vec![{apex}], vec![{rays}])", cone.sign));
             }
-            write!(out, "if {guard} {{ eval_unimodular_cone_exp(&eta, &[{}]) * Complex::exp_i(origin) }} else ",cones.join(", ")).unwrap();
+            write!(out, "if {guard} {{ __poly_rt::eval_unimodular_cone_exp(&eta, &[{}]) * Complex::exp_i(origin) }} else ",cones.join(", ")).unwrap();
         }
         out.push_str("{ Complex::ZERO } }");
         Ok((out, Ty::Complex))
@@ -1259,18 +1332,20 @@ impl Compiler<'_> {
 
 pub(crate) fn lower(
     ctx: &isl::Context,
-    program: &Program,
+    _program: &Program,
     checked: &CheckedProgram,
 ) -> CodegenResult<LoweredModule> {
+    let program = &checked.elaborated;
     let mut compiler = Compiler {
         ctx,
         program,
         checked,
         names: vec![],
-        context: ctx.read_set("{ : }")?,
+        context: poly_typeck::build_param_context(ctx, &[], &[])?,
         helpers: vec![],
         loops: vec![],
         layouts: vec![],
+        fourier_index: 0,
         analytic_index: 0,
         rec_index: 0,
         next_buffer: 0,
@@ -1278,31 +1353,8 @@ pub(crate) fn lower(
     let mut functions = Vec::new();
     for f in &program.functions {
         compiler.names = f.params.iter().map(|p| p.name.clone()).collect();
-        let constraints = f
-            .param_constraints
-            .iter()
-            .map(|c| {
-                let mut terms = vec![c.lhs.constant.to_string()];
-                terms.extend(c.lhs.terms.iter().map(|(n, k)| format!("{k} * {n}")));
-                let rel = match c.rel {
-                    poly_geom::ConstraintRel::Ge => ">=",
-                    poly_geom::ConstraintRel::Gt => ">",
-                    poly_geom::ConstraintRel::Le => "<=",
-                    poly_geom::ConstraintRel::Lt => "<",
-                    poly_geom::ConstraintRel::Eq => "=",
-                };
-                format!("{} {rel} 0", terms.join(" + "))
-            })
-            .collect::<Vec<_>>();
-        compiler.context = ctx.read_set(&format!(
-            "{}{{ : {} }}",
-            layout::prefix(&compiler.names),
-            if constraints.is_empty() {
-                "true".into()
-            } else {
-                constraints.join(" and ")
-            }
-        ))?;
+        compiler.context =
+            poly_typeck::build_param_context(ctx, &compiler.names, &f.param_constraints)?;
         let env = f
             .args
             .iter()
@@ -1317,7 +1369,8 @@ pub(crate) fn lower(
             body,
         });
     }
-    if compiler.analytic_index != checked.closed_sums.len()
+    if compiler.fourier_index != checked.compiled_fourier.len()
+        || compiler.analytic_index != checked.closed_sums.len()
         || compiler.rec_index != checked.rec_schedules.len()
     {
         return Err(CodegenError::Internal(

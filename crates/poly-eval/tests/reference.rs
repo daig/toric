@@ -572,3 +572,74 @@ fn recurrence_demands_later_points() {
         assert_eq!(result.get(&[i]), Some(&Value::Int(200 - i)));
     }
 }
+
+#[test]
+fn small_cardinality_and_scoped_quota() {
+    let ctx = Context::new();
+    let (mut p, s, l) = setup(8);
+    let e8 = p.add_lattice("E8", s, Lattice::e8());
+    let cell = DomExpr::PolyAtLattice {
+        poly: PolyExpr::Voronoi(e8),
+        lattice: e8,
+    };
+    function(
+        &mut p,
+        "cell",
+        vec![],
+        vec![],
+        Ty::Int,
+        Expr::new(ExprKind::Card(cell)),
+    );
+    function(
+        &mut p,
+        "cube",
+        vec![],
+        vec![],
+        Ty::Int,
+        Expr::new(ExprKind::Card(box_dom(s, l, &[(0, 1); 8]))),
+    );
+    let err = eval_function_with_max_ops(&ctx, &p, "cube", &[], &[], 1).unwrap_err();
+    assert!(err.to_string().contains("quota"), "{err}");
+    assert_eq!(
+        eval_function(&ctx, &p, "cell", &[], &[]).unwrap(),
+        Value::Int(1)
+    );
+}
+
+#[test]
+fn empty_mixed_reductions() {
+    let ctx = Context::new();
+    let (mut p, space, lattice) = setup(1);
+    for (name, rhs, ty, zero) in [
+        ("real", Expr::float(2.0), Ty::Float, Value::Float(0.0)),
+        (
+            "complex",
+            Expr::complex(Complex::ONE),
+            Ty::Complex,
+            Value::Complex(Complex::ZERO),
+        ),
+        (
+            "vector",
+            Expr::new(ExprKind::IndexToVecR("n".into())),
+            Ty::VecR { space, dim: 1 },
+            Value::VecR {
+                space,
+                coords: vec![0.0],
+            },
+        ),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            ty,
+            Expr::new(ExprKind::Sum {
+                var: "n".into(),
+                dom: DomExpr::Empty(lattice),
+                body: Box::new(Expr::binary(BinaryOp::Mul, Expr::int(2), rhs)),
+            }),
+        );
+        assert_eq!(eval_function(&ctx, &p, name, &[], &[]).unwrap(), zero);
+    }
+}

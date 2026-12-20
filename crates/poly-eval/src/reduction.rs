@@ -40,39 +40,16 @@ impl Evaluator<'_> {
                         .ok_or_else(|| invalid("integer sum overflow"))?,
                 ));
             }
-            if let ExprKind::Unary(UnaryOp::ExpI, phase) = &body.kind
-                && degree(phase, var).is_some_and(|d| d <= 1)
+            let mut inner = env.clone();
+            bind(
+                &mut inner,
+                var,
+                self.index_value(lattice, &vec![0; dom.dim()])?,
+            );
+            if let Some(value) =
+                self.eval_exponential_closed_sum(var, expr, body, params, &inner, (lattice, &dom))?
             {
-                let mut inner = env.clone();
-                let zero = vec![0; dom.dim()];
-                bind(&mut inner, var, self.index_value(lattice, &zero)?);
-                let offset = self.eval(phase, params, &inner)?.float()?;
-                let mut eta = Vec::new();
-                for i in 0..dom.dim() {
-                    let mut k = zero.clone();
-                    k[i] = 1;
-                    bind(&mut inner, var, self.index_value(lattice, &k)?);
-                    eta.push(
-                        (self.eval(phase, params, &inner)?.float()? - offset)
-                            / std::f64::consts::TAU,
-                    );
-                }
-                let metric = dom
-                    .lattice()
-                    .basis()
-                    .transpose()
-                    .mul_mat(dom.space().gram())?
-                    .inv()?;
-                let xi = (0..dom.dim())
-                    .map(|i| {
-                        (0..dom.dim())
-                            .map(|j| metric.get(i, j).to_f64() * eta[j])
-                            .sum()
-                    })
-                    .collect::<Vec<f64>>();
-                return Ok(Value::Complex(
-                    self.brion(expr, params)?.eval_exp_sum(&[], &xi)? * Complex::exp_i(offset),
-                ));
+                return Ok(Value::Complex(value));
             }
         }
         let mut inner = env.clone();
@@ -98,6 +75,76 @@ impl Evaluator<'_> {
                 .expr_ty(body, &inner)
                 .ok_or_else(|| mismatch("empty reduction element type"))?,
         )
+    }
+
+    fn eval_exponential_closed_sum(
+        &mut self,
+        var: &str,
+        expr: &DomExpr,
+        body: &Expr,
+        params: &Params,
+        env: &Env,
+        domain: (poly_ir::LatticeId, &Dom),
+    ) -> EvalResult<Option<Complex>> {
+        use ExprKind::{Binary, Unary};
+        let rec = |this: &mut Self, x: &Expr| {
+            this.eval_exponential_closed_sum(var, expr, x, params, env, domain)
+        };
+        Ok(match &body.kind {
+            Unary(UnaryOp::ExpI, phase) if degree(phase, var).is_some_and(|d| d <= 1) => {
+                let (lattice, dom) = domain;
+                let mut inner = env.clone();
+                let zero = vec![0; dom.dim()];
+                let offset = self.eval(phase, params, &inner)?.float()?;
+                let mut eta = Vec::new();
+                for i in 0..dom.dim() {
+                    let mut k = zero.clone();
+                    k[i] = 1;
+                    bind(&mut inner, var, self.index_value(lattice, &k)?);
+                    eta.push(
+                        (self.eval(phase, params, &inner)?.float()? - offset)
+                            / std::f64::consts::TAU,
+                    );
+                }
+                let metric = dom
+                    .lattice()
+                    .basis()
+                    .transpose()
+                    .mul_mat(dom.space().gram())?
+                    .inv()?;
+                let xi = (0..dom.dim())
+                    .map(|i| {
+                        (0..dom.dim())
+                            .map(|j| metric.get(i, j).to_f64() * eta[j])
+                            .sum()
+                    })
+                    .collect::<Vec<f64>>();
+                Some(self.brion(expr, params)?.eval_exp_sum(&[], &xi)? * Complex::exp_i(offset))
+            }
+            Unary(UnaryOp::Neg, x) => rec(self, x)?.map(std::ops::Neg::neg),
+            Unary(UnaryOp::FloatToComplex, x) if degree(x, var) == Some(0) => {
+                let c = self.eval(body, params, env)?.complex()?;
+                let count = eval_poly(&self.brion(expr, params)?.ehrhart_card()?)?.to_f64();
+                Some(c * count)
+            }
+            Binary(op @ (BinaryOp::Add | BinaryOp::Sub), a, b) => rec(self, a)?
+                .zip(rec(self, b)?)
+                .map(|(x, y)| if *op == BinaryOp::Add { x + y } else { x - y }),
+            Binary(BinaryOp::Mul, a, b) => {
+                let (factor, term) = if degree(a, var) == Some(0) {
+                    (a, b)
+                } else if degree(b, var) == Some(0) {
+                    (b, a)
+                } else {
+                    return Ok(None);
+                };
+                let Some(sum) = rec(self, term)? else {
+                    return Ok(None);
+                };
+                Some(self.eval(factor, params, env)?.promoted_complex()? * sum)
+            }
+            _ => None,
+        })
     }
 
     fn polynomial(
@@ -200,7 +247,16 @@ impl Evaluator<'_> {
                 _,
                 _,
             ) => Ty::Bool,
-            Binary(BinaryOp::VecScale, _, b) => self.expr_ty(b, env)?,
+            Binary(
+                BinaryOp::VecScale | BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
+                a,
+                b,
+            ) => match (self.expr_ty(a, env)?, self.expr_ty(b, env)?) {
+                (v @ Ty::VecR { .. }, _) | (_, v @ Ty::VecR { .. }) => v,
+                (Ty::Complex, _) | (_, Ty::Complex) => Ty::Complex,
+                (Ty::Float, _) | (_, Ty::Float) => Ty::Float,
+                (t, _) => t,
+            },
             Binary(_, a, _) => self.expr_ty(a, env)?,
             If { then_br, .. } => self.expr_ty(then_br, env)?,
             Sum { body, .. } | ClosedSum { body, .. } => self.expr_ty(body, env)?,
@@ -320,6 +376,10 @@ impl Evaluator<'_> {
 }
 fn zero_ty(ty: &Ty) -> EvalResult<Value> {
     match ty {
+        Ty::VecR { space, dim } => Ok(Value::VecR {
+            space: *space,
+            coords: vec![0.0; *dim],
+        }),
         Ty::Int => Ok(Value::Int(0)),
         Ty::Float => Ok(Value::Float(0.0)),
         Ty::Complex => Ok(Value::Complex(Complex::ZERO)),
@@ -350,12 +410,12 @@ fn value_ty(v: &Value) -> Option<Ty> {
 fn degree(e: &Expr, var: &str) -> Option<usize> {
     use ExprKind::*;
     match &e.kind {
-        FloatLit(_) | IntLit(_) | ParamRef(_) => Some(0),
+        ComplexLit(_) | FloatLit(_) | IntLit(_) | ParamRef(_) => Some(0),
         Var(n) | LatticeCoord { var: n, .. } | IndexToVecR(n) => Some(usize::from(n == var)),
         VecLit { elements, .. } => elements
             .iter()
             .try_fold(0, |d, e| Some(d.max(degree(e, var)?))),
-        Unary(UnaryOp::Neg | UnaryOp::IntToFloat, e) => degree(e, var),
+        Unary(UnaryOp::Neg | UnaryOp::IntToFloat | UnaryOp::FloatToComplex, e) => degree(e, var),
         Binary(BinaryOp::Add | BinaryOp::Sub | BinaryOp::VecAdd | BinaryOp::VecSub, a, b) => {
             Some(degree(a, var)?.max(degree(b, var)?))
         }

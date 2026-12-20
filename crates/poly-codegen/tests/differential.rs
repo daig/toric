@@ -437,6 +437,16 @@ fn layouts() {
     }
     let ctx = Context::new();
     let mut driver = String::new();
+    let source =
+        poly_codegen::emit_rust(&ctx, &p, poly_codegen::CodegenOptions::default()).unwrap();
+    let index = source
+        .split_once("fn __poly_layout_0_index(")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(!index.contains("if "), "{index}");
     for (name, n, len) in [("packed", 12, 78), ("band", 50, 150), ("custom", 6, 66)] {
         let t = table(eval_function(&ctx, &p, name, &[n], &[]).unwrap());
         driver.push_str(&checks(&t, &format!("{name}({n})"), len));
@@ -856,6 +866,17 @@ fn physical_layout_expressions() {
             }
         }
     }
+    // The only nonzero piece is the constant one. Its formula cannot
+    // replace the implicit zero at the first point.
+    let pair = poly_geom::Dom::from_lattice_coords(
+        lattice.clone(),
+        vec![],
+        ctx.read_set("{[i,j]: 0<=i<=1 and j=0}").unwrap(),
+    )
+    .unwrap();
+    let pair = plan_layout(&pair, &LayoutHint::Packed).unwrap();
+    assert_eq!(pair.flat_index(&[], &[0, 0]).unwrap(), 0);
+    assert_eq!(pair.flat_index(&[], &[1, 0]).unwrap(), 1);
     let band = poly_geom::Dom::from_lattice_coords(
         lattice,
         names,
@@ -930,5 +951,174 @@ fn checked_entry_points_and_empty_domain() {
     );
     let mut driver = checks(&expected, "empty()", 0);
     driver.push_str("assert_eq!(empty_sum(),0);");
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn dilated_exponential_sums_and_quota() {
+    let ctx = Context::new();
+    let (mut p, s, l) = setup(2);
+    let DomExpr::PolyAtLattice { poly, .. } = box_dom(s, l, &[(0, 1); 2]) else {
+        unreachable!()
+    };
+    let dom = DomExpr::PolyAtLattice {
+        poly: PolyExpr::DilateParam {
+            poly: Box::new(poly),
+            param: "t".into(),
+        },
+        lattice: l,
+    };
+    let params = vec![ParamDecl::new("t")];
+    function(
+        &mut p,
+        "count",
+        params.clone(),
+        vec![],
+        Ty::Int,
+        Expr::new(ExprKind::Card(dom.clone())),
+    );
+    let phase = Expr::binary(
+        BinaryOp::Dot,
+        Expr::new(ExprKind::IndexToVecR("n".into())),
+        Expr::new(ExprKind::VecLit {
+            space: s,
+            elements: vec![Expr::float(0.25), Expr::float(0.5)],
+        }),
+    );
+    let exp = Expr::unary(UnaryOp::ExpI, phase);
+    let bodies = [
+        (
+            "scaled",
+            Expr::binary(BinaryOp::Mul, Expr::float(2.0), exp.clone()),
+        ),
+        (
+            "added",
+            Expr::binary(BinaryOp::Add, exp.clone(), exp.clone()),
+        ),
+        ("negative", Expr::unary(UnaryOp::Neg, exp.clone())),
+        (
+            "right",
+            Expr::binary(BinaryOp::Mul, exp, Expr::complex(Complex::new(2.0, 1.0))),
+        ),
+    ];
+    let mut driver = String::from("assert_eq!(count(100000),10000200001);");
+    for (name, body) in bodies {
+        function(
+            &mut p,
+            name,
+            params.clone(),
+            vec![],
+            Ty::Complex,
+            Expr::new(ExprKind::ClosedSum {
+                var: "n".into(),
+                dom: dom.clone(),
+                body: Box::new(body),
+            }),
+        );
+        let small = complex(eval_function(&ctx, &p, name, &[3], &[]).unwrap());
+        let reference = complex(
+            Evaluator::new(&ctx, &p)
+                .with_closed_sum_mode(ClosedSumMode::BruteForce)
+                .call(name, &[3], &[])
+                .unwrap(),
+        );
+        assert!((reference - small).norm() < 1e-10);
+        let v = complex(eval_function(&ctx, &p, name, &[100_000], &[]).unwrap());
+        write!(
+            driver,
+            "assert!(({name}(100000)-Complex::new({:?},{:?})).norm()<1e-8);",
+            v.re, v.im
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        eval_function(&ctx, &p, "count", &[100_000], &[]).unwrap(),
+        Value::Int(10_000_200_001)
+    );
+    let checked =
+        poly_typeck::check_program(&ctx, &p, poly_typeck::TypeckOptions::default()).unwrap();
+    let err = poly_codegen::lower_program_with_options(
+        &ctx,
+        &p,
+        &checked,
+        poly_typeck::TypeckOptions { max_operations: 1 },
+    )
+    .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("quota"), "{err}");
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn arithmetic_and_runtime_names() {
+    let ctx = Context::new();
+    let mut p = Program::new();
+    let s = p.add_space("A2", AmbientSpace::hexagonal_a2());
+    let vector = Expr::new(ExprKind::VecLit {
+        space: s,
+        elements: vec![Expr::float(1.0), Expr::float(1.0)],
+    });
+    let scaled = Expr::binary(
+        BinaryOp::Mul,
+        Expr::int(2),
+        Expr::unary(UnaryOp::Neg, vector),
+    );
+    let norm = Expr::unary(
+        UnaryOp::Norm,
+        Expr::binary(BinaryOp::Mul, scaled, Expr::float(0.5)),
+    );
+    function(&mut p, "dot", vec![], vec![], Ty::Float, norm);
+    let Value::Float(v) = eval_function(&ctx, &p, "dot", &[], &[]).unwrap() else {
+        panic!()
+    };
+    assert!((v - 3f64.sqrt()).abs() < 1e-14);
+    let mut driver = format!("assert!((dot()-{v:?}).abs()<1e-14);");
+    for (name, op, a, b, expected) in [
+        ("factorial", BinaryOp::Mod, -1, 2, 1),
+        ("determinant", BinaryOp::Div, -7, 3, -3),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            Ty::Int,
+            Expr::binary(op, Expr::int(a), Expr::int(b)),
+        );
+        assert_eq!(
+            eval_function(&ctx, &p, name, &[], &[]).unwrap(),
+            Value::Int(expected)
+        );
+        write!(driver, "assert_eq!({name}(),{expected});").unwrap();
+    }
+    let mixed = Expr::binary(
+        BinaryOp::Add,
+        Expr::binary(BinaryOp::Sub, Expr::int(2), Expr::float(1.0)),
+        Expr::complex(Complex::new(0.0, 2.0)),
+    );
+    function(
+        &mut p,
+        "gen",
+        vec![],
+        vec![],
+        Ty::Complex,
+        Expr::unary(UnaryOp::Exp, mixed),
+    );
+    let c = complex(eval_function(&ctx, &p, "gen", &[], &[]).unwrap());
+    write!(
+        driver,
+        "assert!((r#gen()-Complex::new({:?},{:?})).norm()<1e-12);",
+        c.re, c.im
+    )
+    .unwrap();
+    function(
+        &mut p,
+        "opitz",
+        vec![],
+        vec![],
+        Ty::Int,
+        Expr::binary(BinaryOp::Add, Expr::int(i64::MAX), Expr::int(1)),
+    );
+    assert!(eval_function(&ctx, &p, "opitz", &[], &[]).is_err());
+    driver.push_str("assert!(std::panic::catch_unwind(opitz).is_err());");
     execute(&ctx, &p, &driver);
 }
