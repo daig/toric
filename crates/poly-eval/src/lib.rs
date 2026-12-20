@@ -247,7 +247,7 @@ pub struct Evaluator<'a> {
     program: &'a Program,
     max_operations: Option<u64>,
     pub closed_sum_mode: ClosedSumMode,
-    fourier_cache: Vec<(PolyExpr, Params, PolyFourier)>,
+    fourier_cache: Vec<(PolyExpr, bool, Params, PolyFourier)>,
     brion_cache: Vec<(DomExpr, Params, DiscreteBrion)>,
 }
 impl<'a> Evaluator<'a> {
@@ -650,6 +650,16 @@ impl<'a> Evaluator<'a> {
                         .ok_or_else(|| invalid("cardinality overflow"))?,
                 )
             }
+            PolyDim(poly) => Value::Int(self.resolve_poly(poly, params)?.intrinsic_dim()? as i64),
+            HausdorffVol(poly) => {
+                Value::Float(self.resolve_poly(poly, params)?.hausdorff_volume()?)
+            }
+            FacetSum {
+                poly,
+                facet_poly,
+                normal_var,
+                body,
+            } => self.facet_sum(poly, *facet_poly, normal_var, body, params, env)?,
             Vol(poly) => Value::Float(
                 self.resolve_poly(poly, params)?
                     .volume_squared()?
@@ -657,11 +667,12 @@ impl<'a> Evaluator<'a> {
                     .sqrt(),
             ),
             LatticeDet(lid) => Value::Float(self.program.lattice(*lid).lattice.det_f64()?),
-            FourierEval { poly, arg, inverse } => {
+            FourierEval { poly, arg, inverse } | HausdorffFourierEval { poly, arg, inverse } => {
                 let Value::VecR { coords, .. } = self.eval(arg, params, env)? else {
                     return Err(mismatch("Fourier argument"));
                 };
-                let fourier = self.fourier(poly, params)?;
+                let intrinsic = matches!(&expr.kind, HausdorffFourierEval { .. });
+                let fourier = self.fourier(poly, intrinsic, params)?;
                 Value::Complex(if *inverse {
                     fourier.eval_inverse(&coords)?
                 } else {
@@ -684,7 +695,7 @@ impl<'a> Evaluator<'a> {
                     poly: self.resolve_poly(poly, params)?,
                     lattice: *lattice,
                     window: self.resolve_poly(window, params)?,
-                    fourier: self.fourier(poly, params)?.clone(),
+                    fourier: self.fourier(poly, false, params)?.clone(),
                     samples,
                 })
             }

@@ -613,6 +613,20 @@ fn empty_mixed_reductions() {
     for (name, rhs, ty, zero) in [
         ("real", Expr::float(2.0), Ty::Float, Value::Float(0.0)),
         (
+            "facet_normals",
+            Expr::new(ExprKind::FacetSum {
+                poly: PolyExpr::Voronoi(lattice),
+                facet_poly: PolyId(0),
+                normal_var: "n".into(),
+                body: Box::new(Expr::var("n")),
+            }),
+            Ty::VecR { space, dim: 1 },
+            Value::VecR {
+                space,
+                coords: vec![0.],
+            },
+        ),
+        (
             "complex",
             Expr::complex(Complex::ONE),
             Ty::Complex,
@@ -687,5 +701,218 @@ fn oscillatory_closed_sums() {
                 coords: vec![0.13, -0.27],
             }],
         );
+    }
+}
+
+fn vertices3(space: SpaceId, points: &[[i64; 3]]) -> PolyExpr {
+    PolyExpr::Vertices {
+        space,
+        vertices: points.iter().map(|v| RatVec::from_ints(v)).collect(),
+    }
+}
+
+fn vector3(space: SpaceId, coords: [f64; 3]) -> Expr {
+    Expr::new(ExprKind::VecLit {
+        space,
+        elements: coords.into_iter().map(Expr::float).collect(),
+    })
+}
+
+fn assert_float(value: &Value, expected: f64) {
+    let Value::Float(x) = value else {
+        panic!("expected float, got {value:?}")
+    };
+    assert!((x - expected).abs() < 1e-11, "{x} != {expected}");
+}
+
+#[test]
+fn perm3_intrinsic_measure_and_fourier_cache() {
+    let (mut p, s, _) = setup(3);
+    let perm = vertices3(
+        s,
+        &[
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ],
+    );
+    let intrinsic = |x, inverse| {
+        Expr::new(ExprKind::HausdorffFourierEval {
+            poly: perm.clone(),
+            arg: Box::new(vector3(s, [x; 3])),
+            inverse,
+        })
+    };
+    let body = Expr::new(ExprKind::Tuple(vec![
+        Expr::new(ExprKind::PolyDim(perm.clone())),
+        Expr::new(ExprKind::Vol(perm.clone())),
+        Expr::new(ExprKind::HausdorffVol(perm.clone())),
+        Expr::new(ExprKind::HausdorffVol(PolyExpr::DilateParam {
+            poly: Box::new(perm.clone()),
+            param: "t".into(),
+        })),
+        Expr::new(ExprKind::HausdorffVol(PolyExpr::Boundary(Box::new(
+            perm.clone(),
+        )))),
+        Expr::new(ExprKind::FourierEval {
+            poly: perm.clone(),
+            arg: Box::new(vector3(s, [0.; 3])),
+            inverse: false,
+        }),
+        intrinsic(0., false),
+        intrinsic(0.37, false),
+        intrinsic(0.37, true),
+    ]));
+    function(
+        &mut p,
+        "perm3",
+        vec![ParamDecl::new("t")],
+        vec![],
+        Ty::Tuple(vec![
+            Ty::Int,
+            Ty::Float,
+            Ty::Float,
+            Ty::Float,
+            Ty::Float,
+            Ty::Complex,
+            Ty::Complex,
+            Ty::Complex,
+            Ty::Complex,
+        ]),
+        body,
+    );
+    let ctx = Context::new();
+    let area = 3. * 3f64.sqrt();
+    let phase = Complex::exp_i(-std::f64::consts::TAU * 6. * 0.37) * area;
+    for t in [2, 3] {
+        let Value::Tuple(v) = eval_function(&ctx, &p, "perm3", &[t], &[]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(v[0], Value::Int(2));
+        assert_float(&v[1], 0.);
+        assert_float(&v[2], area);
+        assert_float(&v[3], (t * t) as f64 * area);
+        assert_float(&v[4], 6. * 2f64.sqrt());
+        for (value, expected) in
+            v[5..]
+                .iter()
+                .zip([Complex::ZERO, Complex::from_real(area), phase, phase.conj()])
+        {
+            assert!((complex(value.clone()) - expected).norm() < 1e-11);
+        }
+    }
+}
+
+#[test]
+fn polar_cube_and_bipolar_l_shape() {
+    let ctx = Context::new();
+    let (mut p, space, _) = setup(3);
+    let cube = PolyExpr::BoxClosed {
+        space,
+        bounds: vec![(Rat::from_int(-1), Rat::one()); 3],
+    };
+    function(
+        &mut p,
+        "octahedron",
+        vec![],
+        vec![],
+        Ty::Float,
+        Expr::new(ExprKind::Vol(PolyExpr::Polar(Box::new(cube)))),
+    );
+    assert_float(
+        &eval_function(&ctx, &p, "octahedron", &[], &[]).unwrap(),
+        4. / 3.,
+    );
+
+    let (mut p, space, _) = setup(2);
+    let rect = |x, y| {
+        Box::new(PolyExpr::BoxClosed {
+            space,
+            bounds: [x, y]
+                .map(|hi| (Rat::from_int(-1), Rat::from_int(hi)))
+                .to_vec(),
+        })
+    };
+    let shape = Box::new(PolyExpr::Union(rect(2, 1), rect(1, 2)));
+    let bipolar = PolyExpr::Polar(Box::new(PolyExpr::Polar(shape.clone())));
+    for (name, poly) in [("bipolar", bipolar), ("hull", PolyExpr::ConvexHull(shape))] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            Ty::Float,
+            Expr::new(ExprKind::Vol(poly)),
+        );
+        // A 3 by 3 square with a unit right triangle removed.
+        assert_float(&eval_function(&ctx, &p, name, &[], &[]).unwrap(), 8.5);
+    }
+}
+
+#[test]
+fn pyramid_stokes_complex_projection_and_real_vector() {
+    let (mut p, space, _) = setup(3);
+    let pyramid = vertices3(
+        space,
+        &[[0, 0, 0], [2, 0, 0], [0, 2, 0], [2, 2, 0], [1, 1, 2]],
+    );
+    let xi = [0.19, -0.21, 0.31];
+    let w = [0.4, 0.7, -0.2];
+    let arg = Box::new(vector3(space, xi));
+    let facet_poly = PolyId(0);
+    let surface = Expr::new(ExprKind::HausdorffFourierEval {
+        poly: PolyExpr::Ref {
+            id: facet_poly,
+            param_args: vec![],
+        },
+        arg: arg.clone(),
+        inverse: false,
+    });
+    let sum = |body| {
+        Expr::new(ExprKind::FacetSum {
+            poly: pyramid.clone(),
+            facet_poly,
+            normal_var: "n".into(),
+            body: Box::new(body),
+        })
+    };
+    let projected = Expr::binary(BinaryOp::Dot, vector3(space, w), Expr::var("n"));
+    let body = Expr::new(ExprKind::Tuple(vec![
+        Expr::new(ExprKind::FourierEval {
+            poly: pyramid.clone(),
+            arg,
+            inverse: false,
+        }),
+        sum(Expr::binary(BinaryOp::Mul, projected, surface.clone())),
+        sum(Expr::binary(
+            BinaryOp::VecScale,
+            Expr::unary(UnaryOp::Re, surface),
+            Expr::var("n"),
+        )),
+    ]));
+    function(
+        &mut p,
+        "stokes",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![Ty::Complex, Ty::Complex, Ty::VecR { space, dim: 3 }]),
+        body,
+    );
+    let Value::Tuple(v) = eval_function(&Context::new(), &p, "stokes", &[], &[]).unwrap() else {
+        panic!()
+    };
+    let factor = complex(v[0].clone()) * Complex::new(0., -std::f64::consts::TAU);
+    let dot = xi.iter().zip(w).map(|(x, y)| x * y).sum::<f64>();
+    assert!((complex(v[1].clone()) - factor * dot).norm() < 1e-11);
+    let Value::VecR { space: s, coords } = &v[2] else {
+        panic!()
+    };
+    assert_eq!(*s, space);
+    assert_eq!(coords.len(), 3);
+    for (actual, x) in coords.iter().zip(xi) {
+        assert!((actual - factor.re * x).abs() < 1e-11);
     }
 }
