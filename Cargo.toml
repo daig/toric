@@ -5,6 +5,8 @@ members = [
     "crates/poly-ir",
     "crates/poly-typeck",
     "crates/poly-eval",
+    "crates/poly-codegen",
+    "crates/poly-syntax",
 ]
 
 [workspace.package]
@@ -17,6 +19,8 @@ license = "MIT"
 isl = { path = ".." }
 poly-geom = { path = "crates/poly-geom" }
 poly-ir = { path = "crates/poly-ir" }
+poly-typeck = { path = "crates/poly-typeck" }
+poly-eval = { path = "crates/poly-eval" }
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"

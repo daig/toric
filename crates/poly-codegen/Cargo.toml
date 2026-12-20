@@ -1,0 +1,20 @@
+[package]
+name = "poly-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "3-tier layout lowering, schedule/AstBuild lowering, Brion/Fourier codegen, and Rust backend for poly-ir"
+
+[dependencies]
+isl = { workspace = true }
+poly-geom = { workspace = true }
+poly-ir = { workspace = true }
+poly-typeck = { workspace = true }
+
+[dev-dependencies]
+poly-eval = { workspace = true }
+proptest = { workspace = true }
+
+[lints]
+workspace = true
