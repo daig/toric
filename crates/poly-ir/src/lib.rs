@@ -14,9 +14,8 @@ pub mod analytic;
 
 use std::fmt;
 
-use poly_geom::{
-    AmbientSpace, Complex, ConstraintRel, Lattice, ParamHalfSpace, Rat, RatMat, RatVec,
-};
+use poly_geom::{AmbientSpace, Complex, Lattice, Rat, RatMat, RatVec};
+pub use poly_geom::{ConstraintRel, ParamHalfSpace, PresburgerExpr, PresburgerPred};
 
 /// Byte offset span in source code (optional for programmatically built IR).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -38,6 +37,19 @@ pub struct SpaceId(pub usize);
 /// Identifier of a lattice definition in a `Program`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LatticeId(pub usize);
+
+/// Handle to a finite lattice quotient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CosetId(pub usize);
+
+/// Stage-0 finite lattice quotient `superlattice / sublattice` (`sublattice ⊆ superlattice`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CosetDef {
+    pub name: String,
+    pub superlattice: LatticeId,
+    pub sublattice: LatticeId,
+    pub span: Span,
+}
 
 /// Identifier of a named continuous polytope definition in a `Program`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -180,6 +192,12 @@ pub enum PolyExpr {
     Intersect(Box<Self>, Box<Self>),
     Union(Box<Self>, Box<Self>),
     Subtract(Box<Self>, Box<Self>),
+    /// Symbolic shift `poly ± g` by a static `coset_sum` variable `var` (`sign` is 1 or -1).
+    ShiftCoset {
+        poly: Box<Self>,
+        var: String,
+        sign: i8,
+    },
     Translate {
         poly: Box<Self>,
         shift: RatVec,
@@ -211,6 +229,17 @@ pub struct PolyDef {
 /// Discrete Presburger lattice domain expression `D ⊆ L` (Stage 1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DomExpr {
+    /// Discrete Presburger comprehension `{ [x_0, ..., x_{d-1}] in lattice | pred }`.
+    Presburger {
+        lattice: LatticeId,
+        param_names: Vec<String>,
+        pred: PresburgerPred,
+    },
+    /// Restrict a domain to a commensurate sublattice (`dom @ sublattice`).
+    Sublattice {
+        dom: Box<Self>,
+        sublattice: LatticeId,
+    },
     Ref {
         id: DomId,
         param_args: Vec<ParamAff>,
@@ -224,6 +253,12 @@ pub enum DomExpr {
     Intersect(Box<Self>, Box<Self>),
     Union(Box<Self>, Box<Self>),
     Subtract(Box<Self>, Box<Self>),
+    /// Symbolic shift `dom ± g` by a static `coset_sum` variable `var` (`sign` is 1 or -1).
+    ShiftCoset {
+        dom: Box<Self>,
+        var: String,
+        sign: i8,
+    },
     Translate {
         dom: Box<Self>,
         shift: RatVec,
@@ -301,6 +336,8 @@ pub enum LayoutHint {
     Affine,
     /// Zero-padding exact Ehrhart lexicographic ranking via `ehrhart_lex_rank`.
     Packed,
+    /// Coset-split multi-buffer layout over `sublattice ⊆ D.lattice()`.
+    Coset { sublattice: LatticeId },
     /// Explicit affine storage map `k -> M * k + offset`, statically checked for injectivity.
     Custom { matrix: RatMat, offset: RatVec },
 }
@@ -328,6 +365,13 @@ pub enum Ty {
     },
     /// Discrete index point residing in `dom`.
     Index(DomExpr),
+    /// Element of the Stage-0 quotient group `L_fine / L_coarse`.
+    Coset(CosetId),
+    /// Dense finite table indexed by every coset of `L_fine / L_coarse`.
+    CosetTable {
+        coset: CosetId,
+        elem: Box<Self>,
+    },
     /// Pointful memoized table `dom => elem` with decoupled physical storage layout.
     Table {
         dom: DomExpr,
@@ -351,6 +395,8 @@ impl fmt::Display for Ty {
             Self::Complex => write!(f, "Complex"),
             Self::Bool => write!(f, "Bool"),
             Self::VecR { dim, .. } => write!(f, "R^{dim}"),
+            Self::Coset(_) => write!(f, "Coset"),
+            Self::CosetTable { elem, .. } => write!(f, "Coset => {elem}"),
             Self::Index(_) => write!(f, "Index<Dom>"),
             Self::Table { elem, .. } => write!(f, "Dom => {elem}"),
             Self::Bandlimited { .. } => write!(f, "Bandlimited<P, L, W>"),
@@ -381,6 +427,25 @@ pub struct IndexExpr {
 }
 
 impl IndexExpr {
+    /// Replace free uses of a static coset variable with its representative.
+    pub fn substitute_coset_var(
+        &self,
+        var: &str,
+        coset: CosetId,
+        coords: &[i64],
+        shift: &RatVec,
+    ) -> Self {
+        let mut result = self.clone();
+        Substitution::Coset {
+            var,
+            coset,
+            coords,
+            shift,
+        }
+        .index(&mut result);
+        result
+    }
+
     /// Identity reference to an in-scope index variable `var` of dimension `dim`.
     pub fn var(name: impl Into<String>, dim: usize) -> Self {
         Self {
@@ -539,6 +604,51 @@ pub enum ExprKind {
     ParamRef(String),
     /// Reference to an in-scope value or index variable.
     Var(String),
+    /// Canonical Stage-0 representative in superlattice integer basis coordinates.
+    CosetLit {
+        coset: CosetId,
+        coords: Vec<i64>,
+    },
+    /// Finite quotient cardinality `card(C)` / `order(C) -> Int`.
+    CosetOrder(CosetId),
+    /// Identity coset `zero(C)`.
+    CosetZero(CosetId),
+    /// Project a point on a sublattice of the superlattice via `C(index)`.
+    CosetProject {
+        coset: CosetId,
+        index: IndexExpr,
+    },
+    /// Canonical representative ambient vector `g.offset() -> VecR`.
+    CosetToVecR(Box<Expr>),
+    /// Pontryagin character `exp(∓2*pi*i * (<r_g, r_gamma>_G mod 1)) -> Complex`.
+    CosetCharacter {
+        primal: Box<Expr>,
+        dual: Box<Expr>,
+        inverse: bool,
+    },
+    /// Finite quotient table comprehension `for var in coset => body`.
+    CosetFor {
+        var: String,
+        coset: CosetId,
+        body: Box<Expr>,
+    },
+    /// Total finite quotient table lookup `table[index]`.
+    CosetIndex {
+        table: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// Runtime reduction `sum var in coset => body`.
+    CosetRuntimeSum {
+        var: String,
+        coset: CosetId,
+        body: Box<Expr>,
+    },
+    /// Compile-time unrolled `coset_sum var in coset => body`, allowing `var` in `ShiftCoset`.
+    CosetStaticSum {
+        var: String,
+        coset: CosetId,
+        body: Box<Expr>,
+    },
     /// Integer lattice coordinate `k_axis` of an in-scope `Index` variable (`-> Int`).
     LatticeCoord {
         var: String,
@@ -662,10 +772,29 @@ pub enum ExprKind {
 }
 
 impl PolyExpr {
+    /// Replace free uses of a static coset variable with its representative.
+    pub fn substitute_coset_var(
+        &self,
+        var: &str,
+        coset: CosetId,
+        coords: &[i64],
+        shift: &RatVec,
+    ) -> Self {
+        let mut result = self.clone();
+        Substitution::Coset {
+            var,
+            coset,
+            coords,
+            shift,
+        }
+        .poly(&mut result);
+        result
+    }
+
     /// Replace free, unparameterized references to `target` with `replacement`.
     pub fn substitute_poly_ref(&self, target: PolyId, replacement: &PolyExpr) -> Self {
         let mut result = self.clone();
-        PolySubstitution {
+        Substitution::Poly {
             target,
             replacement,
         }
@@ -675,10 +804,29 @@ impl PolyExpr {
 }
 
 impl DomExpr {
+    /// Replace free uses of a static coset variable with its representative.
+    pub fn substitute_coset_var(
+        &self,
+        var: &str,
+        coset: CosetId,
+        coords: &[i64],
+        shift: &RatVec,
+    ) -> Self {
+        let mut result = self.clone();
+        Substitution::Coset {
+            var,
+            coset,
+            coords,
+            shift,
+        }
+        .dom(&mut result);
+        result
+    }
+
     /// Replace free, unparameterized references to `target` with `replacement`.
     pub fn substitute_poly_ref(&self, target: PolyId, replacement: &PolyExpr) -> Self {
         let mut result = self.clone();
-        PolySubstitution {
+        Substitution::Poly {
             target,
             replacement,
         }
@@ -688,10 +836,29 @@ impl DomExpr {
 }
 
 impl Ty {
+    /// Replace free uses of a static coset variable with its representative.
+    pub fn substitute_coset_var(
+        &self,
+        var: &str,
+        coset: CosetId,
+        coords: &[i64],
+        shift: &RatVec,
+    ) -> Self {
+        let mut result = self.clone();
+        Substitution::Coset {
+            var,
+            coset,
+            coords,
+            shift,
+        }
+        .ty(&mut result);
+        result
+    }
+
     /// Replace free, unparameterized references to `target` with `replacement`.
     pub fn substitute_poly_ref(&self, target: PolyId, replacement: &PolyExpr) -> Self {
         let mut result = self.clone();
-        PolySubstitution {
+        Substitution::Poly {
             target,
             replacement,
         }
@@ -701,10 +868,29 @@ impl Ty {
 }
 
 impl Expr {
+    /// Replace free uses of a static coset variable with its representative.
+    pub fn substitute_coset_var(
+        &self,
+        var: &str,
+        coset: CosetId,
+        coords: &[i64],
+        shift: &RatVec,
+    ) -> Self {
+        let mut result = self.clone();
+        Substitution::Coset {
+            var,
+            coset,
+            coords,
+            shift,
+        }
+        .expr(&mut result);
+        result
+    }
+
     /// Replace free, unparameterized references to `target` with `replacement`.
     pub fn substitute_poly_ref(&self, target: PolyId, replacement: &PolyExpr) -> Self {
         let mut result = self.clone();
-        PolySubstitution {
+        Substitution::Poly {
             target,
             replacement,
         }
@@ -714,17 +900,74 @@ impl Expr {
 }
 
 // Walk a single clone so spans and other metadata are preserved.
-struct PolySubstitution<'a> {
-    target: PolyId,
-    replacement: &'a PolyExpr,
+enum Substitution<'a> {
+    Poly {
+        target: PolyId,
+        replacement: &'a PolyExpr,
+    },
+    Coset {
+        var: &'a str,
+        coset: CosetId,
+        coords: &'a [i64],
+        shift: &'a RatVec,
+    },
 }
 
-impl PolySubstitution<'_> {
+impl Substitution<'_> {
+    fn shadows(&self, name: &str) -> bool {
+        matches!(self, Self::Coset { var, .. } if *var == name)
+    }
+
+    fn signed_shift(&self, name: &str, sign: i8) -> Option<RatVec> {
+        match self {
+            Self::Coset { var, shift, .. } if *var == name => Some(if sign < 0 {
+                shift.neg()
+            } else {
+                (*shift).clone()
+            }),
+            _ => None,
+        }
+    }
+
+    fn index(&self, index: &mut IndexExpr) {
+        let Self::Coset { var, shift, .. } = self else {
+            return;
+        };
+        index.var_terms.retain(|(name, mat)| {
+            if name != var {
+                return true;
+            }
+            let delta = mat
+                .mul_vec(shift)
+                .expect("coset shift dimension matches index matrix");
+            index.offset = index
+                .offset
+                .add(&delta)
+                .expect("index offset dimension matches matrix");
+            false
+        });
+    }
+
     fn poly(&self, p: &mut PolyExpr) {
         use PolyExpr as P;
         match p {
-            P::Ref { id, param_args } if *id == self.target && param_args.is_empty() => {
-                p.clone_from(self.replacement);
+            P::Ref { id, param_args } => {
+                if let Self::Poly {
+                    target,
+                    replacement,
+                } = self
+                    && id == target
+                    && param_args.is_empty()
+                {
+                    p.clone_from(replacement);
+                }
+            }
+            P::ShiftCoset { poly, var, sign } => {
+                self.poly(poly);
+                if let Some(shift) = self.signed_shift(var, *sign) {
+                    let poly = std::mem::replace(poly, Box::new(P::Empty(SpaceId(0))));
+                    *p = P::Translate { poly, shift };
+                }
             }
             P::Interior(x)
             | P::RelInt(x)
@@ -744,8 +987,7 @@ impl PolySubstitution<'_> {
                 self.poly(a);
                 self.poly(b);
             }
-            P::Ref { .. }
-            | P::Universe(_)
+            P::Universe(_)
             | P::Empty(_)
             | P::HalfSpaces { .. }
             | P::Vertices { .. }
@@ -764,13 +1006,21 @@ impl PolySubstitution<'_> {
                 self.dom(a);
                 self.dom(b);
             }
-            D::Translate { dom, .. } => self.dom(dom),
-            D::Ref { .. } | D::Empty(_) | D::Universe(_) => {}
+            D::ShiftCoset { dom, var, sign } => {
+                self.dom(dom);
+                if let Some(shift) = self.signed_shift(var, *sign) {
+                    let dom = std::mem::replace(dom, Box::new(D::Empty(LatticeId(0))));
+                    *d = D::Translate { dom, shift };
+                }
+            }
+            D::Sublattice { dom, .. } | D::Translate { dom, .. } => self.dom(dom),
+            D::Presburger { .. } | D::Ref { .. } | D::Empty(_) | D::Universe(_) => {}
         }
     }
 
     fn ty(&self, ty: &mut Ty) {
         match ty {
+            Ty::CosetTable { elem, .. } => self.ty(elem),
             Ty::Index(dom) => self.dom(dom),
             Ty::Table { dom, elem, .. } => {
                 self.dom(dom);
@@ -785,21 +1035,56 @@ impl PolySubstitution<'_> {
                     self.ty(item);
                 }
             }
-            Ty::Int | Ty::Float | Ty::Complex | Ty::Bool | Ty::VecR { .. } => {}
+            Ty::Coset(_) | Ty::Int | Ty::Float | Ty::Complex | Ty::Bool | Ty::VecR { .. } => {}
         }
     }
 
-    fn arms(&self, arms: &mut [(DomExpr, Expr)]) {
+    fn arms(&self, arms: &mut [(DomExpr, Expr)], shadowed: bool) {
         for (dom, body) in arms {
             self.dom(dom);
-            self.expr(body);
+            if !shadowed {
+                self.expr(body);
+            }
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn expr(&self, e: &mut Expr) {
         use ExprKind as E;
+        if let Self::Coset {
+            var, coset, coords, ..
+        } = self
+        {
+            let lit = || E::CosetLit {
+                coset: *coset,
+                coords: coords.to_vec(),
+            };
+            match &e.kind {
+                E::Var(v) if v == var => e.kind = lit(),
+                E::IndexToVecR(v) if v == var => {
+                    e.kind = E::CosetToVecR(Box::new(Expr::with_span(lit(), e.span)));
+                }
+                E::LatticeCoord { var: v, axis } if v == var => e.kind = E::IntLit(coords[*axis]),
+                _ => {}
+            }
+        }
         match &mut e.kind {
-            E::IntLit(_)
+            E::Index { table, index } => {
+                self.expr(table);
+                self.index(index);
+            }
+            E::CosetProject { index, .. } => self.index(index),
+            E::CosetFor { var, body, .. }
+            | E::CosetRuntimeSum { var, body, .. }
+            | E::CosetStaticSum { var, body, .. } => {
+                if !self.shadows(var) {
+                    self.expr(body);
+                }
+            }
+            E::CosetLit { .. }
+            | E::CosetOrder(_)
+            | E::CosetZero(_)
+            | E::IntLit(_)
             | E::FloatLit(_)
             | E::ComplexLit(_)
             | E::BoolLit(_)
@@ -813,11 +1098,19 @@ impl PolySubstitution<'_> {
                     self.expr(element);
                 }
             }
-            E::Unary(_, x)
-            | E::TupleField(x, _)
-            | E::Index { table: x, .. }
-            | E::BandlimitedSamples(x) => self.expr(x),
-            E::Binary(_, lhs, rhs)
+            E::Unary(_, x) | E::TupleField(x, _) | E::CosetToVecR(x) | E::BandlimitedSamples(x) => {
+                self.expr(x);
+            }
+            E::CosetCharacter {
+                primal: lhs,
+                dual: rhs,
+                ..
+            }
+            | E::CosetIndex {
+                table: lhs,
+                index: rhs,
+            }
+            | E::Binary(_, lhs, rhs)
             | E::BandlimitedMulResample { lhs, rhs, .. }
             | E::BandlimitedEval {
                 field: lhs,
@@ -827,13 +1120,18 @@ impl PolySubstitution<'_> {
                 self.expr(rhs);
             }
             E::Let {
-                ty, value, body, ..
+                ty,
+                value,
+                body,
+                name,
             } => {
                 if let Some(ty) = ty {
                     self.ty(ty);
                 }
                 self.expr(value);
-                self.expr(body);
+                if !self.shadows(name) {
+                    self.expr(body);
+                }
             }
             E::If {
                 cond,
@@ -844,22 +1142,29 @@ impl PolySubstitution<'_> {
                 self.expr(then_br);
                 self.expr(else_br);
             }
-            E::TableFor { dom, body, .. }
-            | E::Sum { dom, body, .. }
-            | E::ClosedSum { dom, body, .. } => {
+            E::TableFor { var, dom, body, .. }
+            | E::Sum { var, dom, body, .. }
+            | E::ClosedSum { var, dom, body, .. } => {
                 self.dom(dom);
-                self.expr(body);
+                if !self.shadows(var) {
+                    self.expr(body);
+                }
             }
-            E::TableMatch { dom, arms, .. } => {
+            E::TableMatch { var, dom, arms, .. } => {
                 self.dom(dom);
-                self.arms(arms);
+                self.arms(arms, self.shadows(var));
             }
             E::RecTable {
-                elem_ty, dom, arms, ..
+                name,
+                var,
+                elem_ty,
+                dom,
+                arms,
+                ..
             } => {
                 self.ty(elem_ty);
                 self.dom(dom);
-                self.arms(arms);
+                self.arms(arms, self.shadows(var) || self.shadows(name));
             }
             E::Card(dom) => self.dom(dom),
             E::Vol(poly) | E::PolyDim(poly) | E::HausdorffVol(poly) => self.poly(poly),
@@ -871,10 +1176,12 @@ impl PolySubstitution<'_> {
                 poly,
                 facet_poly,
                 body,
-                ..
+                normal_var,
             } => {
                 self.poly(poly);
-                if *facet_poly != self.target {
+                if !self.shadows(normal_var)
+                    && !matches!(self, Self::Poly { target, .. } if target == facet_poly)
+                {
                     self.expr(body);
                 }
             }
@@ -910,6 +1217,7 @@ pub struct FuncDef {
 pub struct Program {
     pub spaces: Vec<SpaceDef>,
     pub lattices: Vec<LatticeDef>,
+    pub cosets: Vec<CosetDef>,
     pub polys: Vec<PolyDef>,
     pub doms: Vec<DomDef>,
     pub static_asserts: Vec<GeoPredicate>,
@@ -946,6 +1254,26 @@ impl Program {
             span: Span::default(),
         });
         id
+    }
+
+    pub fn add_coset(
+        &mut self,
+        name: impl Into<String>,
+        superlattice: LatticeId,
+        sublattice: LatticeId,
+    ) -> CosetId {
+        let id = CosetId(self.cosets.len());
+        self.cosets.push(CosetDef {
+            name: name.into(),
+            superlattice,
+            sublattice,
+            span: Span::default(),
+        });
+        id
+    }
+
+    pub fn coset(&self, id: CosetId) -> &CosetDef {
+        &self.cosets[id.0]
     }
 
     pub fn add_poly(
@@ -1127,5 +1455,146 @@ mod tests {
             param_args: vec![ParamAff::constant(1)],
         };
         assert_eq!(applied.substitute_poly_ref(TARGET, &replacement), applied);
+    }
+
+    const C: CosetId = CosetId(0);
+
+    fn shifted_domain(poly: PolyExpr) -> DomExpr {
+        DomExpr::ShiftCoset {
+            dom: Box::new(DomExpr::Sublattice {
+                dom: Box::new(DomExpr::PolyAtLattice {
+                    poly: PolyExpr::ShiftCoset {
+                        poly: Box::new(poly),
+                        var: "g".into(),
+                        sign: -1,
+                    },
+                    lattice: LatticeId(0),
+                }),
+                sublattice: LatticeId(1),
+            }),
+            var: "g".into(),
+            sign: 1,
+        }
+    }
+
+    #[test]
+    fn substitutes_nested_geometry_and_coset_table_types() {
+        let make = |poly| {
+            Expr::new(E::CosetStaticSum {
+                var: "g".into(),
+                coset: C,
+                body: Box::new(Expr::new(E::Let {
+                    name: "t".into(),
+                    ty: Some(Ty::CosetTable {
+                        coset: C,
+                        elem: Box::new(Ty::Index(shifted_domain(poly))),
+                    }),
+                    value: Box::new(Expr::var("outer")),
+                    body: Box::new(Expr::var("t")),
+                })),
+            })
+        };
+        let replacement = PolyExpr::Empty(SpaceId(2));
+        assert_eq!(
+            make(placeholder()).substitute_poly_ref(TARGET, &replacement),
+            make(replacement)
+        );
+        let shift = RatVec::from_ints(&[3]);
+        let actual = shifted_domain(placeholder()).substitute_coset_var("g", C, &[1], &shift);
+        let expected = DomExpr::Translate {
+            dom: Box::new(DomExpr::Sublattice {
+                dom: Box::new(DomExpr::PolyAtLattice {
+                    poly: PolyExpr::Translate {
+                        poly: Box::new(placeholder()),
+                        shift: shift.neg(),
+                    },
+                    lattice: LatticeId(0),
+                }),
+                sublattice: LatticeId(1),
+            }),
+            shift,
+        };
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn folds_all_matching_index_terms_and_preserves_spans() {
+        let shift = RatVec::from_ints(&[3]);
+        let mut index = IndexExpr::shifted("g", RatVec::from_ints(&[1]));
+        index.var_terms.extend(IndexExpr::var("x", 1).var_terms);
+        index.var_terms.extend(IndexExpr::var("g", 1).var_terms);
+        let expected = IndexExpr::shifted("x", RatVec::from_ints(&[7]));
+        assert_eq!(index.substitute_coset_var("g", C, &[2], &shift), expected);
+        let span = Span::new(4, 8);
+        let lit = Expr::with_span(
+            E::CosetLit {
+                coset: C,
+                coords: vec![2],
+            },
+            span,
+        );
+        let actual = Expr::new(E::Tuple(vec![
+            Expr::with_span(E::Var("g".into()), span),
+            Expr::with_span(E::IndexToVecR("g".into()), span),
+            Expr::new(E::LatticeCoord {
+                var: "g".into(),
+                axis: 0,
+            }),
+            Expr::new(E::CosetProject { coset: C, index }),
+        ]))
+        .substitute_coset_var("g", C, &[2], &shift);
+        assert_eq!(
+            actual,
+            Expr::new(E::Tuple(vec![
+                lit.clone(),
+                Expr::with_span(E::CosetToVecR(Box::new(lit)), span),
+                Expr::int(2),
+                Expr::new(E::CosetProject {
+                    coset: C,
+                    index: expected
+                }),
+            ]))
+        );
+    }
+
+    #[test]
+    fn coset_shadowing_applies_only_to_bodies() {
+        let shift = RatVec::from_ints(&[3]);
+        let subst = |e: &Expr| e.substitute_coset_var("g", C, &[2], &shift);
+        let body = || Box::new(Expr::var("g"));
+        let sum = Expr::new(E::CosetStaticSum {
+            var: "g".into(),
+            coset: C,
+            body: body(),
+        });
+        assert_eq!(subst(&sum), sum);
+        let binding = |value| {
+            Expr::new(E::Let {
+                name: "g".into(),
+                ty: None,
+                value: Box::new(value),
+                body: body(),
+            })
+        };
+        assert_eq!(
+            subst(&binding(Expr::var("g"))),
+            binding(Expr::new(E::CosetLit {
+                coset: C,
+                coords: vec![2]
+            }))
+        );
+        let table = |dom| {
+            Expr::new(E::TableFor {
+                var: "g".into(),
+                dom,
+                layout: LayoutHint::default(),
+                body: body(),
+            })
+        };
+        let dom = shifted_domain(placeholder());
+        assert_eq!(
+            subst(&table(dom.clone())),
+            table(dom.substitute_coset_var("g", C, &[2], &shift))
+        );
     }
 }

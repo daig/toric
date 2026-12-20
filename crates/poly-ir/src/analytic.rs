@@ -25,17 +25,85 @@ pub struct OscillatoryPlan {
     pub terms: Vec<OscillatoryTerm>,
 }
 
+fn poly_uses(poly: &PolyExpr, target: &str) -> bool {
+    use PolyExpr as P;
+    match poly {
+        P::ShiftCoset { poly, var, .. } => var == target || poly_uses(poly, target),
+        P::Interior(x)
+        | P::RelInt(x)
+        | P::Closure(x)
+        | P::Boundary(x)
+        | P::ConvexHull(x)
+        | P::Polar(x)
+        | P::Complement(x)
+        | P::Translate { poly: x, .. }
+        | P::Scale { poly: x, .. }
+        | P::DilateParam { poly: x, .. } => poly_uses(x, target),
+        P::Intersect(a, b)
+        | P::Union(a, b)
+        | P::Subtract(a, b)
+        | P::MinkowskiSum(a, b)
+        | P::MinkowskiDiff(a, b) => poly_uses(a, target) || poly_uses(b, target),
+        P::Ref { .. }
+        | P::Universe(_)
+        | P::Empty(_)
+        | P::HalfSpaces { .. }
+        | P::Vertices { .. }
+        | P::BoxClosed { .. }
+        | P::BoxHalfOpen { .. }
+        | P::ParamBox { .. }
+        | P::Voronoi(_) => false,
+    }
+}
+
+fn dom_uses(dom: &DomExpr, target: &str) -> bool {
+    use DomExpr as D;
+    match dom {
+        D::ShiftCoset { dom, var, .. } => var == target || dom_uses(dom, target),
+        D::Sublattice { dom, .. } | D::Translate { dom, .. } => dom_uses(dom, target),
+        D::PolyAtLattice { poly, .. } => poly_uses(poly, target),
+        D::Intersect(a, b) | D::Union(a, b) | D::Subtract(a, b) => {
+            dom_uses(a, target) || dom_uses(b, target)
+        }
+        D::Ref { .. } | D::Presburger { .. } | D::Universe(_) | D::Empty(_) => false,
+    }
+}
+
+fn ty_uses(ty: &Ty, target: &str) -> bool {
+    match ty {
+        Ty::Index(dom) => dom_uses(dom, target),
+        Ty::Table { dom, elem, .. } => dom_uses(dom, target) || ty_uses(elem, target),
+        Ty::CosetTable { elem, .. } => ty_uses(elem, target),
+        Ty::Bandlimited { poly, window, .. } => {
+            poly_uses(poly, target) || poly_uses(window, target)
+        }
+        Ty::Tuple(items) => items.iter().any(|t| ty_uses(t, target)),
+        Ty::Coset(_) | Ty::Int | Ty::Float | Ty::Complex | Ty::Bool | Ty::VecR { .. } => false,
+    }
+}
+
 pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
     let free = |x: &Expr| contains_free_var(x, target);
     match &expr.kind {
         E::Var(v) | E::IndexToVecR(v) | E::LatticeCoord { var: v, .. } => v == target,
-        E::Unary(_, x)
-        | E::TupleField(x, _)
-        | E::FourierEval { arg: x, .. }
-        | E::HausdorffFourierEval { arg: x, .. }
-        | E::BandlimitedMake { samples: x, .. }
-        | E::BandlimitedSamples(x) => free(x),
-        E::Binary(_, a, b)
+        E::Unary(_, x) | E::TupleField(x, _) | E::CosetToVecR(x) | E::BandlimitedSamples(x) => {
+            free(x)
+        }
+        E::FourierEval { poly, arg, .. } | E::HausdorffFourierEval { poly, arg, .. } => {
+            poly_uses(poly, target) || free(arg)
+        }
+        E::BandlimitedMake {
+            poly,
+            window,
+            samples,
+            ..
+        } => poly_uses(poly, target) || poly_uses(window, target) || free(samples),
+        E::CosetProject { index, .. } => index.var_terms.iter().any(|(v, _)| v == target),
+        E::CosetCharacter {
+            primal: a, dual: b, ..
+        }
+        | E::CosetIndex { table: a, index: b }
+        | E::Binary(_, a, b)
         | E::BandlimitedEval { field: a, point: b }
         | E::BandlimitedMulResample { lhs: a, rhs: b, .. } => free(a) || free(b),
         E::If {
@@ -50,29 +118,57 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
             free(table) || index.var_terms.iter().any(|(v, _)| v == target)
         }
         E::Let {
-            name, value, body, ..
-        } => free(value) || (name != target && free(body)),
+            name,
+            ty,
+            value,
+            body,
+        } => {
+            ty.as_ref().is_some_and(|t| ty_uses(t, target))
+                || free(value)
+                || (name != target && free(body))
+        }
         E::FacetSum {
-            normal_var: var,
+            poly,
+            normal_var,
             body,
             ..
+        } => poly_uses(poly, target) || (normal_var != target && free(body)),
+        E::CosetFor { var, body, .. }
+        | E::CosetRuntimeSum { var, body, .. }
+        | E::CosetStaticSum { var, body, .. } => var != target && free(body),
+        E::TableFor { var, dom, body, .. }
+        | E::Sum { var, dom, body }
+        | E::ClosedSum { var, dom, body } => dom_uses(dom, target) || (var != target && free(body)),
+        E::RecTable {
+            name,
+            elem_ty,
+            dom,
+            var,
+            arms,
+            ..
+        } => {
+            ty_uses(elem_ty, target)
+                || dom_uses(dom, target)
+                || arms.iter().any(|(d, x)| {
+                    dom_uses(d, target) || (name != target && var != target && free(x))
+                })
         }
-        | E::TableFor { var, body, .. }
-        | E::Sum { var, body, .. }
-        | E::ClosedSum { var, body, .. } => var != target && free(body),
-        E::RecTable { name, .. } if name == target => false,
-        E::RecTable { var, arms, .. } | E::TableMatch { var, arms, .. } => {
-            var != target && arms.iter().any(|(_, x)| free(x))
+        E::TableMatch { dom, var, arms, .. } => {
+            dom_uses(dom, target)
+                || arms
+                    .iter()
+                    .any(|(d, x)| dom_uses(d, target) || (var != target && free(x)))
         }
-        E::IntLit(_)
+        E::Card(dom) => dom_uses(dom, target),
+        E::Vol(p) | E::PolyDim(p) | E::HausdorffVol(p) => poly_uses(p, target),
+        E::CosetLit { .. }
+        | E::CosetOrder(_)
+        | E::CosetZero(_)
+        | E::IntLit(_)
         | E::FloatLit(_)
         | E::ComplexLit(_)
         | E::BoolLit(_)
         | E::ParamRef(_)
-        | E::Card(_)
-        | E::Vol(_)
-        | E::PolyDim(_)
-        | E::HausdorffVol(_)
         | E::LatticeDet(_) => false,
     }
 }
@@ -80,12 +176,15 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
 pub fn domain_lattice(program: &Program, dom: &DomExpr) -> LatticeId {
     match dom {
         DomExpr::Ref { id, .. } => program.dom(*id).lattice,
-        DomExpr::PolyAtLattice { lattice, .. }
+        DomExpr::Sublattice { sublattice, .. } => *sublattice,
+        DomExpr::Presburger { lattice, .. }
+        | DomExpr::PolyAtLattice { lattice, .. }
         | DomExpr::Empty(lattice)
         | DomExpr::Universe(lattice) => *lattice,
         DomExpr::Intersect(d, _)
         | DomExpr::Union(d, _)
         | DomExpr::Subtract(d, _)
+        | DomExpr::ShiftCoset { dom: d, .. }
         | DomExpr::Translate { dom: d, .. } => domain_lattice(program, d),
     }
 }
@@ -109,6 +208,7 @@ fn poly_space(program: &Program, poly: &PolyExpr) -> SpaceId {
         | P::ConvexHull(x)
         | P::Polar(x)
         | P::Complement(x)
+        | P::ShiftCoset { poly: x, .. }
         | P::Translate { poly: x, .. }
         | P::Scale { poly: x, .. }
         | P::DilateParam { poly: x, .. }
@@ -185,6 +285,7 @@ impl Normalizer<'_> {
             | E::LatticeDet(_)
             | E::Binary(B::Dot, ..) => Ty::Float,
             E::ComplexLit(_)
+            | E::CosetCharacter { .. }
             | E::FourierEval { .. }
             | E::HausdorffFourierEval { .. }
             | E::BandlimitedEval { .. }
@@ -209,8 +310,45 @@ impl Normalizer<'_> {
                 space: *space,
                 dim: elements.len(),
             },
+            E::CosetOrder(_) => Ty::Int,
+            E::CosetLit { coset, .. } | E::CosetZero(coset) | E::CosetProject { coset, .. } => {
+                Ty::Coset(*coset)
+            }
+            E::CosetToVecR(x) => {
+                let Ty::Coset(cid) = ty(x)? else {
+                    return Err("expected coset".into());
+                };
+                let l = self.program.lattice(self.program.coset(cid).superlattice);
+                Ty::VecR {
+                    space: l.space,
+                    dim: l.lattice.dim(),
+                }
+            }
+            E::CosetIndex { table, .. } => {
+                let Ty::CosetTable { elem, .. } = ty(table)? else {
+                    return Err("expected coset table".into());
+                };
+                *elem
+            }
+            E::CosetFor { var, coset, body }
+            | E::CosetRuntimeSum { var, coset, body }
+            | E::CosetStaticSum { var, coset, body } => {
+                let mut local = vars.clone();
+                local.insert(var.clone(), Ty::Coset(*coset));
+                let elem = self.ty(body, &local)?;
+                if matches!(e.kind, E::CosetFor { .. }) {
+                    Ty::CosetTable {
+                        coset: *coset,
+                        elem: Box::new(elem),
+                    }
+                } else {
+                    elem
+                }
+            }
             E::IndexToVecR(v) => {
-                let id = if v == self.var {
+                let id = if let Some(Ty::Coset(cid)) = vars.get(v) {
+                    self.program.coset(*cid).superlattice
+                } else if v == self.var {
                     self.lattice
                 } else if let Some(Ty::Index(dom)) = vars.get(v) {
                     domain_lattice(self.program, dom)
@@ -838,5 +976,72 @@ mod tests {
                     .all(|term| contains_free_var(&term.coeff, name))
             );
         }
+    }
+
+    #[test]
+    fn hoists_outer_coset_lookup_and_character() {
+        let mut program = Program::new();
+        let space = program.add_space("R", AmbientSpace::euclidean(1));
+        let lattice =
+            program.add_lattice("Z", space, Lattice::standard(AmbientSpace::euclidean(1)));
+        let coset = program.add_coset("C", lattice, lattice);
+        let vars = HashMap::from([
+            (
+                "taps".into(),
+                Ty::CosetTable {
+                    coset,
+                    elem: Box::new(Ty::Complex),
+                },
+            ),
+            ("g".into(), Ty::Coset(coset)),
+            ("gamma".into(), Ty::Coset(coset)),
+        ]);
+        let lookup = Expr::new(E::CosetIndex {
+            table: Box::new(Expr::var("taps")),
+            index: Box::new(Expr::var("g")),
+        });
+        let character = Expr::new(E::CosetCharacter {
+            primal: Box::new(Expr::var("g")),
+            dual: Box::new(Expr::var("gamma")),
+            inverse: false,
+        });
+        let x = Expr::new(E::LatticeCoord {
+            var: "x".into(),
+            axis: 0,
+        });
+        let weight = Expr::unary(U::FloatToComplex, Expr::unary(U::IntToFloat, x));
+        let body = mul(mul(lookup.clone(), weight), character.clone());
+        let plan =
+            normalize_oscillatory(&program, "x", lattice, &body, Ty::Complex, &vars).unwrap();
+        assert_eq!(plan.hoisted.len(), 2);
+        for ((name, value, ty), expected) in plan.hoisted.iter().zip([lookup, character]) {
+            assert_eq!(value, &expected);
+            assert_eq!(ty, &Ty::Complex);
+            assert!(contains_free_var(&plan.terms[0].coeff, name));
+        }
+    }
+
+    #[test]
+    fn shifts_in_outer_domains_remain_free_under_shadowing() {
+        let dom = DomExpr::ShiftCoset {
+            dom: Box::new(DomExpr::PolyAtLattice {
+                poly: PolyExpr::ShiftCoset {
+                    poly: Box::new(PolyExpr::Empty(SpaceId(0))),
+                    var: "h".into(),
+                    sign: -1,
+                },
+                lattice: LatticeId(0),
+            }),
+            var: "g".into(),
+            sign: 1,
+        };
+        let sum = Expr::new(E::Sum {
+            var: "g".into(),
+            dom,
+            body: Box::new(Expr::int(1)),
+        });
+        assert!(contains_free_var(&sum, "g"));
+        assert!(contains_free_var(&sum, "h"));
+        assert!(!contains_free_var(&sum, "x"));
     }
 }
