@@ -2,9 +2,16 @@
 
 use std::fmt;
 
-use isl::{Aff, Context, LocalSpace, Map, MapSpace, MultiAff, Point, ScanError, Set, SetDim, Val};
+use isl::{
+    Aff, Context, LocalSpace, Map, MapSpace, MultiAff, Point, ScanError, Set, SetDim, SetSpace, Val,
+};
+use num_bigint::BigInt;
+use num_traits::One;
 
-use crate::{AmbientSpace, GeomError, GeomResult, Lattice, NncPoly, Rat, RatVec};
+use crate::{
+    AmbientSpace, ConstraintRel, GeomError, GeomResult, Lattice, NncPoly, PresburgerExpr as Expr,
+    PresburgerPred as Pred, Rat, RatMat, RatVec,
+};
 
 /// A concrete counterexample to a domain partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +67,219 @@ fn scan_error(err: ScanError) -> GeomError {
     }
 }
 
+fn linear_form(local: &LocalSpace, coeffs: impl IntoIterator<Item = BigInt>) -> GeomResult<Aff> {
+    let mut aff = Aff::zero_on_domain(local.clone());
+    for (i, n) in coeffs.into_iter().enumerate() {
+        let x = Aff::var_on_domain(local.clone(), SetDim::Set, i);
+        aff = aff.add(x.scale_val(Rat::from_int(n).to_isl_val(local.ctx())?));
+    }
+    Ok(aff)
+}
+
+struct Comprehension<'a> {
+    ctx: &'a Context,
+    space: SetSpace,
+    local: LocalSpace,
+    names: &'a [String],
+    basis: &'a RatMat,
+}
+
+impl Comprehension<'_> {
+    fn val(&self, n: &BigInt) -> GeomResult<Val> {
+        Rat::from_int(n.clone()).to_isl_val(self.ctx)
+    }
+
+    // ISL normalizes scaling by the gcd of the denominator and the complete
+    // coefficient row, including the constant and all lifted local divisions.
+    fn normalize(&self, aff: Aff, den: BigInt) -> GeomResult<(Aff, BigInt)> {
+        if den.is_one() {
+            return Ok((aff, den));
+        }
+        let rational = aff.scale_down_val(self.val(&den)?);
+        let divisor = rational
+            .denominator()
+            .ok_or_else(|| GeomError::InvalidInput("nonfinite expression".into()))?;
+        let reduced = Rat::from_isl_val(&divisor)
+            .ok_or_else(|| GeomError::InvalidInput("invalid denominator".into()))?;
+        Ok((rational.scale_val(divisor), reduced.num().clone()))
+    }
+
+    fn combine(&self, lhs: &Expr, rhs: &Expr, subtract: bool) -> GeomResult<(Aff, BigInt)> {
+        let (left, left_den) = self.expr(lhs)?;
+        let (right, right_den) = self.expr(rhs)?;
+        let left = left.scale_val(self.val(&right_den)?);
+        let right = right.scale_val(self.val(&left_den)?);
+        self.normalize(
+            if subtract {
+                left.sub(right)
+            } else {
+                left.add(right)
+            },
+            left_den * right_den,
+        )
+    }
+
+    fn expr(&self, expr: &Expr) -> GeomResult<(Aff, BigInt)> {
+        match expr {
+            Expr::Const(r) => Ok((
+                Aff::val_on_domain(self.local.clone(), self.val(r.num())?),
+                r.den().clone(),
+            )),
+            Expr::Coord(i) => {
+                if *i >= self.basis.rows() {
+                    return Err(GeomError::DimensionMismatch {
+                        expected: self.basis.rows(),
+                        actual: i.saturating_add(1),
+                    });
+                }
+                let (row, den) = self.basis.row(*i).clear_denominators();
+                Ok((linear_form(&self.local, row)?, den))
+            }
+            Expr::Param(name) => {
+                let index = self.names.iter().position(|n| n == name).ok_or_else(|| {
+                    GeomError::InvalidInput(format!("unknown parameter `{name}`"))
+                })?;
+                Ok((
+                    Aff::var_on_domain(self.local.clone(), SetDim::Param, index),
+                    BigInt::one(),
+                ))
+            }
+            Expr::Neg(e) => {
+                let (a, d) = self.expr(e)?;
+                Ok((a.neg(), d))
+            }
+            Expr::Add(a, b) | Expr::Sub(a, b) => self.combine(a, b, matches!(expr, Expr::Sub(..))),
+            Expr::Scale(r, e) => {
+                let (a, d) = self.expr(e)?;
+                self.normalize(a.scale_val(self.val(r.num())?), d * r.den())
+            }
+            Expr::Div(e, m) | Expr::Mod(e, m) => {
+                if *m == 0 {
+                    return Err(GeomError::InvalidInput(
+                        "division or modulo by zero in Presburger expression".into(),
+                    ));
+                }
+                let (aff, den) = self.expr(e)?;
+                if !den.is_one() {
+                    return Err(GeomError::InvalidInput(
+                        concat!(
+                            "integer division or modulo in domain comprehension requires ",
+                            "an integer-valued expression on the target lattice; ",
+                            "scale fractional coordinates first"
+                        )
+                        .into(),
+                    ));
+                }
+                let magnitude = Rat::from_int(i128::from(*m).abs()).to_isl_val(self.ctx)?;
+                let quotient = aff.clone().scale_down_val(magnitude).floor();
+                let quotient = if *m > 0 { quotient } else { quotient.neg() };
+                Ok((
+                    if matches!(expr, Expr::Div(..)) {
+                        quotient
+                    } else {
+                        aff.sub(quotient.scale_val(self.ctx.val(*m)))
+                    },
+                    den,
+                ))
+            }
+        }
+    }
+
+    fn compare(mut diff: Aff, rel: ConstraintRel) -> GeomResult<Set> {
+        use ConstraintRel::{Eq, Gt, Le, Lt};
+        if rel == Eq {
+            return Ok(Set::from_basic_set(diff.zero_basic_set()?));
+        }
+        if matches!(rel, Le | Lt) {
+            diff = diff.neg();
+        }
+        if matches!(rel, Lt | Gt) {
+            diff = diff.add_constant_val(-1);
+        }
+        Ok(Set::from_basic_set(diff.nonneg_basic_set()?))
+    }
+
+    fn pred(&self, pred: &Pred) -> GeomResult<Set> {
+        Ok(match pred {
+            Pred::True => Set::universe(self.space.clone()),
+            Pred::False => Set::empty(self.space.clone()),
+            Pred::Compare { lhs, rel, rhs } => {
+                Self::compare(self.combine(lhs, rhs, true)?.0, *rel)?
+            }
+            Pred::NotEqual(a, b) => {
+                let (diff, _) = self.combine(a, b, true)?;
+                Self::compare(diff.clone(), ConstraintRel::Lt)?
+                    .union(Self::compare(diff, ConstraintRel::Gt)?)?
+            }
+            Pred::And(a, b) => self.pred(a)?.intersect(self.pred(b)?)?,
+            Pred::Or(a, b) => self.pred(a)?.union(self.pred(b)?)?,
+            Pred::Not(a) => Set::universe(self.space.clone()).subtract(&self.pred(a)?)?,
+        })
+    }
+}
+
 impl Dom {
+    /// Interpret coordinate expressions in ambient space.
+    pub fn from_presburger(
+        ctx: &Context,
+        lattice: Lattice,
+        param_names: Vec<String>,
+        pred: &Pred,
+    ) -> GeomResult<Self> {
+        let mut space = ctx.set_space(param_names.len(), lattice.dim());
+        for (i, name) in param_names.iter().enumerate() {
+            if name.is_empty() || param_names[..i].contains(name) {
+                return Err(GeomError::InvalidInput(
+                    "parameter names must be nonempty and unique".into(),
+                ));
+            }
+            space = space.set_dim_name(SetDim::Param, i, name.as_str());
+        }
+        let coords = Comprehension {
+            ctx,
+            local: LocalSpace::from(space.clone().into_space()),
+            space,
+            names: &param_names,
+            basis: lattice.basis(),
+        }
+        .pred(pred)?;
+        Self::from_lattice_coords(lattice, param_names, coords)
+    }
+
+    fn pullback(&self, lattice: &Lattice, inclusion: &RatMat, offset: &[i64]) -> GeomResult<Self> {
+        let space = self.coords.set_space();
+        let local = LocalSpace::from(space.clone().into_space());
+        let affs = offset
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let row = inclusion.row(i);
+                let coeffs = row.as_slice().iter().map(|x| x.num().clone());
+                Ok(linear_form(&local, coeffs)?.add_constant(self.ctx().val(c)))
+            })
+            .collect::<GeomResult<Vec<_>>>()?;
+        let ma = MultiAff::new(MapSpace::from_set(space), affs);
+        let coords = self.coords.clone().preimage_multi_aff(ma)?;
+        Self::from_lattice_coords(lattice.clone(), self.param_names.clone(), coords)
+    }
+
+    pub fn restrict_to_sublattice(&self, sublattice: &Lattice) -> GeomResult<Self> {
+        if !sublattice.is_sublattice_of(&self.lattice)? {
+            return Err(GeomError::IncommensurateLattices);
+        }
+        let inclusion = self.lattice.basis_inv().mul_mat(sublattice.basis())?;
+        self.pullback(sublattice, &inclusion, &vec![0; self.dim()])
+    }
+
+    /// Return coarse coordinates after subtracting the ranked representative.
+    pub fn coset_slice(&self, group: &crate::CosetGroup, rank: usize) -> GeomResult<Self> {
+        if group.superlattice() != &self.lattice {
+            return Err(GeomError::SpaceMismatch);
+        }
+        let c = group.coords_of_rank(rank)?;
+        self.pullback(group.sublattice(), &group.inclusion_matrix()?, &c)
+    }
+
     pub fn from_poly_at_lattice(poly: &NncPoly, lattice: &Lattice) -> GeomResult<Self> {
         if poly.space() != lattice.space() {
             return Err(GeomError::SpaceMismatch);

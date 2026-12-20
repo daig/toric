@@ -17,7 +17,182 @@ pub struct CosetGroup {
     hnf: RatMat,
 }
 
+fn coordinate(n: &BigInt) -> GeomResult<i64> {
+    n.to_i64()
+        .ok_or_else(|| GeomError::InvalidInput("coordinate outside i64 range".into()))
+}
+
+fn integer_coords(v: &RatVec) -> GeomResult<Vec<i64>> {
+    v.as_slice().iter().map(|x| coordinate(x.num())).collect()
+}
+
 impl CosetGroup {
+    #[allow(clippy::needless_pass_by_value)] // Owned public constructor.
+    pub fn new(superlattice: Lattice, sublattice: Lattice) -> GeomResult<Self> {
+        sublattice.cosets_in(&superlattice)
+    }
+
+    pub fn hnf(&self) -> &RatMat {
+        &self.hnf
+    }
+
+    pub fn radices(&self) -> GeomResult<Vec<i64>> {
+        (0..self.hnf.rows())
+            .map(|i| coordinate(self.hnf.get(i, i).num()))
+            .collect()
+    }
+
+    pub fn dual(&self) -> GeomResult<Self> {
+        self.superlattice
+            .dual()?
+            .cosets_in(&self.sublattice.dual()?)
+    }
+
+    pub fn inclusion_matrix(&self) -> GeomResult<RatMat> {
+        self.superlattice.basis_inv.mul_mat(&self.sublattice.basis)
+    }
+
+    /// Convert the quotient in k = H q + c to coarse basis coordinates.
+    pub fn quotient_to_sublattice_matrix(&self) -> GeomResult<RatMat> {
+        self.sublattice
+            .basis_inv
+            .mul_mat(&self.superlattice.basis)?
+            .mul_mat(&self.hnf)
+    }
+
+    pub fn rep_dom(&self, ctx: &isl::Context) -> GeomResult<crate::Dom> {
+        let space = ctx.set_space(0, self.hnf.rows());
+        let local = isl::LocalSpace::from(space.clone().into_space());
+        let mut set = isl::Set::universe(space);
+        for i in 0..self.hnf.rows() {
+            let x = isl::Aff::var_on_domain(local.clone(), SetDim::Set, i);
+            let upper = x
+                .clone()
+                .neg()
+                .add_constant((self.hnf.get(i, i) - &Rat::one()).to_isl_val(ctx)?);
+            for bound in [x, upper] {
+                set = set.intersect(isl::Set::from_basic_set(bound.nonneg_basic_set()?))?;
+            }
+        }
+        crate::Dom::from_lattice_coords(self.superlattice.clone(), vec![], set)
+    }
+
+    pub fn zero_coords(&self) -> Vec<i64> {
+        vec![0; self.superlattice.dim()]
+    }
+
+    fn check_dim(&self, actual: usize) -> GeomResult<()> {
+        let expected = self.superlattice.dim();
+        if actual != expected {
+            return Err(GeomError::DimensionMismatch { expected, actual });
+        }
+        Ok(())
+    }
+
+    fn remainder(&self, k: RatVec) -> GeomResult<Vec<i64>> {
+        integer_coords(&self.divide(k)?.0)
+    }
+
+    pub fn reduce_coords(&self, k: &[i64]) -> GeomResult<Vec<i64>> {
+        self.remainder(RatVec::from_ints(k))
+    }
+
+    /// The first coordinate varies fastest.
+    pub fn rank_of_coords(&self, c: &[i64]) -> GeomResult<usize> {
+        self.check_dim(c.len())?;
+        let mut rank = BigInt::from(0);
+        for (&digit, base) in c.iter().zip(self.radices()?).rev() {
+            if !(0..base).contains(&digit) {
+                return Err(GeomError::InvalidInput(
+                    "noncanonical coset coordinates".into(),
+                ));
+            }
+            rank = rank * base + digit;
+        }
+        rank.to_usize()
+            .ok_or_else(|| GeomError::InvalidInput("rank exceeds usize".into()))
+    }
+
+    pub fn coords_of_rank(&self, rank: usize) -> GeomResult<Vec<i64>> {
+        let mut index = BigInt::from(rank);
+        if index >= self.order {
+            return Err(GeomError::InvalidInput("rank out of bounds".into()));
+        }
+        self.radices()?
+            .into_iter()
+            .map(|base| {
+                let (q, r) = index.div_rem(&BigInt::from(base));
+                index = q;
+                coordinate(&r)
+            })
+            .collect()
+    }
+
+    /// Return rank, canonical remainder and coordinates in the coarse basis.
+    pub fn decompose_coords(&self, k: &[i64]) -> GeomResult<(usize, Vec<i64>, Vec<i64>)> {
+        let (r, q) = self.divide(RatVec::from_ints(k))?;
+        let c = integer_coords(&r)?;
+        let coarse = self.quotient_to_sublattice_matrix()?.mul_vec(&q)?;
+        Ok((self.rank_of_coords(&c)?, c, integer_coords(&coarse)?))
+    }
+
+    pub fn add_coords(&self, a: &[i64], b: &[i64]) -> GeomResult<Vec<i64>> {
+        self.remainder(RatVec::from_ints(a).add(&RatVec::from_ints(b))?)
+    }
+
+    pub fn sub_coords(&self, a: &[i64], b: &[i64]) -> GeomResult<Vec<i64>> {
+        self.remainder(RatVec::from_ints(a).sub(&RatVec::from_ints(b))?)
+    }
+
+    pub fn neg_coords(&self, a: &[i64]) -> GeomResult<Vec<i64>> {
+        self.remainder(RatVec::from_ints(a).scale(&Rat::from(-1)))
+    }
+
+    pub fn project_from_lattice(&self, src: &Lattice, k_src: &[i64]) -> GeomResult<Vec<i64>> {
+        if !src.is_sublattice_of(&self.superlattice)? {
+            return Err(GeomError::IncommensurateLattices);
+        }
+        self.check_dim(k_src.len())?;
+        let inclusion = self.superlattice.basis_inv.mul_mat(&src.basis)?;
+        self.remainder(inclusion.mul_vec(&RatVec::from_ints(k_src))?)
+    }
+
+    /// Evaluate the negative-phase character, conjugating it when inverse is set.
+    pub fn character(
+        &self,
+        c: &[i64],
+        dual_group: &Self,
+        dual_c: &[i64],
+        inverse: bool,
+    ) -> GeomResult<crate::Complex> {
+        use crate::Complex;
+        if dual_group != &self.dual()? {
+            return Err(GeomError::InvalidInput(
+                "mismatched primal and dual coset groups".into(),
+            ));
+        }
+        let g = self
+            .superlattice
+            .to_ambient_coords(&RatVec::from_ints(&self.reduce_coords(c)?))?;
+        let gamma = dual_group
+            .superlattice
+            .to_ambient_coords(&RatVec::from_ints(&dual_group.reduce_coords(dual_c)?))?;
+        let theta = g.dot(&self.superlattice.space.gram().mul_vec(&gamma)?)?;
+        let frac = &theta - &Rat::from_int(theta.floor());
+        let sign = if inverse { 1.0 } else { -1.0 };
+        Ok(if frac.is_zero() {
+            Complex::ONE
+        } else if frac == Rat::new(1, 2) {
+            Complex::from_real(-1.0)
+        } else if frac == Rat::new(1, 4) {
+            Complex::new(0.0, sign)
+        } else if frac == Rat::new(3, 4) {
+            Complex::new(0.0, -sign)
+        } else {
+            Complex::exp_i(sign * std::f64::consts::TAU * frac.to_f64())
+        })
+    }
+
     pub fn superlattice(&self) -> &Lattice {
         &self.superlattice
     }
@@ -60,18 +235,25 @@ impl CosetGroup {
     }
 
     pub fn canonical_rep(&self, point: &RatVec) -> GeomResult<RatVec> {
-        let mut coords = self.superlattice.to_lattice_coords(point)?;
+        let coords = self.superlattice.to_lattice_coords(point)?;
         if !coords.is_integer() {
             return Err(GeomError::InvalidInput(
                 "point is outside superlattice".into(),
             ));
         }
+        self.superlattice.to_ambient_coords(&self.divide(coords)?.0)
+    }
+
+    fn divide(&self, mut coords: RatVec) -> GeomResult<(RatVec, RatVec)> {
+        self.check_dim(coords.len())?;
+        let mut quotient = Vec::with_capacity(coords.len());
         // Column HNF is lower triangular, so earlier coordinates stay reduced.
         for i in 0..coords.len() {
             let q = Rat::from_int((&coords[i] / self.hnf.get(i, i)).floor());
             coords = coords.sub(&self.hnf.col(i).scale(&q))?;
+            quotient.push(q);
         }
-        self.superlattice.to_ambient_coords(&coords)
+        Ok((coords, RatVec::new(quotient)))
     }
 }
 
@@ -84,6 +266,30 @@ pub struct Lattice {
 }
 
 impl Lattice {
+    pub fn has_off_diagonal_basis(&self) -> bool {
+        (0..self.dim()).any(|i| (0..self.dim()).any(|j| i != j && !self.basis.get(i, j).is_zero()))
+    }
+
+    /// Intersect with the ambient integer lattice independently of the metric.
+    pub fn maximal_integer_sublattice(&self) -> GeomResult<Self> {
+        let d = self.dim();
+        if d == 0 {
+            return Ok(self.clone());
+        }
+        // The coordinate dual of the intersection is the sum of the coordinate duals.
+        let mut generators = RatMat::zeros(d, 2 * d);
+        for i in 0..d {
+            for j in 0..d {
+                generators.set(i, j, self.basis_inv.get(j, i).clone());
+            }
+            generators.set(i, d + i, Rat::one());
+        }
+        let (matrix, denom) = generators.to_isl_int_mat(&isl::Context::new())?;
+        let (hermite, _, _) = matrix.left_hermite(false);
+        let w = RatMat::from_isl_int_mat(&hermite.drop_cols(d..), &denom)?;
+        Self::from_cols(self.space.clone(), w.inv()?.transpose())
+    }
+
     /// The closed Voronoi cell of this lattice.
     pub fn voronoi_cell(&self, ctx: &isl::Context) -> GeomResult<crate::NncPoly> {
         crate::NncPoly::from_halfspaces(ctx, self.space().clone(), &self.voronoi_halfspaces()?)
