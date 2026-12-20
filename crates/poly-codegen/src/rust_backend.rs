@@ -475,61 +475,6 @@ impl Compiler<'_> {
         }
         Ok(())
     }
-    fn kernel(&mut self, expr: &PolyExpr, inverse: bool) -> CodegenResult<String> {
-        let empty = self.ctx.read_set("{ [] }")?;
-        let poly = match resolve_poly_expr(self.ctx, self.program, expr, &[], &empty) {
-            Ok(poly) => poly,
-            Err(original) => {
-                let point = self.context.sample_point()?.ok_or(original.clone())?;
-                let mut fixed = self.context.clone();
-                let mut closure = self.poly(expr)?.closure_rational_set()?;
-                for i in 0..self.names.len() {
-                    let value = point.coordinate(isl::SetDim::Param, i);
-                    fixed = fixed.fix_val(isl::SetDim::Param, i, value.clone())?;
-                    closure = closure.fix_val(isl::SetDim::Param, i, value)?;
-                }
-                if !self.context.is_subset(&fixed)? {
-                    return Err(original.into());
-                }
-                let poly = self.poly(expr)?;
-                let closure = closure.project_out(isl::SetDim::Param, 0, self.names.len())?;
-                let mut concrete = poly_geom::NncPoly::empty(self.ctx, poly.space().clone());
-                for piece in closure.basic_sets() {
-                    let halfspaces = piece
-                        .constraints()
-                        .iter()
-                        .map(|c| {
-                            let coeffs = (0..poly.dim())
-                                .map(|i| {
-                                    poly_geom::Rat::from_isl_val(
-                                        &c.coefficient(isl::LocalSpaceDim::Set, i),
-                                    )
-                                    .expect("finite coefficient")
-                                })
-                                .collect();
-                            poly_geom::HalfSpace::new(
-                                poly_geom::RatVec::new(coeffs),
-                                if c.is_equality() {
-                                    poly_geom::ConstraintRel::Eq
-                                } else {
-                                    poly_geom::ConstraintRel::Ge
-                                },
-                                -poly_geom::Rat::from_isl_val(&c.constant())
-                                    .expect("finite constant"),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    concrete = concrete.union(&poly_geom::NncPoly::from_halfspaces(
-                        self.ctx,
-                        poly.space().clone(),
-                        &halfspaces,
-                    )?)?;
-                }
-                concrete
-            }
-        };
-        Ok(self.register_kernel(&PolyFourier::compile(&poly)?, inverse))
-    }
     fn register_kernel(&mut self, kernel: &PolyFourier, inverse: bool) -> String {
         let mut name = format!("__poly_kernel_{}", self.helpers.len());
         while self.program.function(&name).is_some() {
@@ -1012,6 +957,7 @@ impl Compiler<'_> {
                     UnaryOp::Re => (format!("({v}).re"), Ty::Float),
                     UnaryOp::Im => (format!("({v}).im"), Ty::Float),
                     UnaryOp::Norm => match t {
+                        Ty::Bandlimited { .. } => (format!("({v}).norm_l2()"), Ty::Float),
                         Ty::VecR { space, .. } => (
                             format!(
                                 "{{ let v = {v}; __poly_rt::dot(&v, &{}).max(0.0).sqrt() }}",
@@ -1135,14 +1081,31 @@ impl Compiler<'_> {
                 let (body, ty) = self.expr(body, &inner)?;
                 (format!("{{ let v_{name} = {value}; {body} }}"), ty)
             }
+            LetParam { name, value, body } => {
+                let (value, _) = self.expr(value, env)?;
+                let context = poly_typeck::extend_param_context(&self.context, name)?;
+                self.names.push(name.clone());
+                let mut inner = env.clone();
+                inner.remove(name);
+                let result = self.in_context(context, body, &inner);
+                self.names.pop();
+                let (body, ty) = result?;
+                (format!("{{ let p_{name}: i64 = {value}; {body} }}"), ty)
+            }
             If {
                 cond,
                 then_br,
                 else_br,
             } => {
                 let (c, _) = self.expr(cond, env)?;
-                let (a, t) = self.expr(then_br, env)?;
-                let (b, _) = self.expr(else_br, env)?;
+                let (yes, no) = poly_typeck::refine_param_condition(
+                    self.ctx,
+                    &self.names,
+                    &self.context,
+                    cond,
+                )?;
+                let (a, t) = self.in_context(yes, then_br, env)?;
+                let (b, _) = self.in_context(no, else_br, env)?;
                 (format!("if {c} {{ {a} }} else {{ {b} }}"), t)
             }
             Tuple(items) => {
@@ -1258,6 +1221,17 @@ impl Compiler<'_> {
                 Ty::Int,
             ),
             Vol(poly) => (self.volume(poly)?, Ty::Float),
+            LatticeInvariant { op, lattice } => {
+                use poly_ir::LatticeInvariantOp as Op;
+                let lat = &self.program.lattice(*lattice).lattice;
+                match op {
+                    Op::MinNormSq => (float(lat.shortest_norm_sq()?.to_f64()), Ty::Float),
+                    Op::Lambda1 => (float(lat.lambda1()?), Ty::Float),
+                    Op::PackingRadius => (float(lat.packing_radius()?), Ty::Float),
+                    Op::KissingNumber => (format!("{}i64", lat.kissing_number()?), Ty::Int),
+                    Op::PackingDensity => (float(lat.packing_density()?), Ty::Float),
+                }
+            }
             LatticeDet(l) => (
                 float(self.program.lattice(*l).lattice.det_f64()?),
                 Ty::Float,
@@ -1290,7 +1264,7 @@ impl Compiler<'_> {
                 samples,
             } => {
                 let (v, _) = self.expr(samples, env)?;
-                self.field(poly, *lattice, window, &v)?
+                self.field(poly, *lattice, window, &v, env)?
             }
             BandlimitedEval { field, point } => {
                 let (f, _) = self.expr(field, env)?;
@@ -1314,6 +1288,149 @@ impl Compiler<'_> {
                         },
                         elem: Box::new(Ty::Complex),
                         layout: LayoutHint::Affine,
+                    },
+                )
+            }
+            BandlimitedScale { scalar, field } => {
+                let (c, _) = self.expr(scalar, env)?;
+                let (f, ty) = self.expr(field, env)?;
+                (
+                    format!(
+                        "{{ let c={c}; let mut f={f}; for buf in &mut f.samples.buffers {{ for v in buf {{ *v = c * *v; }} }} f }}"
+                    ),
+                    ty,
+                )
+            }
+            BandlimitedAdd { lhs, rhs, .. } | BandlimitedInner { lhs, rhs } => {
+                let (a, ta) = self.expr(lhs, env)?;
+                let (b, tb) = self.expr(rhs, env)?;
+                let (
+                    Ty::Bandlimited {
+                        poly: p,
+                        lattice,
+                        window: w,
+                    },
+                    Ty::Bandlimited {
+                        poly: q, window: z, ..
+                    },
+                ) = (ta, tb)
+                else {
+                    return Err(unsupported("field pair"));
+                };
+                let window = if w == z {
+                    w
+                } else {
+                    PolyExpr::Intersect(Box::new(w), Box::new(z))
+                };
+                let dom = self.dom(&DomExpr::PolyAtLattice {
+                    poly: window.clone(),
+                    lattice,
+                })?;
+                // Equivalent lattices share canonical basis coordinates.
+                if let BandlimitedAdd { subtract, .. } = &expr.kind {
+                    let poly = if p == q {
+                        p
+                    } else {
+                        PolyExpr::Union(Box::new(p), Box::new(q))
+                    };
+                    let init = self.table_init(&dom, &LayoutHint::Affine, &Ty::Complex)?;
+                    let op = if *subtract { "-" } else { "+" };
+                    let loops = self.loops(
+                        &dom,
+                        None,
+                        None,
+                        &format!(
+                            "samples.set(&k, *lhs.samples.get(&k) {op} *rhs.samples.get(&k));"
+                        ),
+                    )?;
+                    let (field, ty) = self.field(&poly, lattice, &window, "samples", env)?;
+                    (
+                        format!(
+                            "{{ let lhs={a}; let rhs={b}; let mut samples={init}; {loops} {field} }}"
+                        ),
+                        ty,
+                    )
+                } else {
+                    let loops = self.loops(
+                        &dom,
+                        None,
+                        None,
+                        "total = total + *lhs.samples.get(&k) * (*rhs.samples.get(&k)).conj();",
+                    )?;
+                    let det = float(dom.lattice().det_f64()?);
+                    (
+                        format!(
+                            "{{ let lhs={a}; let rhs={b}; let mut total=Complex::ZERO; {loops} total * {det} }}"
+                        ),
+                        Ty::Complex,
+                    )
+                }
+            }
+            BandlimitedResample { field, out_lattice } => {
+                let (f, ty) = self.expr(field, env)?;
+                let Ty::Bandlimited { poly, window, .. } = ty else {
+                    return Err(unsupported("field resampling"));
+                };
+                let dom = self.dom(&DomExpr::PolyAtLattice {
+                    poly: window.clone(),
+                    lattice: *out_lattice,
+                })?;
+                let init = self.table_init(&dom, &LayoutHint::Affine, &Ty::Complex)?;
+                let x = matrix_vector(dom.lattice().basis(), "k");
+                let loops = self.loops(
+                    &dom,
+                    None,
+                    None,
+                    &format!("let x = {x}; samples.set(&k, src.eval(&x));"),
+                )?;
+                let (field, ty) = self.field(&poly, *out_lattice, &window, "samples", env)?;
+                (
+                    format!("{{ let src={f}; let mut samples={init}; {loops} {field} }}"),
+                    ty,
+                )
+            }
+            BandlimitedModulate { field, shift } => {
+                let (f, ty) = self.expr(field, env)?;
+                let Ty::Bandlimited {
+                    poly,
+                    lattice,
+                    window,
+                } = ty
+                else {
+                    return Err(unsupported("field modulation"));
+                };
+                let dom = self.dom(&DomExpr::PolyAtLattice {
+                    poly: window.clone(),
+                    lattice,
+                })?;
+                let gram = self
+                    .program
+                    .space(self.program.lattice(lattice).space)
+                    .space
+                    .gram();
+                let covec = gram.mul_vec(shift)?.to_f64_vec();
+                let x = matrix_vector(dom.lattice().basis(), "k");
+                let body = format!(
+                    "let x = {x};
+                     let angle = std::f64::consts::TAU * __poly_rt::dot(&x, &phase);
+                     let value = *f.samples.get(&k) * Complex::exp_i(angle);
+                     f.samples.set(&k, value);"
+                );
+                let loops = self.loops(&dom, None, None, &body)?;
+                (
+                    format!(
+                        "{{ let mut f={f}; let phase = vec!{covec:?}; {loops}
+                    if f.phase_covector.is_empty() {{ f.phase_covector = phase; }} else {{
+                        for (a,b) in f.phase_covector.iter_mut().zip(phase) {{ *a += b; }}
+                    }} f }}"
+                    ),
+                    Ty::Bandlimited {
+                        poly: PolyExpr::Translate {
+                            poly: Box::new(poly),
+                            shift: shift.clone(),
+                        },
+                        lattice,
+                        window,
                     },
                 )
             }
@@ -1350,7 +1467,7 @@ impl Compiler<'_> {
                     None,
                     &format!("let x = {x}; samples.set(&k,lhs.eval(&x)*rhs.eval(&x));"),
                 )?;
-                let (field, ty) = self.field(&poly, *out_lattice, &window, "samples")?;
+                let (field, ty) = self.field(&poly, *out_lattice, &window, "samples", env)?;
                 (
                     format!(
                         "{{ let lhs={a}; let rhs={b}; let mut samples={init}; {loops} {field} }}"
@@ -1360,22 +1477,59 @@ impl Compiler<'_> {
             }
         })
     }
+    fn in_context(&mut self, context: isl::Set, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        let saved = std::mem::replace(&mut self.context, context);
+        let result = self.expr(expr, env);
+        self.context = saved;
+        result
+    }
+
     fn field(
         &mut self,
         poly: &PolyExpr,
         lattice: LatticeId,
         window: &PolyExpr,
         samples: &str,
+        env: &Env,
     ) -> CodegenResult<Binding> {
         let dom = self.dom(&DomExpr::PolyAtLattice {
             poly: window.clone(),
             lattice,
         })?;
-        let kernel = self.kernel(poly, true)?;
+        let sim = poly_typeck::resolve_similarity_expr(
+            self.ctx,
+            self.program,
+            poly,
+            &self.names,
+            &self.context,
+            "Bandlimited",
+        )?;
+        let kernel = self.register_kernel(&PolyFourier::compile(&sim.base)?, true);
+        let (scale, _) = self.expr(&sim.signed_scale, env)?;
+        let d = sim.base.dim();
+        let jacobian = if d == 0 {
+            "1.0f64".into()
+        } else {
+            let (abs, _) = self.expr(&sim.abs_scale, env)?;
+            format!("({abs}).powi({d}i32)")
+        };
+        let phase = if let Some(shift) = &sim.shift {
+            let coords = shift
+                .iter()
+                .map(|e| self.expr(e, env).map(|v| v.0))
+                .collect::<CodegenResult<Vec<_>>>()?;
+            let covec = matrix_vector(sim.base.space().gram(), "shift");
+            format!(
+                "{{ let shift = [{}]; ({covec}).to_vec() }}",
+                coords.join(", ")
+            )
+        } else {
+            "Vec::new()".into()
+        };
         let x = matrix_vector(dom.lattice().basis(), "k");
         Ok((
             format!(
-                "Bandlimited {{ samples: {samples}, ambient: |k| ({x}).to_vec(), lattice: {}, lattice_det: {}, kernel: {kernel} }}",
+                "Bandlimited {{ samples: {samples}, ambient: |k| ({x}).to_vec(), lattice: {}, lattice_det: {}, kernel: {kernel}, kernel_scale: {scale}, kernel_jacobian: {jacobian}, phase_covector: {phase} }}",
                 lattice.0,
                 float(dom.lattice().det_f64()?)
             ),

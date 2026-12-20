@@ -1289,6 +1289,21 @@ fn permutohedron_measures_and_transforms() {
         space,
         vertices: vec![RatVec::from_ints(&[1, 2, 3])],
     };
+    function(
+        &mut p,
+        "scaled_perm",
+        vec![ParamDecl::new("t")],
+        vec![ArgDecl::new("xi", Ty::VecR { space, dim: 3 })],
+        Ty::Complex,
+        Expr::new(ExprKind::HausdorffFourierEval {
+            poly: PolyExpr::DilateParam {
+                poly: Box::new(perm.clone()),
+                param: "t".into(),
+            },
+            arg: Box::new(Expr::var("xi")),
+            inverse: false,
+        }),
+    );
     let mut transforms = vec![];
     for poly in [perm, boundary, point] {
         for inverse in [false, true] {
@@ -1341,6 +1356,7 @@ fn permutohedron_measures_and_transforms() {
         [0.19, -0.41, 0.73],
     ] {
         compare_at(&mut driver, &mut evaluator, "transforms", space, &xi);
+        compare_scaled(&mut driver, &mut evaluator, "scaled_perm", space, &xi);
     }
     execute(&ctx, &p, &driver);
 }
@@ -1995,5 +2011,314 @@ fn coset_arithmetic_and_vector_sum() {
     assert_eq!(result[0], Value::Bool(true));
     let mut driver = "let (ok,offsets)=laws();assert!(ok);".to_owned();
     compare_value(&mut driver, "offsets", &result[1]);
+    execute(&ctx, &p, &driver);
+}
+
+fn compare_scaled(
+    driver: &mut String,
+    evaluator: &mut Evaluator<'_>,
+    name: &str,
+    space: SpaceId,
+    xi: &[f64],
+) {
+    for t in [1, 2, 3] {
+        let expected = evaluator
+            .call(
+                name,
+                &[t],
+                &[Value::VecR {
+                    space,
+                    coords: xi.to_vec(),
+                }],
+            )
+            .unwrap();
+        writeln!(driver, "let result = {name}({t},{xi:?});").unwrap();
+        compare_value(driver, "result", &expected);
+    }
+}
+
+#[test]
+fn translated_transforms() {
+    let (mut p, space, _) = setup(2);
+    let base = PolyExpr::Vertices {
+        space,
+        vertices: vec![
+            RatVec::zeros(2),
+            RatVec::from_ints(&[1, 0]),
+            RatVec::from_ints(&[0, 1]),
+        ],
+    };
+    let forward = PolyExpr::DilateParam {
+        poly: Box::new(base.clone()),
+        param: "t".into(),
+    };
+    let reflected = PolyExpr::Scale {
+        poly: Box::new(base),
+        factor: Rat::from_int(-1),
+    };
+    let transform = |poly, shift, inverse| {
+        Expr::new(ExprKind::FourierEval {
+            poly: PolyExpr::Translate {
+                poly: Box::new(poly),
+                shift,
+            },
+            arg: Box::new(Expr::var("xi")),
+            inverse,
+        })
+    };
+    function(
+        &mut p,
+        "translated",
+        vec![ParamDecl::new("t")],
+        vec![ArgDecl::new("xi", Ty::VecR { space, dim: 2 })],
+        Ty::Tuple(vec![Ty::Complex; 2]),
+        Expr::new(ExprKind::Tuple(vec![
+            transform(
+                forward,
+                RatVec::new(vec![Rat::one(), Rat::new(-1, 2)]),
+                false,
+            ),
+            transform(
+                reflected,
+                RatVec::new(vec![Rat::new(1, 4), Rat::new(3, 4)]),
+                true,
+            ),
+        ])),
+    );
+    let ctx = Context::new();
+    let mut evaluator = Evaluator::new(&ctx, &p);
+    let mut driver = String::new();
+    for xi in [[0., 0.], [0., 0.31], [0.25, 0.25], [0.19, -0.42]] {
+        compare_scaled(&mut driver, &mut evaluator, "translated", space, &xi);
+    }
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn dynamic_parameter_branches() {
+    let (mut p, space, lattice) = setup(1);
+    let dom = DomExpr::PolyAtLattice {
+        lattice,
+        poly: PolyExpr::DilateParam {
+            poly: Box::new(PolyExpr::BoxClosed {
+                space,
+                bounds: vec![(Rat::zero(), Rat::one())],
+            }),
+            param: "n".into(),
+        },
+    };
+    let sum = Expr::new(ExprKind::ClosedSum {
+        var: "i".into(),
+        dom,
+        body: Box::new(coord("i", 0)),
+    });
+    let branch = |op, a, b| {
+        Expr::new(ExprKind::If {
+            cond: Box::new(Expr::binary(
+                op,
+                Expr::new(ExprKind::ParamRef("n".into())),
+                Expr::int(2),
+            )),
+            then_br: Box::new(a),
+            else_br: Box::new(b),
+        })
+    };
+    function(
+        &mut p,
+        "dynamic",
+        vec![],
+        vec![ArgDecl::new("n", Ty::Int)],
+        Ty::Tuple(vec![Ty::Int; 2]),
+        Expr::new(ExprKind::LetParam {
+            name: "n".into(),
+            value: Box::new(Expr::binary(BinaryOp::Add, Expr::var("n"), Expr::int(1))),
+            body: Box::new(Expr::new(ExprKind::Tuple(vec![
+                branch(BinaryOp::Ge, sum.clone(), Expr::int(-1)),
+                branch(BinaryOp::Lt, Expr::int(-2), sum),
+            ]))),
+        }),
+    );
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    let mut driver = String::new();
+    for n in [-2, 0, 1, 4] {
+        let expected = eval.call("dynamic", &[], &[Value::Int(n)]).unwrap();
+        compare_value(&mut driver, &format!("dynamic({n})"), &expected);
+    }
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn lattice_metrics() {
+    use LatticeInvariantOp::{KissingNumber, Lambda1, MinNormSq, PackingDensity, PackingRadius};
+    let ctx = Context::new();
+    let mut p = Program::new();
+    let cases = [
+        ("a2", Lattice::hexagonal_a2()),
+        ("bcc", Lattice::bcc_3d()),
+        ("e8", Lattice::e8()),
+    ];
+    for (name, lat) in cases {
+        let space = p.add_space(format!("space_{name}"), lat.space().clone());
+        let lattice = p.add_lattice(format!("lat_{name}"), space, lat);
+        let ops = [
+            MinNormSq,
+            Lambda1,
+            PackingRadius,
+            KissingNumber,
+            PackingDensity,
+        ];
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            Ty::Tuple(vec![Ty::Float, Ty::Float, Ty::Float, Ty::Int, Ty::Float]),
+            Expr::new(ExprKind::Tuple(
+                ops.map(|op| Expr::new(ExprKind::LatticeInvariant { op, lattice }))
+                    .to_vec(),
+            )),
+        );
+    }
+    let mut eval = Evaluator::new(&ctx, &p);
+    let mut driver = String::new();
+    for name in ["a2", "bcc", "e8"] {
+        compare_value(
+            &mut driver,
+            &format!("{name}()"),
+            &eval.call(name, &[], &[]).unwrap(),
+        );
+    }
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn field_algebra() {
+    let (mut p, space, lattice) = setup(1);
+    let fine = p.add_lattice(
+        "Fine",
+        space,
+        p.lattice(lattice).lattice.scale(&Rat::new(1, 2)).unwrap(),
+    );
+    let base = PolyExpr::BoxClosed {
+        space,
+        bounds: vec![(Rat::new(-1, 4), Rat::new(1, 4))],
+    };
+    let make = |poly, lattice, radius: i64, value| {
+        let window = PolyExpr::BoxClosed {
+            space,
+            bounds: vec![(Rat::from_int(-radius), Rat::from_int(radius))],
+        };
+        let samples = Expr::new(ExprKind::TableFor {
+            var: "k".into(),
+            dom: DomExpr::PolyAtLattice {
+                poly: window.clone(),
+                lattice,
+            },
+            layout: LayoutHint::Affine,
+            body: Box::new(Expr::complex(value)),
+        });
+        Expr::new(ExprKind::BandlimitedMake {
+            poly,
+            lattice,
+            window,
+            samples: Box::new(samples),
+        })
+    };
+    let f = || Expr::var("f");
+    let g = || Expr::var("g");
+    let shift = RatVec::new(vec![Rat::new(1, 8)]);
+    let modulate = |field| {
+        Expr::new(ExprKind::BandlimitedModulate {
+            field: Box::new(field),
+            shift: shift.clone(),
+        })
+    };
+    let evaluate = |field| {
+        Expr::new(ExprKind::BandlimitedEval {
+            field: Box::new(field),
+            point: Box::new(Expr::var("x")),
+        })
+    };
+    let mut results = vec![
+        Expr::unary(UnaryOp::Neg, f()),
+        Expr::binary(BinaryOp::Mul, Expr::float(2.5), f()),
+        Expr::binary(BinaryOp::Div, f(), Expr::float(2.0)),
+        Expr::binary(BinaryOp::Add, f(), g()),
+        Expr::binary(BinaryOp::Sub, f(), g()),
+        modulate(f()),
+        modulate(modulate(f())),
+        Expr::binary(BinaryOp::Add, f(), modulate(g())),
+        Expr::new(ExprKind::BandlimitedResample {
+            field: Box::new(f()),
+            out_lattice: fine,
+        }),
+    ]
+    .into_iter()
+    .map(evaluate)
+    .collect::<Vec<_>>();
+    results.push(Expr::new(ExprKind::BandlimitedInner {
+        lhs: Box::new(f()),
+        rhs: Box::new(g()),
+    }));
+    let mut types = vec![Ty::Complex; results.len()];
+    results.push(Expr::unary(UnaryOp::Norm, f()));
+    types.push(Ty::Float);
+    let bind = |name: &str, value, body| {
+        Expr::new(ExprKind::Let {
+            name: name.into(),
+            ty: None,
+            value: Box::new(value),
+            body: Box::new(body),
+        })
+    };
+    let args = vec![ArgDecl::new("x", Ty::VecR { space, dim: 1 })];
+    let first = make(base.clone(), lattice, 2, Complex::new(0.4, -0.8));
+    let alias = p.add_lattice("Alias", space, p.lattice(lattice).lattice.clone());
+    let second = make(base.clone(), alias, 1, Complex::new(1.2, 0.3));
+    function(
+        &mut p,
+        "algebra",
+        vec![],
+        args.clone(),
+        Ty::Tuple(types),
+        bind(
+            "f",
+            first,
+            bind("g", second, Expr::new(ExprKind::Tuple(results))),
+        ),
+    );
+    let scaled = PolyExpr::DilateParam {
+        poly: Box::new(base),
+        param: "t".into(),
+    };
+    let translated = PolyExpr::Translate {
+        poly: Box::new(scaled.clone()),
+        shift: shift.clone(),
+    };
+    function(
+        &mut p,
+        "scaled_field",
+        vec![ParamDecl::new("t")],
+        args,
+        Ty::Tuple(vec![Ty::Complex; 2]),
+        Expr::new(ExprKind::Tuple(
+            [scaled, translated]
+                .map(|poly| evaluate(make(poly, fine, 1, Complex::I)))
+                .to_vec(),
+        )),
+    );
+    p.functions
+        .last_mut()
+        .unwrap()
+        .param_constraints
+        .push(ParamConstraint::le("t", 3));
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    let mut driver = String::new();
+    for x in [[0.], [0.37], [-0.5]] {
+        compare_at(&mut driver, &mut eval, "algebra", space, &x);
+        compare_scaled(&mut driver, &mut eval, "scaled_field", space, &x);
+    }
     execute(&ctx, &p, &driver);
 }

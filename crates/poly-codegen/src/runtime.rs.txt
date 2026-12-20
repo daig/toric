@@ -319,6 +319,9 @@ pub struct Bandlimited {
     pub lattice: usize,
     pub ambient: fn(&[i64]) -> Vec<f64>,
     pub kernel: fn(&[f64]) -> Complex,
+    pub kernel_scale: f64,
+    pub kernel_jacobian: f64,
+    pub phase_covector: Vec<f64>,
 }
 impl Default for Bandlimited {
     fn default() -> Self {
@@ -328,6 +331,9 @@ impl Default for Bandlimited {
             lattice: 0,
             ambient: |_| Vec::new(),
             kernel: |_| Complex::ZERO,
+            kernel_scale: 1.0,
+            kernel_jacobian: 1.0,
+            phase_covector: Vec::new(),
         }
     }
 }
@@ -337,12 +343,23 @@ impl PartialEq for Bandlimited {
     }
 }
 impl Bandlimited {
+    pub fn norm_l2(&self) -> f64 {
+        let mut sum = 0.0f64;
+        self.samples.for_each(|_, v| sum += v.norm_sqr());
+        (sum * self.lattice_det).max(0.0).sqrt()
+    }
+
     pub fn eval(&self, x: &[f64]) -> Complex {
         let mut sum = Complex::ZERO;
         self.samples.for_each(|k, value| {
             let n = (self.ambient)(k);
-            let delta = x.iter().zip(n).map(|(a, b)| a - b).collect::<Vec<_>>();
-            sum = sum + *value * (self.kernel)(&delta);
+            let delta = x.iter().zip(&n).map(|(a, b)| a - b).collect::<Vec<_>>();
+            let scaled: Vec<f64> = delta.iter().map(|d| d * self.kernel_scale).collect();
+            let mut kval = (self.kernel)(&scaled) * self.kernel_jacobian;
+            if !self.phase_covector.is_empty() {
+                kval = kval * Complex::exp_i(std::f64::consts::TAU * dot(&delta, &self.phase_covector));
+            }
+            sum = sum + *value * kval;
         });
         sum * self.lattice_det
     }
