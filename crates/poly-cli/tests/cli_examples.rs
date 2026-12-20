@@ -8,13 +8,14 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const EXAMPLES: [&str; 6] = [
+const EXAMPLES: [&str; 7] = [
     "01_bcc_shannon_dealiasing.poly",
     "02_hexagonal_a2_sampling.poly",
     "03_robins_ehrhart_brion.poly",
     "04_wavefront_and_packed_tri.poly",
     "05_permutohedron_stokes_polar.poly",
     "06_cosets_congruences_dft.poly",
+    "07_poisson_hilbert_e8.poly",
 ];
 
 struct Scratch(PathBuf);
@@ -250,6 +251,70 @@ fn run_coset_and_congruence_examples() {
             .parse()
             .unwrap(),
         0.0,
+    );
+}
+
+#[test]
+fn run_pass4_hilbert_and_e8_examples() {
+    real_complex(
+        &run(
+            6,
+            &[
+                "--fn",
+                "scaled_shifted_fourier",
+                "--params",
+                "4",
+                "--arg",
+                "[0,0]",
+            ],
+        ),
+        8.0,
+    );
+    near(
+        run(
+            6,
+            &[
+                "--fn",
+                "similarity_fourier_residual",
+                "--arg",
+                "[0.27,-0.41]",
+            ],
+        )
+        .parse()
+        .unwrap(),
+        0.0,
+    );
+    assert_eq!(run(6, &["--fn", "dynamic_dispatch", "--arg", "1"]), "0");
+    assert_eq!(run(6, &["--fn", "dynamic_dispatch", "--arg", "4"]), "40");
+    assert_eq!(
+        run(6, &["--fn", "dynamic_dispatch", "--arg", "100"]),
+        "343400"
+    );
+    let subband = run(6, &["--fn", "orthogonal_subband_check"]);
+    let (inner_str, norm_str) = subband
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .split_once(", ")
+        .unwrap();
+    real_complex(inner_str, 0.0);
+    near(norm_str.parse().unwrap(), 2.0);
+    near(
+        run(
+            6,
+            &["--fn", "cross_band_hilbert_residual", "--arg", "[0.37]"],
+        )
+        .parse()
+        .unwrap(),
+        0.0,
+    );
+    assert_eq!(run(6, &["--fn", "e8_kissing"]), "240");
+    near(
+        run(6, &["--fn", "e8_lambda1"]).parse().unwrap(),
+        2.0_f64.sqrt(),
+    );
+    near(
+        run(6, &["--fn", "e8_density"]).parse().unwrap(),
+        std::f64::consts::PI.powi(4) / 384.0,
     );
 }
 

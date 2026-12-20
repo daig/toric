@@ -1344,11 +1344,53 @@ impl Resolver<'_> {
                 };
                 sim
             }
+            P::Union(a, b) | P::Intersect(a, b) | P::Subtract(a, b) | P::MinkowskiSum(a, b) => {
+                sub(a)?.combine_binary(op, poly, sub(b)?)?
+            }
             _ => {
                 return Err(invalid(format!(
                     "{op} only supports Stage-0 polytopes or Stage-1 similarities (s * P + v)"
                 )));
             }
         })
+    }
+}
+
+impl SimilaritySpec {
+    fn combine_binary(mut self, op: &str, poly: &PolyExpr, rhs: Self) -> Result<Self> {
+        use PolyExpr as P;
+        let mismatch = || {
+            invalid(format!(
+                "{op} only supports Stage-0 polytopes or Stage-1 similarities (s * P + v)"
+            ))
+        };
+        if self.signed_scale != rhs.signed_scale || self.abs_scale != rhs.abs_scale {
+            return Err(mismatch());
+        }
+        if matches!(poly, P::MinkowskiSum(..)) {
+            self.base = self.base.minkowski_sum(&rhs.base)?;
+            self.base_expr = P::MinkowskiSum(Box::new(self.base_expr), Box::new(rhs.base_expr));
+            self.shift = match (self.shift, rhs.shift) {
+                (None, s) | (s, None) => s,
+                (Some(u), Some(v)) => Some(
+                    u.into_iter()
+                        .zip(v)
+                        .map(|(x, y)| Expr::binary(BinaryOp::Add, x, y))
+                        .collect(),
+                ),
+            };
+            return Ok(self);
+        }
+        if self.shift != rhs.shift {
+            return Err(mismatch());
+        }
+        let lhs = Box::new(self.base_expr);
+        let other = Box::new(rhs.base_expr);
+        (self.base, self.base_expr) = match poly {
+            P::Union(..) => (self.base.union(&rhs.base)?, P::Union(lhs, other)),
+            P::Intersect(..) => (self.base.intersect(&rhs.base)?, P::Intersect(lhs, other)),
+            _ => (self.base.subtract(&rhs.base)?, P::Subtract(lhs, other)),
+        };
+        Ok(self)
     }
 }

@@ -86,7 +86,19 @@ Stress-testing `poly` across all 15 chapters of Sinai Robins' *Fourier Analysis 
 
 ---
 
-## 6. Remaining High-Leverage v2 Candidates
+## 6. v2 Pass 4 — Parametric Fourier Similarities, `#[param] let` Unpacking, `Bandlimited` Hilbert Space, & Exact Lattice Invariants (Completed)
 
-1. **Parametric `fourier(t * P + v)` (Robins Lemmas 3.3–3.4), Stage-2 $\to$ Stage-1 Existential Unpacking, & Full `Bandlimited` Hilbert Space:**
-   Compile dilated/translated continuous Fourier transforms via analytic stretch/modulation, unpack runtime integers into Stage-1 proof contexts, and extend `Bandlimited<P, L, W>` with field addition over NNC spectral unions `P | Q`, Parseval inner products `f.inner(g)` (Robins Thm. 15.2), and exact lattice $\lambda_1(\mathcal{L}), \rho(\mathcal{L})$ invariants.
+1. **Parametric Continuous Fourier Transforms (`poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
+   - Supported all Stage-1 similarities $Q = s(p) P_0 + v(p)$ ($s \ne 0$, composing Stage-1 positive dilations `t * P`, rational scaling `c * P` including central reflection `-1 * P`, translations `+ v`, parametric `poly` template instantiations, topological `interior`/`rel_int`/`closure`/`boundary`/`hull`, and matching-scale set/Minkowski algebra) in `fourier`, `inv_fourier`, `hausdorff_fourier`, and `inv_hausdorff_fourier`.
+   - Elaborated in `poly-typeck` via Robins Lemmas 3.3–3.4 into $|s|^m \cdot e^{\mp 2\pi i \langle v, \xi \rangle_G} \cdot \mathrm{fourier}(P_0)(s \xi)$ ($m = d$ for ambient, $m = \dim(P_0)$ for Hausdorff, and $0$ when $P_0 = \emptyset$), binding the frequency argument once via a hygienic `let` onto a single compiled Stage-0 `PolyFourier` kernel.
+
+2. **Stage-2 $\to$ Stage-1 Existential Parameter Unpacking & Flow-Sensitive `if` Refinement (`poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
+   - Added `#[param] let n = expr;` (`ExprKind::LetParam`) unpacking arbitrary runtime `Int` expressions into scoped Stage-1 Presburger parameters (rejecting active Stage-1 parameter shadowing and enforcing existential return-type non-escape via `Ty::mentions_param`).
+   - Added shared flow-sensitive Presburger `if`/`else` parameter-context refinement (`poly_typeck::refine_param_condition`) across both `poly-typeck` and `poly-codegen`, refining `then` and `else` branches on exact affine/Euclidean-div/mod parameter guards so runtime dynamic checks unlock Stage-1 `dom`/`fn` preconditions and `static_assert!`-style packing obligations.
+
+3. **Full Paley–Wiener `Bandlimited<P, L, W>` Hilbert-Space Algebra (`poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
+   - Extended `Bandlimited` with similarity-scaled/modulated spectral supports `Bandlimited<s * P + v, L, W>`, scalar algebra (`-f`, `c * f`, `f * c`, `f / c`), pointwise field addition/subtraction `f + g` / `f - g` over NNC spectral unions `P | Q` (collapsing `P | P -> P` and `W & W -> W`), Robins Thm. 15.2 Parseval inner products `f.inner(g)` / `inner(f, g) -> Complex` and Hilbert norms `norm(f) -> Float`, lattice resampling `f.resample(L_out)`, and rational frequency modulation `f.modulate(xi_0)` (`P -> P + xi_0`).
+   - Enforced the cross-band Nyquist packing obligation `packs(P | Q, L.dual())` statically on both `f + g` and `f.inner(g)`, preventing inter-zone aliasing while verifying orthogonal sub-bands and resampled cross-band combinations.
+
+4. **Exact Stage-0 Fincke–Pohst Lattice Invariants (`poly-geom`, `poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
+   - Implemented exact rational Gram-metric LLL reduction + Cholesky/Fincke–Pohst shortest-vector enumeration in `poly_geom::Lattice` (`shortest_vectors`, `shortest_norm_sq`, `lambda1`, `packing_radius`, `kissing_number`, `packing_density`), exposed as Stage-0 builtins and lattice methods (`min_norm_sq`, `lambda1`, `packing_radius`, `kissing_number`, `packing_density`) verified from 1D $\mathbb{Z}^1$ and 2D $A_2$ through 3D FCC/BCC, 4D $D_4$, 5D $D_5$, and all 240 minimal vectors + $\Delta(E_8) = \pi^4 / 384$ of 8D $E_8$, showcased in `examples/07_poisson_hilbert_e8.poly`.

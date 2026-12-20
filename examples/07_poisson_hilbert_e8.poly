@@ -1,0 +1,81 @@
+// Robins Ch. 3, 5, & 15: parametric Fourier stretch + modulation (Lemmas 3.3-3.4),
+// runtime-to-Stage-1 existential parameter unpacking (#[param] let) with flow-sensitive
+// Presburger `if` refinement, Paley-Wiener Bandlimited<P, L, W> Hilbert-space algebra &
+// Parseval inner products (Thm. 15.2), and exact 8D E_8 / 3D BCC Fincke-Pohst invariants.
+
+// 1. Parametric Fourier stretch + modulation (Robins Lemmas 3.3-3.4):
+poly BaseTri = conv([0, 0], [1, 0], [0, 1]);
+poly StaticTri3 = 3 * BaseTri + [1, -1/2];
+
+fn scaled_shifted_fourier[t: Int | t >= 1](xi: R^2) -> Complex {
+    fourier(t * BaseTri + [1, -1/2])(xi)
+}
+
+fn similarity_fourier_residual(xi: R^2) -> Float {
+    norm(scaled_shifted_fourier[3](xi) - fourier(StaticTri3)(xi))
+}
+
+// 2. Stage-2 -> Stage-1 existential unpacking & flow-sensitive `if` refinement:
+dom SimpGrid[t: Int | t >= 2] = (t * BaseTri) @ Z^2;
+
+fn triangle_moment[t: Int | t >= 2]() -> Int {
+    closed_sum [x, y] in SimpGrid[t] => x + y
+}
+
+fn dynamic_dispatch(scale_in: Int) -> Int {
+    #[param] let n = scale_in;
+    if n >= 2 {
+        triangle_moment[n]()
+    } else {
+        0
+    }
+}
+
+// 3. Paley-Wiener Bandlimited<P, L, W> Hilbert space & cross-band dealiasing (Robins Thm. 15.2):
+poly Band = { [x]: R^1 | -1 <= 4*x <= 1 };
+poly Win = { [x]: R^1 | -2 <= x <= 2 };
+dom WinZ = Win @ Z^1;
+lattice Fine = (Z^1).scale(1/2);
+
+fn two_tap_baseband() -> Bandlimited<Band, Z^1, Win> {
+    let samples = for [n] in WinZ =>
+        if 0 <= n and n <= 1 { 1.0 + 0.0i } else { 0.0i };
+    bandlimited(Band, Z^1, Win, samples)
+}
+
+// Disjoint sub-bands [-1/4, 1/4] and [1/4, 3/4] pack Z^1 without resampling,
+// are strictly orthogonal under Parseval's inner product, and satisfy Pythagoras:
+fn orthogonal_subband_check() -> (Complex, Float) {
+    let u = two_tap_baseband();
+    let v = u.modulate([1/2]);
+    (u.inner(v), norm(u + v))
+}
+
+// Shifting by [1] moves [-1/4, 1/4] -> [3/4, 5/4], whose union spans 3/2 > 1
+// and would alias on Z^1; resampling onto Fine = (1/2) * Z^1 restores Nyquist packing:
+fn cross_band_hilbert_residual(x: R^1) -> Float {
+    let u = two_tap_baseband();
+    let u_fine = u.resample(Fine);
+    let w_fine = u.modulate([1]).resample(Fine);
+    let plus = u_fine + w_fine;
+    let minus = u_fine - w_fine;
+    let para_err = norm(plus) * norm(plus) + norm(minus) * norm(minus)
+        - 2.0 * (norm(u_fine) * norm(u_fine) + norm(w_fine) * norm(w_fine));
+    let parseval_err = norm(plus.inner(plus) - complex(norm(plus) * norm(plus), 0.0));
+    let scale_err = norm(((2.5 * u - u / 2.0) + (-u)).eval(x) - u.eval(x));
+    norm(complex(para_err, parseval_err + scale_err))
+}
+
+// 4. Exact Stage-0 Fincke-Pohst lattice invariants (3D BCC through 8D E_8):
+lattice BCC = Lattice::bcc_3d();
+lattice E8 = Lattice::e8();
+
+static_assert!(packs(voronoi(BCC), BCC));
+
+fn bcc_invariants() -> (Int, Float) {
+    (BCC.kissing_number(), BCC.packing_radius())
+}
+
+fn e8_kissing() -> Int { E8.kissing_number() }
+fn e8_lambda1() -> Float { E8.lambda1() }
+fn e8_density() -> Float { packing_density(E8) }

@@ -1583,6 +1583,7 @@ impl Checker<'_, '_> {
                     return Err(invalid("expected bandlimited field"));
                 };
                 let poly = PolyExpr::MinkowskiSum(Box::new(p), Box::new(q));
+                self.r.similarity_with_shift("Bandlimited", &poly)?;
                 self.prove_packing(&poly, &self.r.lattice(*out_lattice)?.dual()?)?;
                 Ty::Bandlimited {
                     poly,
@@ -1960,6 +1961,7 @@ impl Checker<'_, '_> {
         if inner {
             return Ok(Ty::Complex);
         }
+        self.r.similarity_with_shift("Bandlimited", &poly)?;
         let window = if self.poly_equal(w1, w2)? {
             w1.clone()
         } else {
