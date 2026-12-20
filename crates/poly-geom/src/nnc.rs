@@ -134,6 +134,11 @@ fn integer_basic(basic: &BasicSet) -> GeomResult<BasicSet> {
 }
 
 impl NncPoly {
+    /// Discretize this polyhedron on a lattice.
+    pub fn at(&self, lattice: &crate::Lattice) -> GeomResult<crate::Dom> {
+        crate::Dom::from_poly_at_lattice(self, lattice)
+    }
+
     pub fn dim(&self) -> usize {
         self.space.dim()
     }

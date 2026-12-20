@@ -84,6 +84,11 @@ pub struct Lattice {
 }
 
 impl Lattice {
+    /// The closed Voronoi cell of this lattice.
+    pub fn voronoi_cell(&self, ctx: &isl::Context) -> GeomResult<crate::NncPoly> {
+        crate::NncPoly::from_halfspaces(ctx, self.space().clone(), &self.voronoi_halfspaces()?)
+    }
+
     pub fn standard(space: AmbientSpace) -> Self {
         let basis = RatMat::identity(space.dim());
         Self {

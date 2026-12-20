@@ -14,3 +14,8 @@ pub use constraint::{ConstraintRel, HalfSpace, ParamHalfSpace};
 pub use error::{GeomError, GeomResult};
 pub use rat::{Rat, RatMat, RatVec};
 pub use space::AmbientSpace;
+
+pub use dom::{CoverageError, Dom};
+pub use lattice::{CosetGroup, Lattice};
+pub use nnc::NncPoly;
+pub use verify::{OverlapWitness, TilingFailure, packs, tiles};
