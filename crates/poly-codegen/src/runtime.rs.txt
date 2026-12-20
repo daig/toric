@@ -1,0 +1,414 @@
+use std::fmt;
+use std::ops::{Add, Div, Mul, Neg, Sub};
+
+/// Lightweight double-precision complex number (`re + im * i`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Complex {
+    pub re: f64,
+    pub im: f64,
+}
+
+impl Complex {
+    pub const ZERO: Self = Self { re: 0.0, im: 0.0 };
+    pub const ONE: Self = Self { re: 1.0, im: 0.0 };
+    pub const I: Self = Self { re: 0.0, im: 1.0 };
+
+    pub const fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+
+    pub const fn from_real(re: f64) -> Self {
+        Self { re, im: 0.0 }
+    }
+
+    pub fn exp_i(theta: f64) -> Self {
+        let (im, re) = theta.sin_cos();
+        Self { re, im }
+    }
+
+    pub fn exp(self) -> Self {
+        let r = self.re.exp();
+        let (s, c) = self.im.sin_cos();
+        Self {
+            re: r * c,
+            im: r * s,
+        }
+    }
+
+    pub const fn conj(self) -> Self {
+        Self {
+            re: self.re,
+            im: -self.im,
+        }
+    }
+
+    pub fn norm_sqr(self) -> f64 {
+        self.re.mul_add(self.re, self.im * self.im)
+    }
+
+    pub fn norm(self) -> f64 {
+        self.re.hypot(self.im)
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.re.is_finite() && self.im.is_finite()
+    }
+
+    pub fn scale(self, factor: f64) -> Self {
+        Self {
+            re: self.re * factor,
+            im: self.im * factor,
+        }
+    }
+
+    pub fn inv(self) -> Self {
+        // Overflow-safe reciprocal via scaling by max(|re|, |im|).
+        let a = self.re.abs();
+        let b = self.im.abs();
+        if a >= b {
+            let r = self.im / self.re;
+            let d = self.re + self.im * r;
+            Self {
+                re: 1.0 / d,
+                im: -r / d,
+            }
+        } else {
+            let r = self.re / self.im;
+            let d = self.im + self.re * r;
+            Self {
+                re: r / d,
+                im: -1.0 / d,
+            }
+        }
+    }
+}
+
+impl From<f64> for Complex {
+    fn from(re: f64) -> Self {
+        Self::from_real(re)
+    }
+}
+
+impl fmt::Display for Complex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.im >= 0.0 {
+            write!(f, "{}+{}i", self.re, self.im)
+        } else {
+            write!(f, "{}{}i", self.re, self.im)
+        }
+    }
+}
+
+impl Neg for Complex {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self {
+            re: -self.re,
+            im: -self.im,
+        }
+    }
+}
+
+impl Add for Complex {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            re: self.re + rhs.re,
+            im: self.im + rhs.im,
+        }
+    }
+}
+
+impl Sub for Complex {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            re: self.re - rhs.re,
+            im: self.im - rhs.im,
+        }
+    }
+}
+
+impl Mul for Complex {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            re: self.re * rhs.re - self.im * rhs.im,
+            im: self.re * rhs.im + self.im * rhs.re,
+        }
+    }
+}
+
+impl Mul<f64> for Complex {
+    type Output = Self;
+    fn mul(self, rhs: f64) -> Self {
+        self.scale(rhs)
+    }
+}
+
+impl Div for Complex {
+    type Output = Self;
+    #[allow(clippy::suspicious_arithmetic_impl)]
+    fn div(self, rhs: Self) -> Self {
+        self * rhs.inv()
+    }
+}
+
+impl Div<f64> for Complex {
+    type Output = Self;
+    fn div(self, rhs: f64) -> Self {
+        Self {
+            re: self.re / rhs,
+            im: self.im / rhs,
+        }
+    }
+}
+
+pub fn opitz_divided_difference(phases: &[f64]) -> Complex {
+    if phases.iter().all(|&p| (p - phases[0]).abs() == 0.0) {
+        return Complex::exp_i(phases[0]) / factorial(phases.len() - 1);
+    }
+    if phases
+        .iter()
+        .enumerate()
+        .all(|(j, a)| phases[j + 1..].iter().all(|b| (a - b).abs() > 0.25))
+    {
+        return phases
+            .iter()
+            .enumerate()
+            .fold(Complex::ZERO, |sum, (j, a)| {
+                let term = phases
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| *k != j)
+                    .fold(Complex::exp_i(*a), |term, (_, b)| {
+                        term / Complex::new(0.0, a - b)
+                    });
+                sum + term
+            });
+    }
+    opitz(phases)
+}
+
+fn triangular_product(a: &[Vec<Complex>], b: &[Vec<Complex>]) -> Vec<Vec<Complex>> {
+    let n = a.len();
+    let mut out = vec![vec![Complex::ZERO; n]; n];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, entry) in row.iter_mut().enumerate().skip(i) {
+            *entry = (i..=j).fold(Complex::ZERO, |sum, k| sum + a[i][k] * b[k][j]);
+        }
+    }
+    out
+}
+
+/// Opitz's matrix exponential with mean shift and scaling and squaring.
+fn opitz(phases: &[f64]) -> Complex {
+    let n = phases.len();
+    let mean = phases.iter().map(|p| p / n as f64).sum::<f64>();
+    let norm = phases
+        .iter()
+        .enumerate()
+        .map(|(j, p)| (p - mean).abs() + f64::from(j + 1 < n))
+        .fold(0.0, f64::max);
+    if !norm.is_finite() {
+        return Complex::new(f64::NAN, f64::NAN);
+    }
+    let squarings = (norm.log2() + 2.0).ceil().max(0.0) as i32;
+    let mut scale = 2.0_f64.powi(-squarings);
+    let mut matrix = vec![vec![Complex::ZERO; n]; n];
+    let mut result = matrix.clone();
+    for (j, row) in matrix.iter_mut().enumerate() {
+        row[j] = Complex::new(0.0, (phases[j] - mean) * scale);
+        if j + 1 < n {
+            row[j + 1] = Complex::from_real(scale);
+        }
+        result[j][j] = Complex::ONE;
+    }
+    let mut term = result.clone();
+    // Higher superdiagonals first appear at degree n-1.
+    let degree = if n <= 4 { 16 } else { n + 15 };
+    for k in 1..=degree {
+        term = triangular_product(&term, &matrix);
+        for (i, row) in term.iter_mut().enumerate() {
+            for (j, entry) in row.iter_mut().enumerate().skip(i) {
+                *entry = *entry / k as f64;
+                result[i][j] = result[i][j] + *entry;
+            }
+        }
+    }
+    for _ in 0..squarings {
+        // Evaluate the diagonal analytically to avoid amplifying its roundoff.
+        for (j, row) in result.iter_mut().enumerate() {
+            row[j] = Complex::exp_i((phases[j] - mean) * scale);
+        }
+        result = triangular_product(&result, &result);
+        scale *= 2.0;
+    }
+    result[0][n - 1] * Complex::exp_i(mean)
+}
+
+pub fn factorial(n: usize) -> f64 {
+    (1..=n).fold(1.0, |a, b| a * b as f64)
+}
+pub fn div_floor(a: i64, b: i64) -> i64 {
+    a.div_euclid(b)
+}
+pub fn mod_floor(a: i64, b: i64) -> i64 {
+    a.rem_euclid(b)
+}
+pub fn ceil_div(a: i64, b: i64) -> i64 {
+    a.div_euclid(b) + i64::from(a.rem_euclid(b) != 0)
+}
+/// A flat physical buffer with its compiled logical addressing functions.
+#[derive(Clone, Debug)]
+pub struct Table<T> {
+    pub data: Vec<T>,
+    pub params: Vec<i64>,
+    pub index: fn(&[i64], &[i64]) -> usize,
+    pub contains: fn(&[i64], &[i64]) -> bool,
+    pub visit: fn(&[i64], &mut dyn FnMut(&[i64])),
+}
+impl<T> Table<T> {
+    pub fn get(&self, k: &[i64]) -> &T {
+        &self.data[(self.index)(&self.params, k)]
+    }
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+    pub fn for_each(&self, mut f: impl FnMut(&[i64], &T)) {
+        (self.visit)(&self.params, &mut |k| f(k, self.get(k)));
+    }
+}
+impl<T> Default for Table<T> {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            params: Vec::new(),
+            index: |_, _| 0,
+            contains: |_, _| false,
+            visit: |_, _| {},
+        }
+    }
+}
+impl<T: PartialEq> PartialEq for Table<T> {
+    fn eq(&self, other: &Self) -> bool {
+        let mut equal = true;
+        self.for_each(|k, v| equal &= (other.contains)(&other.params, k) && v == other.get(k));
+        other.for_each(|k, _| equal &= (self.contains)(&self.params, k));
+        equal
+    }
+}
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+#[derive(Clone, Debug)]
+pub struct Bandlimited {
+    pub samples: Table<Complex>,
+    pub lattice_det: f64,
+    pub lattice: usize,
+    pub ambient: fn(&[i64]) -> Vec<f64>,
+    pub kernel: fn(&[f64]) -> Complex,
+}
+impl Default for Bandlimited {
+    fn default() -> Self {
+        Self {
+            samples: Table::default(),
+            lattice_det: 0.0,
+            lattice: 0,
+            ambient: |_| Vec::new(),
+            kernel: |_| Complex::ZERO,
+        }
+    }
+}
+impl PartialEq for Bandlimited {
+    fn eq(&self, other: &Self) -> bool {
+        self.lattice == other.lattice && self.samples == other.samples
+    }
+}
+impl Bandlimited {
+    pub fn eval(&self, x: &[f64]) -> Complex {
+        let mut sum = Complex::ZERO;
+        self.samples.for_each(|k, value| {
+            let n = (self.ambient)(k);
+            let delta = x.iter().zip(n).map(|(a, b)| a - b).collect::<Vec<_>>();
+            sum = sum + *value * (self.kernel)(&delta);
+        });
+        sum * self.lattice_det
+    }
+}
+
+/// Evaluate the constant Laurent coefficient of the signed cone generating function.
+pub fn eval_unimodular_cone_exp(eta: &[f64], cones: &[(i8, Vec<i128>, Vec<Vec<i128>>)]) -> Complex {
+    let eta = eta
+        .iter()
+        .map(|x| x / std::f64::consts::TAU)
+        .collect::<Vec<_>>();
+    let phase = |v: &[i128]| {
+        let cycles = v.iter().zip(&eta).map(|(&a, &b)| a as f64 * b).sum::<f64>();
+        std::f64::consts::TAU * (cycles - cycles.round())
+    };
+    let mut sum = Complex::ZERO;
+    let mut magnitude = 0.0;
+    for (sign, apex, rays) in cones {
+        let mut value = Complex::exp_i(phase(apex)) * f64::from(*sign);
+        for ray in rays {
+            let theta = phase(ray);
+            let denominator = Complex::new(2.0 * (theta / 2.0).sin().powi(2), -theta.sin());
+            value = value / denominator;
+        }
+        magnitude += value.norm();
+        sum = sum + value;
+    }
+    if magnitude.is_finite()
+        && magnitude < 100.0
+        && cones
+            .iter()
+            .all(|(_, apex, _)| apex.iter().all(|a| a.abs() < 1024))
+        && eta.iter().all(|x| x.abs() < 1024.0)
+    {
+        return sum;
+    }
+    let d = cones
+        .iter()
+        .map(|(_, apex, _)| apex.len())
+        .max()
+        .unwrap_or(0);
+    let direction = (1i128..)
+        .map(|base| (0..d).map(|i| base.pow(i as u32)).collect::<Vec<_>>())
+        .find(|v| {
+            cones.iter().all(|(_, _, rays)| {
+                rays.iter()
+                    .all(|r| r.iter().zip(v).map(|(a, b)| a * b).sum::<i128>() != 0)
+            })
+        })
+        .unwrap();
+    precise_cones(&eta, cones, &direction)
+}
+
+pub fn determinant(mut a: Vec<Vec<f64>>) -> f64 {
+    let mut result = 1.0;
+    for i in 0..a.len() {
+        let pivot = (i..a.len())
+            .max_by(|&j, &k| a[j][i].abs().total_cmp(&a[k][i].abs()))
+            .unwrap();
+        if a[pivot][i] == 0.0 {
+            return 0.0;
+        }
+        if pivot != i {
+            a.swap(i, pivot);
+            result = -result;
+        }
+        let diagonal = a[i][i];
+        result *= diagonal;
+        for j in i + 1..a.len() {
+            let factor = a[j][i] / diagonal;
+            for k in i + 1..a.len() {
+                a[j][k] -= factor * a[i][k];
+            }
+        }
+    }
+    result
+}

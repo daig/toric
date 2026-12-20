@@ -1,0 +1,934 @@
+#![allow(
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    clippy::needless_pass_by_value
+)]
+use isl::Context;
+use poly_eval::{ClosedSumMode, Evaluator, TableValue, Value, eval_function};
+use poly_geom::{AmbientSpace, Complex, Lattice, Rat, RatVec};
+use poly_ir::*;
+use std::fmt::Write;
+
+fn function(
+    p: &mut Program,
+    name: &str,
+    params: Vec<ParamDecl>,
+    args: Vec<ArgDecl>,
+    ret_ty: Ty,
+    body: Expr,
+) {
+    p.add_function(FuncDef {
+        name: name.into(),
+        params: params.clone(),
+        param_constraints: params
+            .iter()
+            .map(|p| ParamConstraint::ge(&p.name, 1))
+            .collect(),
+        geo_obligations: vec![],
+        args,
+        ret_ty,
+        body,
+        span: Span::default(),
+    });
+}
+fn setup(dim: usize) -> (Program, SpaceId, LatticeId) {
+    let mut p = Program::new();
+    let space = AmbientSpace::euclidean(dim);
+    let s = p.add_space("R", space.clone());
+    let l = p.add_lattice("Z", s, Lattice::standard(space));
+    (p, s, l)
+}
+fn box_dom(s: SpaceId, l: LatticeId, bounds: &[(i64, i64)]) -> DomExpr {
+    DomExpr::PolyAtLattice {
+        lattice: l,
+        poly: PolyExpr::BoxClosed {
+            space: s,
+            bounds: bounds
+                .iter()
+                .map(|(a, b)| (Rat::from_int(*a), Rat::from_int(*b)))
+                .collect(),
+        },
+    }
+}
+fn index(n: &str, var: &str, offset: &[i64]) -> Expr {
+    Expr::new(ExprKind::Index {
+        table: Box::new(Expr::var(n)),
+        index: IndexExpr::shifted(var, RatVec::from_ints(offset)),
+    })
+}
+fn coord(var: &str, axis: usize) -> Expr {
+    Expr::new(ExprKind::LatticeCoord {
+        var: var.into(),
+        axis,
+    })
+}
+fn table(v: Value) -> TableValue {
+    let Value::Table(t) = v else {
+        panic!("expected table")
+    };
+    t
+}
+fn complex(v: Value) -> Complex {
+    let Value::Complex(c) = v else {
+        panic!("expected complex")
+    };
+    c
+}
+
+fn execute(ctx: &Context, p: &Program, driver: &str) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("poly-codegen-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("main.rs");
+    let binary = dir.join("main");
+    let emitted = poly_codegen::emit_rust(ctx, p, poly_codegen::CodegenOptions::default()).unwrap();
+    std::fs::write(&src, format!("{emitted}\nfn main() {{ {driver} }}")).unwrap();
+    let output = std::process::Command::new("rustc")
+        .args(["--edition", "2024", "-O", "-D", "warnings"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        src.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = std::process::Command::new(&binary).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        src.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.stdout.is_empty() {
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+fn measure(kernel: &str, param: i64) -> String {
+    format!(
+        "let start=std::time::Instant::now(); for _ in 0..10000 {{ std::hint::black_box({kernel}(std::hint::black_box({param}))); }} println!(\"{kernel}({param}): {{:.3}} ns/call\",start.elapsed().as_nanos() as f64/10000.0);"
+    )
+}
+fn checks(table: &TableValue, call: &str, len: usize) -> String {
+    let mut driver = format!("let t={call}; assert_eq!(t.data.len(),{len});");
+    for (k, v) in &table.entries {
+        match v {
+            Value::Int(n) => write!(driver, "assert_eq!(*t.get(&{k:?}),{n});").unwrap(),
+            Value::Float(n) => write!(driver, "assert_eq!(*t.get(&{k:?}),{n:?});").unwrap(),
+            _ => panic!("unexpected table element"),
+        }
+    }
+    driver
+}
+#[test]
+fn wavefront() {
+    let (mut p, s, l) = setup(2);
+    let grid = box_dom(s, l, &[(0, 5), (0, 5)]);
+    let interior = box_dom(s, l, &[(1, 5), (1, 5)]);
+    let boundary = DomExpr::Subtract(Box::new(grid.clone()), Box::new(interior.clone()));
+    for (name, layout, tile) in [
+        ("affine", LayoutHint::Affine, None),
+        (
+            "affine_tiled",
+            LayoutHint::Affine,
+            Some(ScheduleHint::Tile(vec![2, 2])),
+        ),
+        ("packed_untiled", LayoutHint::Packed, None),
+        (
+            "packed",
+            LayoutHint::Packed,
+            Some(ScheduleHint::Tile(vec![2, 2])),
+        ),
+    ] {
+        let body = Expr::binary(
+            BinaryOp::Add,
+            index("dp", "n", &[-1, 0]),
+            index("dp", "n", &[0, -1]),
+        );
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            Ty::Table {
+                dom: grid.clone(),
+                elem: Box::new(Ty::Int),
+                layout: layout.clone(),
+            },
+            Expr::new(ExprKind::RecTable {
+                name: "dp".into(),
+                elem_ty: Box::new(Ty::Int),
+                var: "n".into(),
+                dom: Box::new(grid.clone()),
+                arms: vec![(boundary.clone(), Expr::int(1)), (interior.clone(), body)],
+                layout,
+                schedule_hint: tile,
+            }),
+        );
+    }
+    function(
+        &mut p,
+        "piecewise",
+        vec![],
+        vec![],
+        table_ty(grid.clone(), Ty::Int),
+        Expr::new(ExprKind::TableMatch {
+            var: "n".into(),
+            dom: grid,
+            arms: vec![(boundary, Expr::int(1)), (interior, coord("n", 1))],
+            layout: LayoutHint::Affine,
+        }),
+    );
+    let ctx = Context::new();
+    let source =
+        poly_codegen::emit_rust(&ctx, &p, poly_codegen::CodegenOptions::default()).unwrap();
+    assert!(
+        source.contains("+= 2i128"),
+        "tiled schedule must emit a tile stride"
+    );
+    let driver = [
+        "affine",
+        "affine_tiled",
+        "packed",
+        "packed_untiled",
+        "piecewise",
+    ]
+    .iter()
+    .map(|n| {
+        checks(
+            &table(eval_function(&ctx, &p, n, &[], &[]).unwrap()),
+            &format!("{n}()"),
+            36,
+        )
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    execute(&ctx, &p, &driver);
+}
+#[test]
+fn triangle_and_polynomial_sums() {
+    let (mut p, s, l) = setup(2);
+    let tri = DomExpr::PolyAtLattice {
+        lattice: l,
+        poly: PolyExpr::HalfSpaces {
+            space: s,
+            param_names: vec!["t".into()],
+            halfspaces: vec![
+                hs(&[1, 0], 0, 0, poly_geom::ConstraintRel::Ge),
+                hs(&[0, 1], 0, 0, poly_geom::ConstraintRel::Ge),
+                hs(&[2, 2], 1, 0, poly_geom::ConstraintRel::Le),
+            ],
+        },
+    };
+    let params = vec![ParamDecl::new("t")];
+    function(
+        &mut p,
+        "card",
+        params.clone(),
+        vec![],
+        Ty::Int,
+        Expr::new(ExprKind::Card(tri.clone())),
+    );
+    let phase = Expr::binary(
+        BinaryOp::Mul,
+        Expr::float(std::f64::consts::TAU),
+        Expr::binary(
+            BinaryOp::Dot,
+            Expr::new(ExprKind::IndexToVecR("n".into())),
+            Expr::var("xi"),
+        ),
+    );
+    function(
+        &mut p,
+        "transform",
+        params,
+        vec![ArgDecl::new("xi", Ty::VecR { space: s, dim: 2 })],
+        Ty::Complex,
+        Expr::new(ExprKind::ClosedSum {
+            var: "n".into(),
+            dom: tri,
+            body: Box::new(Expr::unary(UnaryOp::ExpI, phase)),
+        }),
+    );
+    let ctx = Context::new();
+    let checked =
+        poly_typeck::check_program(&ctx, &p, poly_typeck::TypeckOptions::default()).unwrap();
+    let lowered = poly_codegen::lower_program(&ctx, &p, &checked).unwrap();
+    assert!(lowered.loops.is_empty());
+    let mut driver = String::new();
+    let mut fast = Evaluator::new(&ctx, &p);
+    let mut slow = Evaluator::new(&ctx, &p).with_closed_sum_mode(ClosedSumMode::BruteForce);
+    for t in (1..=10).chain([1_000_000]) {
+        let n = t / 2;
+        write!(
+            driver,
+            "assert_eq!(card(std::hint::black_box({t})), {});",
+            (n + 1) * (n + 2) / 2
+        )
+        .unwrap();
+        assert_eq!(
+            fast.call("card", &[t], &[]).unwrap(),
+            Value::Int((n + 1) * (n + 2) / 2)
+        );
+        if t == 1_000_000 {
+            write!(
+                driver,
+                "assert_eq!(transform({t}, [0.0,0.0]),Complex::from_real({:?}));",
+                ((n + 1) * (n + 2) / 2) as f64
+            )
+            .unwrap();
+            let args = [Value::VecR {
+                space: s,
+                coords: vec![0.0, 0.0],
+            }];
+            assert_eq!(
+                complex(fast.call("transform", &[t], &args).unwrap()),
+                Complex::from_real(((n + 1) * (n + 2) / 2) as f64)
+            );
+        }
+        if t < 11 {
+            for coords in [
+                vec![0.13, 0.27],
+                vec![1e-12, 0.25],
+                vec![1e-12, -2e-12],
+                vec![0.25, 0.25],
+                vec![0.0, 0.25],
+                vec![1.0, 1.0],
+                vec![0.0, 0.0],
+            ] {
+                let args = [Value::VecR { space: s, coords }];
+                let a = complex(fast.call("transform", &[t], &args).unwrap());
+                let Value::VecR { coords, .. } = &args[0] else {
+                    unreachable!()
+                };
+                write!(driver,"assert!((transform({t}, {coords:?}) - Complex::new({:?},{:?})).norm() < 1e-11);",a.re,a.im).unwrap();
+                let b = complex(slow.call("transform", &[t], &args).unwrap());
+                assert!((a - b).norm() < 1e-11, "{a} vs {b}");
+            }
+        }
+    }
+    driver.push_str(&measure("card", 1_000_000));
+    execute(&ctx, &p, &driver);
+    let (mut p, s, l) = setup(1);
+    let dom = DomExpr::PolyAtLattice {
+        lattice: l,
+        poly: PolyExpr::ParamBox {
+            space: s,
+            bounds: vec![(ParamAff::constant(0), ParamAff::var("N"))],
+            half_open: false,
+        },
+    };
+    let body = Box::new(Expr::binary(BinaryOp::Mul, coord("i", 0), coord("i", 0)));
+    function(
+        &mut p,
+        "closed",
+        vec![ParamDecl::new("N")],
+        vec![],
+        Ty::Int,
+        Expr::new(ExprKind::ClosedSum {
+            var: "i".into(),
+            dom: dom.clone(),
+            body: body.clone(),
+        }),
+    );
+    function(
+        &mut p,
+        "sum",
+        vec![ParamDecl::new("N")],
+        vec![],
+        Ty::Int,
+        Expr::new(ExprKind::Sum {
+            var: "i".into(),
+            dom,
+            body,
+        }),
+    );
+    let driver = format!(
+        "assert_eq!(closed(10),385); assert_eq!(closed(std::hint::black_box(100000)),333338333350000); assert_eq!(sum(10),385); {}",
+        measure("closed", 100_000)
+    );
+    execute(&ctx, &p, &driver);
+    let mut eval = Evaluator::new(&ctx, &p);
+    for n in [10, 100_000] {
+        let expected = Value::Int(n * (n + 1) * (2 * n + 1) / 6);
+        assert_eq!(eval.call("closed", &[n], &[]).unwrap(), expected);
+        assert_eq!(eval.call("sum", &[n], &[]).unwrap(), expected);
+    }
+}
+
+fn hs(
+    coeff: &[i64],
+    param: i64,
+    constant: i64,
+    rel: poly_geom::ConstraintRel,
+) -> poly_geom::ParamHalfSpace {
+    poly_geom::ParamHalfSpace::new(
+        RatVec::from_ints(coeff),
+        RatVec::from_ints(&[param]),
+        rel,
+        Rat::from_int(constant),
+    )
+}
+#[test]
+fn layouts() {
+    use poly_geom::ConstraintRel::{Ge, Le};
+    let (mut p, s, l) = setup(2);
+    let box_bounds = vec![
+        hs(&[1, 0], 0, 0, Ge),
+        hs(&[0, 1], 0, 0, Ge),
+        hs(&[1, 0], 1, -1, Le),
+        hs(&[0, 1], 1, -1, Le),
+    ];
+    let mut triangle = box_bounds.clone();
+    triangle.push(hs(&[-1, 1], 0, 0, Le));
+    let mut band = box_bounds.clone();
+    band.extend([hs(&[-1, 1], 0, 1, Le), hs(&[-1, 1], 0, -1, Ge)]);
+    for (name, bounds, layout) in [
+        ("packed", triangle, LayoutHint::Packed),
+        ("band", band, LayoutHint::Affine),
+        (
+            "custom",
+            box_bounds,
+            LayoutHint::Custom {
+                matrix: poly_geom::RatMat::from_rows(vec![
+                    vec![Rat::from_int(1), Rat::from_int(0)],
+                    vec![Rat::from_int(1), Rat::from_int(-1)],
+                ])
+                .unwrap(),
+                offset: RatVec::from_ints(&[3, 5]),
+            },
+        ),
+    ] {
+        let dom = DomExpr::PolyAtLattice {
+            lattice: l,
+            poly: PolyExpr::HalfSpaces {
+                space: s,
+                param_names: vec!["N".into()],
+                halfspaces: bounds,
+            },
+        };
+        let body = Expr::binary(
+            BinaryOp::Add,
+            Expr::binary(BinaryOp::Mul, Expr::int(100), coord("n", 0)),
+            coord("n", 1),
+        );
+        function(
+            &mut p,
+            name,
+            vec![ParamDecl::new("N")],
+            vec![],
+            Ty::Table {
+                dom: dom.clone(),
+                elem: Box::new(Ty::Int),
+                layout: layout.clone(),
+            },
+            Expr::new(ExprKind::TableFor {
+                var: "n".into(),
+                dom,
+                body: Box::new(body),
+                layout,
+            }),
+        );
+    }
+    let ctx = Context::new();
+    let mut driver = String::new();
+    for (name, n, len) in [("packed", 12, 78), ("band", 50, 150), ("custom", 6, 66)] {
+        let t = table(eval_function(&ctx, &p, name, &[n], &[]).unwrap());
+        driver.push_str(&checks(&t, &format!("{name}({n})"), len));
+    }
+    driver.push_str("let t=packed(12); for i in 0..12 { for j in 0..=i { assert_eq!((t.index)(&t.params,&[i,j]),(i*(i+1)/2+j) as usize); }}");
+    execute(&ctx, &p, &driver);
+}
+
+fn table_ty(dom: DomExpr, elem: Ty) -> Ty {
+    Ty::Table {
+        dom,
+        elem: Box::new(elem),
+        layout: LayoutHint::Affine,
+    }
+}
+#[test]
+fn coset_split() {
+    let (mut p, s, l) = setup(2);
+    let coarse = Lattice::from_int_cols(p.space(s).space.clone(), &[&[1, 1], &[1, 4]]).unwrap();
+    let l2 = p.add_lattice("L2", s, coarse.clone());
+    let dom = box_dom(s, l, &[(0, 5), (0, 5)]);
+    let input = TableValue {
+        lattice: l,
+        entries: (0..6)
+            .flat_map(|i| (0..6).map(move |j| (vec![i, j], Value::Int(10 * i + j))))
+            .collect(),
+    };
+    let reps = coarse
+        .cosets_in(&p.lattice(l).lattice)
+        .unwrap()
+        .representatives()
+        .unwrap();
+    for (i, rep) in reps.iter().enumerate() {
+        let DomExpr::PolyAtLattice { poly, .. } = dom.clone() else {
+            unreachable!()
+        };
+        let target = DomExpr::PolyAtLattice {
+            lattice: l2,
+            poly: PolyExpr::Translate {
+                poly: Box::new(poly),
+                shift: rep.neg(),
+            },
+        };
+        function(
+            &mut p,
+            &format!("split{i}"),
+            vec![],
+            vec![ArgDecl::new("a", table_ty(dom.clone(), Ty::Int))],
+            table_ty(target.clone(), Ty::Int),
+            Expr::new(ExprKind::TableFor {
+                var: "n".into(),
+                dom: target,
+                body: Box::new(Expr::new(ExprKind::Index {
+                    table: Box::new(Expr::var("a")),
+                    index: IndexExpr::shifted("n", rep.clone()),
+                })),
+                layout: LayoutHint::Packed,
+            }),
+        );
+    }
+    function(
+        &mut p,
+        "input",
+        vec![],
+        vec![],
+        table_ty(dom.clone(), Ty::Int),
+        Expr::new(ExprKind::TableFor {
+            var: "n".into(),
+            dom: dom.clone(),
+            body: Box::new(Expr::binary(
+                BinaryOp::Add,
+                Expr::binary(BinaryOp::Mul, Expr::int(10), coord("n", 0)),
+                coord("n", 1),
+            )),
+            layout: LayoutHint::Affine,
+        }),
+    );
+    let ctx = Context::new();
+    let mut driver = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, rep) in reps.iter().enumerate() {
+        let t = table(
+            eval_function(
+                &ctx,
+                &p,
+                &format!("split{i}"),
+                &[],
+                &[Value::Table(input.clone())],
+            )
+            .unwrap(),
+        );
+        driver.push_str(&checks(&t, &format!("split{i}(input())"), t.len()));
+        for (k, v) in t.entries {
+            let x = coarse
+                .to_ambient_coords(&RatVec::from_ints(&k))
+                .unwrap()
+                .add(rep)
+                .unwrap();
+            let key = x
+                .as_slice()
+                .iter()
+                .map(|r| r.num().to_string().parse::<i64>().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(input.get(&key), Some(&v));
+            assert!(seen.insert(key));
+        }
+    }
+    assert_eq!(seen.len(), input.len());
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn hexagonal_sampling() {
+    let ctx = Context::new();
+    let mut p = Program::new();
+    let a2 = Lattice::hexagonal_a2();
+    let dual = a2.dual().unwrap();
+    let s = p.add_space("A2 space", a2.space().clone());
+    let primal = p.add_lattice("A2", s, a2.clone());
+    let l = p.add_lattice("dual", s, dual.clone());
+    let fine = p.add_lattice("fine", s, dual.scale(&Rat::new(1, 2)).unwrap());
+    let hex = PolyExpr::Voronoi(primal);
+    let window = PolyExpr::BoxClosed {
+        space: s,
+        bounds: vec![(Rat::from_int(-2), Rat::from_int(2)); 2],
+    };
+    let dom = DomExpr::PolyAtLattice {
+        poly: window.clone(),
+        lattice: l,
+    };
+    let field_ty = Ty::Bandlimited {
+        poly: hex.clone(),
+        lattice: l,
+        window: window.clone(),
+    };
+    let x0 = dual
+        .to_ambient_coords(&RatVec::from_ints(&[1, 0]))
+        .unwrap()
+        .to_f64_vec();
+    let shifted = |coords: &[f64]| {
+        coords
+            .iter()
+            .zip(&x0)
+            .map(|(x, y)| x - y)
+            .collect::<Vec<_>>()
+    };
+    let x0_expr = Expr::new(ExprKind::VecLit {
+        space: s,
+        elements: x0.iter().copied().map(Expr::float).collect(),
+    });
+    let samples = Expr::new(ExprKind::TableFor {
+        var: "n".into(),
+        dom: dom.clone(),
+        body: Box::new(Expr::new(ExprKind::FourierEval {
+            poly: hex.clone(),
+            arg: Box::new(Expr::binary(
+                BinaryOp::VecSub,
+                Expr::new(ExprKind::IndexToVecR("n".into())),
+                x0_expr,
+            )),
+            inverse: true,
+        })),
+        layout: LayoutHint::Affine,
+    });
+    function(
+        &mut p,
+        "make",
+        vec![],
+        vec![],
+        field_ty.clone(),
+        Expr::new(ExprKind::BandlimitedMake {
+            poly: hex.clone(),
+            lattice: l,
+            window: window.clone(),
+            samples: Box::new(samples),
+        }),
+    );
+    for (name, inverse) in [("forward", false), ("inverse", true)] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![ArgDecl::new("x", Ty::VecR { space: s, dim: 2 })],
+            Ty::Complex,
+            Expr::new(ExprKind::FourierEval {
+                poly: hex.clone(),
+                arg: Box::new(Expr::var("x")),
+                inverse,
+            }),
+        );
+    }
+    function(
+        &mut p,
+        "samples",
+        vec![],
+        vec![ArgDecl::new("f", field_ty.clone())],
+        table_ty(dom, Ty::Complex),
+        Expr::new(ExprKind::BandlimitedSamples(Box::new(Expr::var("f")))),
+    );
+    let product_ty = Ty::Bandlimited {
+        poly: PolyExpr::MinkowskiSum(Box::new(hex.clone()), Box::new(hex)),
+        lattice: fine,
+        window,
+    };
+    function(
+        &mut p,
+        "product",
+        vec![],
+        vec![ArgDecl::new("f", field_ty.clone())],
+        product_ty.clone(),
+        Expr::new(ExprKind::BandlimitedMulResample {
+            lhs: Box::new(Expr::var("f")),
+            rhs: Box::new(Expr::var("f")),
+            out_lattice: fine,
+        }),
+    );
+    for (name, ty) in [("eval", field_ty), ("eval_product", product_ty)] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![
+                ArgDecl::new("f", ty),
+                ArgDecl::new("x", Ty::VecR { space: s, dim: 2 }),
+            ],
+            Ty::Complex,
+            Expr::new(ExprKind::BandlimitedEval {
+                field: Box::new(Expr::var("f")),
+                point: Box::new(Expr::var("x")),
+            }),
+        );
+    }
+    let mut eval = Evaluator::new(&ctx, &p);
+    let mut driver = String::from("let field=make(); let prod=product(field.clone());");
+    let field = eval.call("make", &[], &[]).unwrap();
+    let sample_values = table(
+        eval.call("samples", &[], std::slice::from_ref(&field))
+            .unwrap(),
+    );
+    driver.push_str("let sample_table=samples(field.clone());");
+    for (k, v) in sample_values.entries {
+        let c = complex(v);
+        write!(
+            driver,
+            "assert!((*sample_table.get(&{k:?})-Complex::new({:?},{:?})).norm()<1e-11);",
+            c.re, c.im
+        )
+        .unwrap();
+    }
+    let kernel = poly_geom::PolyFourier::compile(&a2.voronoi_cell(&ctx).unwrap()).unwrap();
+    for coords in [vec![0.19, -0.23], vec![0.0, 0.0], vec![0.5, 0.5]] {
+        let input = coords.clone();
+        for name in ["forward", "inverse"] {
+            let actual = complex(
+                eval.call(
+                    name,
+                    &[],
+                    &[Value::VecR {
+                        space: s,
+                        coords: coords.clone(),
+                    }],
+                )
+                .unwrap(),
+            );
+            write!(
+                driver,
+                "assert!(({name}({input:?})-Complex::new({:?},{:?})).norm()<1e-11);",
+                actual.re, actual.im
+            )
+            .unwrap();
+        }
+        let expected = kernel.eval_inverse(&shifted(&coords)).unwrap();
+        let actual = complex(
+            eval.call(
+                "eval",
+                &[],
+                &[field.clone(), Value::VecR { space: s, coords }],
+            )
+            .unwrap(),
+        );
+        assert!((actual - expected).norm() < 1e-10);
+        write!(
+            driver,
+            "assert!((eval(field.clone(),{input:?})-Complex::new({:?},{:?})).norm()<1e-11);",
+            actual.re, actual.im
+        )
+        .unwrap();
+    }
+    let product = eval.call("product", &[], &[field]).unwrap();
+    let Value::Bandlimited(ref result) = product else {
+        panic!("field")
+    };
+    assert_eq!(result.lattice, fine);
+    for (k, v) in &result.samples.entries {
+        let c = complex(v.clone());
+        write!(
+            driver,
+            "assert!((*prod.samples.get(&{k:?})-Complex::new({:?},{:?})).norm()<1e-11);",
+            c.re, c.im
+        )
+        .unwrap();
+    }
+    assert!(
+        result
+            .poly
+            .is_equal(
+                &a2.voronoi_cell(&ctx)
+                    .unwrap()
+                    .scale(&Rat::from_int(2))
+                    .unwrap()
+            )
+            .unwrap()
+    );
+    for k in [vec![0, 0], vec![1, 0], vec![0, 1]] {
+        let coords = p
+            .lattice(fine)
+            .lattice
+            .to_ambient_coords(&RatVec::from_ints(&k))
+            .unwrap()
+            .to_f64_vec();
+        let input = coords.clone();
+        let expected = kernel.eval_inverse(&shifted(&coords)).unwrap();
+        let actual = complex(
+            eval.call(
+                "eval_product",
+                &[],
+                &[product.clone(), Value::VecR { space: s, coords }],
+            )
+            .unwrap(),
+        );
+        assert!((actual - expected * expected).norm() < 1e-10);
+        write!(
+            driver,
+            "assert!((eval_product(prod.clone(),{input:?})-Complex::new({:?},{:?})).norm()<1e-11);",
+            actual.re, actual.im
+        )
+        .unwrap();
+    }
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn volume_and_symbolic_coefficients() {
+    let (mut p, s, l) = setup(1);
+    let poly = PolyExpr::ParamBox {
+        space: s,
+        bounds: vec![(ParamAff::constant(0), ParamAff::var("N"))],
+        half_open: false,
+    };
+    function(
+        &mut p,
+        "volume",
+        vec![ParamDecl::new("N")],
+        vec![],
+        Ty::Float,
+        Expr::new(ExprKind::Vol(poly.clone())),
+    );
+    let dom = DomExpr::PolyAtLattice { poly, lattice: l };
+    function(
+        &mut p,
+        "weighted",
+        vec![ParamDecl::new("N")],
+        vec![ArgDecl::new("weight", Ty::Float)],
+        Ty::Float,
+        Expr::new(ExprKind::ClosedSum {
+            var: "i".into(),
+            dom,
+            body: Box::new(Expr::binary(
+                BinaryOp::Mul,
+                Expr::var("weight"),
+                Expr::unary(UnaryOp::IntToFloat, coord("i", 0)),
+            )),
+        }),
+    );
+    let ctx = Context::new();
+    let mut driver = String::new();
+    for n in [1, 10, 100_000] {
+        let Value::Float(v) = eval_function(&ctx, &p, "volume", &[n], &[]).unwrap() else {
+            panic!("volume")
+        };
+        let Value::Float(w) =
+            eval_function(&ctx, &p, "weighted", &[n], &[Value::Float(0.125)]).unwrap()
+        else {
+            panic!("weighted sum")
+        };
+        write!(
+            driver,
+            "assert_eq!(volume({n}),{v:?});assert_eq!(weighted({n},0.125),{w:?});"
+        )
+        .unwrap();
+    }
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn physical_layout_expressions() {
+    use poly_codegen::layout::{LayoutStrategy, plan_layout};
+    let ctx = Context::new();
+    let lattice = Lattice::standard(AmbientSpace::euclidean(2));
+    let names = vec!["N".into()];
+    let triangle = poly_geom::Dom::from_lattice_coords(
+        lattice.clone(),
+        names.clone(),
+        ctx.read_set("[N] -> { [i,j] : 0 <= j <= i < N }").unwrap(),
+    )
+    .unwrap();
+    let packed = plan_layout(&triangle, &LayoutHint::Packed).unwrap();
+    assert_eq!(packed.strategy, LayoutStrategy::PackedEhrhart);
+    for n in 0..=12 {
+        assert_eq!(packed.alloc_size(&[n]).unwrap(), (n * (n + 1) / 2) as usize);
+        for i in 0..n {
+            for j in 0..=i {
+                assert_eq!(
+                    packed.flat_index(&[n], &[i, j]).unwrap(),
+                    (i * (i + 1) / 2 + j) as usize
+                );
+            }
+        }
+    }
+    let band = poly_geom::Dom::from_lattice_coords(
+        lattice,
+        names,
+        ctx.read_set("[N] -> { [i,j] : 0 <= i,j < N and -1 <= j-i <= 1 }")
+            .unwrap(),
+    )
+    .unwrap();
+    let affine = plan_layout(&band, &LayoutHint::Affine).unwrap();
+    assert_eq!(affine.strategy, LayoutStrategy::AffineBox);
+    assert_eq!(affine.alloc_size(&[0]).unwrap(), 0);
+    assert_eq!(affine.alloc_size(&[50]).unwrap(), 150);
+    let mut addresses = std::collections::BTreeSet::new();
+    for i in 0i64..50 {
+        for j in (i - 1).max(0)..=(i + 1).min(49) {
+            let address = affine.flat_index(&[50], &[i, j]).unwrap();
+            assert!(address < 150 && addresses.insert(address));
+        }
+    }
+}
+
+#[test]
+fn checked_entry_points_and_empty_domain() {
+    use poly_codegen::{Backend, CodegenOptions, RustBackend};
+    let (mut p, _, l) = setup(1);
+    let dom = DomExpr::Empty(l);
+    function(
+        &mut p,
+        "empty",
+        vec![],
+        vec![],
+        Ty::Table {
+            dom: dom.clone(),
+            elem: Box::new(Ty::Int),
+            layout: LayoutHint::Packed,
+        },
+        Expr::new(ExprKind::TableFor {
+            var: "n".into(),
+            dom: dom.clone(),
+            body: Box::new(coord("n", 0)),
+            layout: LayoutHint::Packed,
+        }),
+    );
+    function(
+        &mut p,
+        "empty_sum",
+        vec![],
+        vec![],
+        Ty::Int,
+        Expr::new(ExprKind::Sum {
+            var: "n".into(),
+            dom,
+            body: Box::new(coord("n", 0)),
+        }),
+    );
+    let ctx = Context::new();
+    let opts = CodegenOptions::default();
+    let checked = poly_typeck::check_program(&ctx, &p, opts.typeck).unwrap();
+    let module = poly_codegen::lower_program(&ctx, &p, &checked).unwrap();
+    assert_eq!(module.layouts.len(), 1);
+    assert!(module.loops.iter().all(|l| l.ast.is_none()));
+    let standalone = RustBackend.emit_module(&module).unwrap();
+    assert_eq!(
+        standalone,
+        poly_codegen::emit_rust_checked(&ctx, &p, &checked, true).unwrap()
+    );
+    let bare = poly_codegen::emit_rust_checked(&ctx, &p, &checked, false).unwrap();
+    assert!(!bare.contains("pub struct Complex"));
+    let expected = table(eval_function(&ctx, &p, "empty", &[], &[]).unwrap());
+    assert_eq!(
+        eval_function(&ctx, &p, "empty_sum", &[], &[]).unwrap(),
+        Value::Int(0)
+    );
+    let mut driver = checks(&expected, "empty()", 0);
+    driver.push_str("assert_eq!(empty_sum(),0);");
+    execute(&ctx, &p, &driver);
+}
