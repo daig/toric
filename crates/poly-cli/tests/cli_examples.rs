@@ -8,12 +8,13 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const EXAMPLES: [&str; 5] = [
+const EXAMPLES: [&str; 6] = [
     "01_bcc_shannon_dealiasing.poly",
     "02_hexagonal_a2_sampling.poly",
     "03_robins_ehrhart_brion.poly",
     "04_wavefront_and_packed_tri.poly",
     "05_permutohedron_stokes_polar.poly",
+    "06_cosets_congruences_dft.poly",
 ];
 
 struct Scratch(PathBuf);
@@ -207,6 +208,49 @@ fn run_discrete_examples() {
     assert_eq!(run(3, &["--fn", "packed_sum", "--params", "5"]), "60");
     assert!(run(3, &["--fn", "packed", "--params", "5"]).contains("15 entries"));
     assert!(run(3, &["--fn", "band", "--params", "5"]).contains("13 entries"));
+}
+
+#[test]
+fn run_coset_and_congruence_examples() {
+    assert_eq!(run(5, &["--fn", "coset_order"]), "3");
+    near(
+        run(5, &["--fn", "dft_parseval_conv_residual"])
+            .parse()
+            .unwrap(),
+        0.0,
+    );
+    assert_eq!(
+        run(5, &["--fn", "red_count", "--params", "1000001"]),
+        "500001000001"
+    );
+    assert_eq!(
+        run(5, &["--fn", "checkerboard_alternating", "--params", "7"]),
+        "1"
+    );
+    assert_eq!(
+        run(5, &["--fn", "checkerboard_alternating", "--params", "8"]),
+        "0"
+    );
+    assert_eq!(
+        run(
+            5,
+            &[
+                "--fn",
+                "periodic_transform",
+                "--params",
+                "300000",
+                "--arg",
+                "[0,0]",
+            ],
+        ),
+        "240000000000-45000000000i"
+    );
+    near(
+        run(5, &["--fn", "periodic_residual", "--arg", "[0.19,-0.31]"])
+            .parse()
+            .unwrap(),
+        0.0,
+    );
 }
 
 #[test]

@@ -74,10 +74,19 @@ Stress-testing `poly` across all 15 chapters of Sinai Robins' *Fourier Analysis 
 
 ---
 
-## 5. Remaining High-Leverage v2 Candidates
+## 5. v2 Pass 3 — First-Class Finite Coset Quotients, Congruence `Dom`s, & Multi-Buffer Coset Layouts (Completed)
 
-1. **First-Class Finite Coset Quotient Index Sets (`L_fine / L_coarse : Ix`), Congruence `Dom`s, & Coset-Split Multi-Buffer Layouts:**
-   Expose `CosetGroup` (`type Coset = Z^2 / L2;`, `g.offset()`, `g.dual_freq()`) in surface syntax alongside discrete congruence domains and automatic coset-split SIMD buffers.
+1. **First-Class Finite Quotient Groups & Pontryagin Duality (`poly-geom`, `poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
+   - Added Stage-0 quotient declarations `coset C = L_fine / L_coarse;` / `type C = L_fine / L_coarse;` and Pontryagin duals `C.dual()` ($\mathcal{L}_{\text{coarse}}^* / \mathcal{L}_{\text{fine}}^*$) backed by exact sequential HNF Euclidean floor-division arithmetic (handling non-diagonal cyclic carries without $M \times M$ lookup tables) and exact mod-1 rational character pairings `character(g, gamma)` / `inv_character(g, gamma)`.
+   - Added `Ty::Coset` and `Ty::CosetTable` (`for g in C => ...`, `sum g in C => ...`, cyclic convolution `b[g - h]`, total periodic projections `taps[C(n)]`, and `a[x + g]` verified via `isl` over `C`'s canonical representative box), plus compile-time unrolled `coset_sum g in C => ...` with `(D - g) @ L_coarse` enabling $O(1)$ Discrete Brion collapse of periodic-weight exponential sums.
 
-2. **Parametric `fourier(t * P + v)` (Robins Lemmas 3.3–3.4), Stage-2 $\to$ Stage-1 Existential Unpacking, & Full `Bandlimited` Hilbert Space:**
+2. **Presburger Congruence `Dom` Comprehensions & Multi-Buffer Coset-Split Layouts (`poly-geom`, `poly-codegen`, `poly-syntax`):**
+   - Added ambient-coordinate Presburger quasi-affine `Dom` comprehensions `dom D[...] = { [x, y] in L | ... }` (`<, <=, >, >=, ==, !=`, Euclidean `/` and `%`, `and`, `or`, `not`) and discrete sublattice restrictions `D @ L_coarse`, alongside full lifted-division dimension support in `__poly_rt::precise_cones_poly`.
+   - Upgraded `Table<T>` to multi-buffer `buffers: Vec<Vec<T>>` with explicit `#[layout(coset(L_coarse | C))]` (achieving 100% exact allocation density $\lceil N^2/2 \rceil$ on `Red[N]` over `2 * Z^2`) and automatic coset-splitting in default `Layout::Affine` for fractional non-diagonal superlattices over $\mathcal{L} \cap \mathbb{Z}^d$ (`[0, N)^3 @ BCC` cut $4\times$ from $8N^3 \to 2N^3$ across two dense Cartesian $\mathbb{Z}^3$ buffers), showcased in `examples/06_cosets_congruences_dft.poly`.
+
+---
+
+## 6. Remaining High-Leverage v2 Candidates
+
+1. **Parametric `fourier(t * P + v)` (Robins Lemmas 3.3–3.4), Stage-2 $\to$ Stage-1 Existential Unpacking, & Full `Bandlimited` Hilbert Space:**
    Compile dilated/translated continuous Fourier transforms via analytic stretch/modulation, unpack runtime integers into Stage-1 proof contexts, and extend `Bandlimited<P, L, W>` with field addition over NNC spectral unions `P | Q`, Parseval inner products `f.inner(g)` (Robins Thm. 15.2), and exact lattice $\lambda_1(\mathcal{L}), \rho(\mathcal{L})$ invariants.
