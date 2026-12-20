@@ -5,9 +5,9 @@ use poly_geom::{
 };
 use poly_ir::{
     ArgDecl, BinaryOp, CosetDef, CosetId, DomDef, DomExpr, DomId, Expr, ExprKind, FuncDef,
-    GeoPredicate, IndexExpr, LatticeDef, LatticeId, LayoutHint, ParamAff, ParamConstraint,
-    ParamDecl, ParamStaticAssert, PolyDef, PolyExpr, PolyId, PresburgerExpr, PresburgerPred,
-    Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
+    GeoPredicate, IndexExpr, LatticeDef, LatticeId, LatticeInvariantOp, LayoutHint, ParamAff,
+    ParamConstraint, ParamDecl, ParamStaticAssert, PolyDef, PolyExpr, PolyId, PresburgerExpr,
+    PresburgerPred, Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
 };
 use std::collections::BTreeMap;
 
@@ -41,6 +41,49 @@ struct Lower {
 
 // Space, polytope, inverse transform, Hausdorff measure.
 type Kernel = (SpaceId, PolyExpr, bool, bool);
+
+fn band_sum(lhs: Ty, rhs: Ty) -> Option<Ty> {
+    let Ty::Bandlimited {
+        poly,
+        lattice,
+        window,
+    } = lhs
+    else {
+        return None;
+    };
+    let Ty::Bandlimited {
+        poly: other,
+        window: other_window,
+        ..
+    } = rhs
+    else {
+        return None;
+    };
+    Some(Ty::Bandlimited {
+        poly: if poly == other {
+            poly
+        } else {
+            PolyExpr::Union(Box::new(poly), Box::new(other))
+        },
+        lattice,
+        window: if window == other_window {
+            window
+        } else {
+            PolyExpr::Intersect(Box::new(window), Box::new(other_window))
+        },
+    })
+}
+
+fn lattice_invariant(name: &str) -> Option<LatticeInvariantOp> {
+    Some(match name {
+        "min_norm_sq" => LatticeInvariantOp::MinNormSq,
+        "lambda1" => LatticeInvariantOp::Lambda1,
+        "packing_radius" => LatticeInvariantOp::PackingRadius,
+        "kissing_number" => LatticeInvariantOp::KissingNumber,
+        "packing_density" => LatticeInvariantOp::PackingDensity,
+        _ => return None,
+    })
+}
 
 fn fourier_flags(name: &str) -> Option<(bool, bool)> {
     match name {
@@ -1085,12 +1128,29 @@ impl Lower {
         Ok(())
     }
     fn attributes(&mut self) -> Result<(LayoutHint, Option<ScheduleHint>)> {
+        let (layout, schedule, param) = self.block_attributes()?;
+        if param {
+            return Err(self
+                .parser
+                .error("#[param] is only valid on `let` bindings"));
+        }
+        Ok((layout, schedule))
+    }
+    fn block_attributes(&mut self) -> Result<(LayoutHint, Option<ScheduleHint>, bool)> {
         let mut layout = LayoutHint::Affine;
         let mut schedule = None;
+        let mut has_hint = false;
         while self.parser.eat("#") {
             self.parser.expect("[")?;
             let n = self.parser.expr(0)?;
             self.parser.expect("]")?;
+            if n.atom() == Some("param") {
+                if has_hint || self.parser.peek() == "#" {
+                    return Err(n.error("#[param] is only valid on `let` bindings"));
+                }
+                return Ok((layout, schedule, true));
+            }
+            has_hint = true;
             match call(&n)? {
                 ("layout", [hint]) => {
                     layout = match hint.atom() {
@@ -1125,7 +1185,7 @@ impl Lower {
                 _ => return Err(n.error("unknown attribute")),
             }
         }
-        Ok((layout, schedule))
+        Ok((layout, schedule, false))
     }
     fn ty(&mut self) -> Result<Ty> {
         let (layout, _) = self.attributes()?;
@@ -1270,9 +1330,76 @@ impl Lower {
         });
         Ok(())
     }
+    fn let_param(&mut self, expected: Option<&Ty>, start: usize) -> Result<Expr> {
+        let span = self.parser.span();
+        let name = self.parser.name()?;
+        if self.parser.eat(":") && self.ty()? != Ty::Int {
+            return Err(self.parser.error("#[param] binding must have type Int"));
+        }
+        if self.params.iter().any(|p| p.name == name) {
+            return Err(self
+                .parser
+                .error(format!("cannot shadow active Stage-1 parameter `{name}`")));
+        }
+        self.parser.expect("=")?;
+        let value = self.value(Some(&Ty::Int))?;
+        self.parser.expect(";")?;
+        let saved = (
+            self.params.clone(),
+            self.locals.clone(),
+            self.coords.clone(),
+            self.poly_locals.clone(),
+            self.kernels.clone(),
+            self.coset_sum_vars.clone(),
+        );
+        self.locals.remove(&name);
+        self.coords.remove(&name);
+        self.poly_locals.remove(&name);
+        self.kernels.remove(&name);
+        self.coset_sum_vars.remove(&name);
+        self.params.push(ParamDecl {
+            name: name.clone(),
+            span,
+        });
+        let body = self.block(expected);
+        (
+            self.params,
+            self.locals,
+            self.coords,
+            self.poly_locals,
+            self.kernels,
+            self.coset_sum_vars,
+        ) = saved;
+        Ok(Expr::with_span(
+            ExprKind::LetParam {
+                name,
+                value: Box::new(value),
+                body: Box::new(body?),
+            },
+            self.parser.since(start),
+        ))
+    }
     fn block(&mut self, expected: Option<&Ty>) -> Result<Expr> {
         let start = self.parser.span().start;
-        if self.parser.eat("let") {
+        let leading = self.parser.peek() == "#";
+        let (layout, schedule, param) = self.block_attributes()?;
+        let has_let = self.parser.eat("let");
+        if param && !has_let {
+            return Err(self.parser.error("#[param] requires a `let` binding"));
+        }
+        if has_let {
+            let trailing = self.parser.peek() == "#";
+            let after_param = trailing && self.block_attributes()?.2;
+            if leading && (trailing || !param) || (trailing && !after_param) {
+                return Err(self.parser.error(if param || after_param {
+                    "#[param] is only valid on `let` bindings"
+                } else {
+                    "layout and tile attributes cannot annotate a `let` binding"
+                }));
+            }
+            if param || after_param {
+                return self.let_param(expected, start);
+            }
             let name = self.parser.name()?;
             let ty = if self.parser.eat(":") {
                 Some(self.ty()?)
@@ -1303,7 +1430,6 @@ impl Lower {
             let value = self.value(ty.as_ref())?;
             return self.let_tail(name, ty, value, expected, start);
         }
-        let (layout, schedule) = self.attributes()?;
         if self.parser.eat("rec") {
             let name = self.parser.name()?;
             self.parser.expect(":")?;
@@ -1579,6 +1705,45 @@ impl Lower {
                 let ty = ty.clone().or_else(|| self.expr_ty(value))?;
                 self.body_ty(name, ty, body)
             }
+            ExprKind::LatticeInvariant { op, .. } => {
+                Some(if *op == LatticeInvariantOp::KissingNumber {
+                    Ty::Int
+                } else {
+                    Ty::Float
+                })
+            }
+            ExprKind::BandlimitedScale { field, .. } => self.expr_ty(field),
+            ExprKind::BandlimitedAdd { lhs, rhs, .. } => {
+                band_sum(self.expr_ty(lhs)?, self.expr_ty(rhs)?)
+            }
+            ExprKind::BandlimitedResample { field, out_lattice } => {
+                let Ty::Bandlimited { poly, window, .. } = self.expr_ty(field)? else {
+                    return None;
+                };
+                Some(Ty::Bandlimited {
+                    poly,
+                    lattice: *out_lattice,
+                    window,
+                })
+            }
+            ExprKind::BandlimitedModulate { field, shift } => {
+                let Ty::Bandlimited {
+                    poly,
+                    lattice,
+                    window,
+                } = self.expr_ty(field)?
+                else {
+                    return None;
+                };
+                Some(Ty::Bandlimited {
+                    poly: PolyExpr::Translate {
+                        poly: Box::new(poly),
+                        shift: shift.clone(),
+                    },
+                    lattice,
+                    window,
+                })
+            }
             ExprKind::FacetSum {
                 facet_poly,
                 normal_var,
@@ -1636,6 +1801,7 @@ impl Lower {
             | ExprKind::ComplexLit(_)
             | ExprKind::HausdorffFourierEval { .. }
             | ExprKind::FourierEval { .. }
+            | ExprKind::BandlimitedInner { .. }
             | ExprKind::BandlimitedEval { .. } => Some(Ty::Complex),
             ExprKind::BoolLit(_) => Some(Ty::Bool),
             ExprKind::IndexToVecR(n) => {
@@ -1684,6 +1850,19 @@ impl Lower {
                 } else {
                     let a = self.expr_ty(a)?;
                     let b = self.expr_ty(b)?;
+                    if matches!(a, Ty::Bandlimited { .. }) || matches!(b, Ty::Bandlimited { .. }) {
+                        return match op {
+                            BinaryOp::Add | BinaryOp::Sub => band_sum(a, b),
+                            BinaryOp::Mul | BinaryOp::Div => {
+                                Some(if matches!(a, Ty::Bandlimited { .. }) {
+                                    a
+                                } else {
+                                    b
+                                })
+                            }
+                            _ => None,
+                        };
+                    }
                     if a == Ty::Complex || b == Ty::Complex {
                         Some(Ty::Complex)
                     } else if a == Ty::Float || b == Ty::Float {
@@ -1694,7 +1873,9 @@ impl Lower {
                 }
             }
             ExprKind::If { then_br, .. } => self.expr_ty(then_br),
-            ExprKind::Sum { body, .. } | ExprKind::ClosedSum { body, .. } => self.expr_ty(body),
+            ExprKind::LetParam { body, .. }
+            | ExprKind::Sum { body, .. }
+            | ExprKind::ClosedSum { body, .. } => self.expr_ty(body),
             ExprKind::TableMatch {
                 dom, arms, layout, ..
             } => Some(Ty::Table {
@@ -2228,6 +2409,17 @@ impl Lower {
         }
         let (name, param_args) = reference(base)?;
         if param_args.is_empty() {
+            if let [a] = args
+                && let Some(op) = lattice_invariant(name)
+            {
+                return Ok(Expr::with_span(
+                    ExprKind::LatticeInvariant {
+                        op,
+                        lattice: self.lattice(a)?,
+                    },
+                    n.span,
+                ));
+            }
             if args.is_empty()
                 && let Some(cid) = name
                     .strip_suffix("::zero")
@@ -2265,6 +2457,18 @@ impl Lower {
             ("hausdorff_vol", [a]) => ExprKind::HausdorffVol(self.poly(a)?.1),
             ("vol", [a]) => ExprKind::Vol(self.poly(a)?.1),
             ("det", [a]) => ExprKind::LatticeDet(self.lattice(a)?),
+            ("inner", [a, b]) => ExprKind::BandlimitedInner {
+                lhs: Box::new(self.runtime(a, None)?),
+                rhs: Box::new(self.runtime(b, None)?),
+            },
+            ("resample", [f, l]) => ExprKind::BandlimitedResample {
+                field: Box::new(self.runtime(f, None)?),
+                out_lattice: self.lattice(l)?,
+            },
+            ("modulate", [f, shift]) => ExprKind::BandlimitedModulate {
+                field: Box::new(self.runtime(f, None)?),
+                shift: vector(shift)?,
+            },
             ("bandlimited", [p, l, w, s]) => ExprKind::BandlimitedMake {
                 poly: self.poly(p)?.1,
                 lattice: self.lattice(l)?,

@@ -580,18 +580,13 @@ fn polar_and_convex_hull() {
 
 #[test]
 fn geometry_diagnostics() {
-    for (function, message) in [
-        ("fn bad() -> Float { vol(polar(P)) }", "origin"),
-        (
-            "fn bad[t: Int | t >= 1]() -> Complex { hausdorff_fourier(t * P)([0,0]) }",
-            "hausdorff_fourier requires a non-parametric",
-        ),
-    ] {
-        let source = format!("poly P = {{ [x,y]: R^2 | 0 <= x <= 1 and 0 <= y <= 1 }}; {function}");
-        let p = parse_program(&source).unwrap();
-        let errors = check_program(&isl::Context::new(), &p, TypeckOptions::default()).unwrap_err();
-        assert!(errors[0].to_string().contains(message), "{errors:?}");
-    }
+    let p = parse_program(
+        "poly P = { [x,y]: R^2 | 0 <= x <= 1 and 0 <= y <= 1 };
+        fn bad() -> Float { vol(polar(P)) }",
+    )
+    .unwrap();
+    let errors = check_program(&isl::Context::new(), &p, TypeckOptions::default()).unwrap_err();
+    assert!(errors[0].to_string().contains("origin"), "{errors:?}");
     for (body, message) in [
         (
             "facet_sum (F,F) in P => dim(F)",
@@ -843,4 +838,194 @@ fn coset_shifts_and_presburger_arithmetic() {
     assert_eq!(apply("count"), Value::Int(25));
     assert_eq!(apply("size"), Value::Int(4));
     assert_eq!(apply("distance"), Value::Float(4.0));
+}
+
+#[test]
+fn parametric_fourier_kernels() {
+    let p = checked(
+        r"
+        poly P = conv([0,0],[1,0],[0,1]);
+        poly Perm3 = conv([1,2,3],[1,3,2],[2,1,3],[2,3,1],[3,1,2],[3,2,1]);
+        fn planar[t: Int | t >= 1](xi: R^2) -> (Complex, Complex) {
+            let k = fourier(t * P);
+            (fourier(t * P + [1,-1])(xi), k(xi))
+        }
+        fn intrinsic[t: Int | t >= 1](xi: R^3) -> (Complex, Complex) {
+            let k = hausdorff_fourier(t * Perm3);
+            (hausdorff_fourier(t * Perm3)(xi), k(xi))
+        }
+    ",
+    );
+    let ctx = isl::Context::new();
+    for (name, space, dim, area) in [
+        ("planar", SpaceId(0), 2, 0.5),
+        ("intrinsic", SpaceId(1), 3, 3. * 3f64.sqrt()),
+    ] {
+        for t in [2_i32, 3] {
+            let xi = Value::VecR {
+                space,
+                coords: vec![0.; dim],
+            };
+            let Value::Tuple(pair) = eval_function(&ctx, &p, name, &[i64::from(t)], &[xi]).unwrap()
+            else {
+                panic!()
+            };
+            for value in pair {
+                assert!(
+                    (complex(&value) - Complex::from_real(area * f64::from(t * t))).norm() < 1e-10
+                );
+            }
+        }
+    }
+    // Translation by [1,-1] contributes a phase of -1 at this frequency.
+    let xi = Value::VecR {
+        space: SpaceId(0),
+        coords: vec![0.5, 0.],
+    };
+    let Value::Tuple(pair) = eval_function(&ctx, &p, "planar", &[2], &[xi]).unwrap() else {
+        panic!()
+    };
+    assert!(complex(&pair[1]).norm() > 0.1);
+    assert!((complex(&pair[0]) + complex(&pair[1])).norm() < 1e-10);
+}
+
+#[test]
+fn unpack_runtime_parameter() {
+    let p = checked(
+        r"
+        poly P = conv([0],[1]);
+        dom D[t: Int] = (t * P) @ Z^1;
+        fn count[t: Int | t >= 2]() -> Int { card(D[t]) }
+        fn dynamic(n: Int) -> Int {
+            #[param] let n: Int = n + 1;
+            if n >= 2 { count[n]() + card(D[n]) } else { 0 }
+        }
+        fn alternate(x: Int) -> Int { let #[param] n = x; n + 1 }
+    ",
+    );
+    let ctx = isl::Context::new();
+    for (name, input, expected) in [("dynamic", 0, 0), ("dynamic", 2, 8), ("alternate", 2, 3)] {
+        assert_eq!(
+            eval_function(&ctx, &p, name, &[], &[Value::Int(input)]).unwrap(),
+            Value::Int(expected)
+        );
+    }
+}
+
+#[test]
+fn parameter_diagnostics() {
+    for (body, message) in [
+        (
+            "#[param] let t = 1; t",
+            "cannot shadow active Stage-1 parameter `t`",
+        ),
+        ("#[param] let n: Float = 1; n", "must have type Int"),
+        ("#[param] 1", "requires a `let` binding"),
+        (
+            "#[layout(affine)] #[param] let n = 1; n",
+            "only valid on `let` bindings",
+        ),
+        (
+            "let #[param] #[tile(2)] n = 1; n",
+            "only valid on `let` bindings",
+        ),
+        ("#[layout(packed)] let n = 1; n", "cannot annotate"),
+    ] {
+        let errors = parse_program(&format!("fn bad[t: Int]() -> Int {{ {body} }}")).unwrap_err();
+        assert!(errors[0].message.contains(message), "{errors:?}");
+    }
+    let p = parse_program(
+        r"
+        dom D[t: Int] = { [x] in Z^1 | 0 <= x <= t };
+        fn bad(x: Int) -> D[1] => Int { #[param] let n = x; for i in D[n] => 1 }
+    ",
+    )
+    .unwrap();
+    let errors = check_program(&isl::Context::new(), &p, TypeckOptions::default()).unwrap_err();
+    assert!(
+        errors[0].to_string().contains("cannot escape"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn bandlimited_algebra() {
+    let geometry = r"
+        poly P = { [x]: R^1 | -1 <= 2*x <= 1 };
+        poly W = { [x]: R^1 | -2 <= x <= 2 };
+        dom D = W @ Z^1;
+    ";
+    let source = r"
+        fn algebra() -> (Complex,Complex,Complex,Complex,Complex,Complex,Complex,Float,Complex,Complex,Complex) {
+            let s: D => Complex = for n in D => inv_fourier(P)(n);
+            let f = bandlimited(P,Z^1,W,s);
+            let g = 2.0 * f;
+            ((-f).eval([0]), g.eval([0]), (f * 0.5).eval([0]), (f / 2.0).eval([0]),
+             (f + g).eval([0]), (f - g).eval([0]), f.inner(g), norm(f),
+             (f.resample(0.5 * Z^1) + f.modulate([1]).resample(0.5 * Z^1)).eval([0]),
+             inner(resample(modulate(f,[1/2]),0.5 * Z^1), resample(modulate(f,[1/2]),0.5 * Z^1)),
+             (2.0 * f + g).eval([0]))
+        }
+    ";
+    let p = checked(&format!("{geometry}{source}"));
+    let ctx = isl::Context::new();
+    let Value::Tuple(values) = eval_function(&ctx, &p, "algebra", &[], &[]).unwrap() else {
+        panic!()
+    };
+    // The nonzero sinc samples in [-2,2] are at 0, ±1/2 and ±3/2.
+    let energy = 0.5 + 40.0 / (9.0 * std::f64::consts::PI.powi(2));
+    for (value, expected) in values
+        .iter()
+        .zip([-1., 2., 0.5, 0.5, 3., -1., 2., 1., 2., energy, 4.])
+    {
+        if matches!(value, Value::Float(_)) {
+            assert_float(value, expected);
+        } else {
+            assert!(
+                (complex(value) - Complex::from_real(expected)).norm() < 1e-10,
+                "{values:?}"
+            );
+        }
+    }
+    let bad = parse_program(&format!(
+        "{geometry}
+        fn bad(f: Bandlimited<P,Z^1,W>) -> Complex {{ (f + f.modulate([1])).eval([0]) }}"
+    ))
+    .unwrap();
+    let errors = check_program(&ctx, &bad, TypeckOptions::default()).unwrap_err();
+    assert!(
+        matches!(errors[0].kind, TypeErrorKind::PackingFailed { .. }),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn lattice_invariants() {
+    use std::f64::consts::PI;
+    let p = checked(
+        r"
+        lattice A_2 = Lattice::hexagonal_a2();
+        lattice BCC = Lattice::bcc_3d();
+        lattice E8 = Lattice::e8();
+        fn invariants() -> (Float,Float,Float,Int,Float,Float,Float,Float,Int,Float) {
+            (A_2.min_norm_sq(), lambda1(A_2), packing_radius(BCC), kissing_number(BCC),
+             BCC.packing_density(), min_norm_sq(BCC), BCC.lambda1(), A_2.packing_radius(),
+             E8.kissing_number(), packing_density(E8))
+        }
+    ",
+    );
+    let Value::Tuple(v) = eval_function(&isl::Context::new(), &p, "invariants", &[], &[]).unwrap()
+    else {
+        panic!()
+    };
+    assert_float(&v[0], 1.);
+    assert_float(&v[1], 1.);
+    assert_float(&v[2], 3f64.sqrt() / 4.);
+    assert_eq!(v[3], Value::Int(8));
+    assert_float(&v[4], PI * 3f64.sqrt() / 8.);
+    assert_float(&v[5], 0.75);
+    assert_float(&v[6], 3f64.sqrt() / 2.);
+    assert_float(&v[7], 0.5);
+    assert_eq!(v[8], Value::Int(240));
+    assert_float(&v[9], PI.powi(4) / 384.);
 }
