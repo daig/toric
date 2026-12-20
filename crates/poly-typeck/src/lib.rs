@@ -1,1 +1,187 @@
-//! Presburger typechecker, geometric proof verifier, and recurrence dependence analyzer.
+#![forbid(unsafe_code)]
+// Public diagnostics carry geometric witnesses by value.
+#![allow(clippy::result_large_err)]
+//! Static verification of the geometric and runtime stages of poly IR.
+
+use poly_geom::{CoverageError, OverlapWitness, TilingFailure};
+use poly_ir::{Program, Span, Ty};
+use std::fmt;
+
+mod checker;
+mod geometry;
+pub use geometry::{resolve_dom_expr, resolve_poly_expr};
+
+#[derive(Clone, Copy, Debug)]
+pub struct TypeckOptions {
+    pub max_operations: u64,
+}
+impl Default for TypeckOptions {
+    fn default() -> Self {
+        Self {
+            max_operations: 500_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeError {
+    pub span: Span,
+    pub kind: TypeErrorKind,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeErrorKind {
+    UnknownIdentifier(String),
+    TypeMismatch {
+        expected: String,
+        actual: String,
+    },
+    InvalidOperation(String),
+    GeoError(String),
+    QuotaExceeded {
+        max_operations: u64,
+    },
+    PackingFailed {
+        witness: OverlapWitness,
+    },
+    TilingFailed {
+        failure: TilingFailure,
+    },
+    IndexOutOfBounds {
+        witness_coords: Option<Vec<i64>>,
+        message: String,
+    },
+    PartitionInvalid {
+        coverage: Option<CoverageError>,
+        message: String,
+    },
+    RecurrenceCycle {
+        table: String,
+        message: String,
+    },
+    NotAnalyticIntegrand {
+        reason: String,
+    },
+    NonInjectiveLayout {
+        message: String,
+    },
+    PredicateFailed {
+        message: String,
+    },
+}
+impl fmt::Display for TypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}..{}: ", self.span.start, self.span.end)?;
+        match &self.kind {
+            TypeErrorKind::UnknownIdentifier(name) => write!(f, "unknown identifier {name}"),
+            TypeErrorKind::TypeMismatch { expected, actual } => {
+                write!(f, "expected {expected}, got {actual}")
+            }
+            TypeErrorKind::InvalidOperation(s) | TypeErrorKind::GeoError(s) => f.write_str(s),
+            TypeErrorKind::QuotaExceeded { max_operations } => {
+                write!(f, "operation quota of {max_operations} exceeded")
+            }
+            TypeErrorKind::PackingFailed { witness } => write!(f, "packing failed: {witness}"),
+            TypeErrorKind::TilingFailed { failure } => write!(f, "tiling failed: {failure}"),
+            TypeErrorKind::IndexOutOfBounds {
+                message,
+                witness_coords,
+            } => write!(f, "{message}: {witness_coords:?}"),
+            TypeErrorKind::PartitionInvalid { coverage, message } => {
+                write!(f, "{message}: {coverage:?}")
+            }
+            TypeErrorKind::RecurrenceCycle { table, message } => {
+                write!(f, "recurrence {table}: {message}")
+            }
+            TypeErrorKind::NotAnalyticIntegrand { reason } => {
+                write!(f, "nonanalytic integrand: {reason}")
+            }
+            TypeErrorKind::NonInjectiveLayout { message }
+            | TypeErrorKind::PredicateFailed { message } => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for TypeError {}
+impl From<TypeErrorKind> for TypeError {
+    fn from(kind: TypeErrorKind) -> Self {
+        Self {
+            span: Span::default(),
+            kind,
+        }
+    }
+}
+impl From<isl::LimitError> for TypeError {
+    fn from(error: isl::LimitError) -> Self {
+        match error {
+            isl::LimitError::QuotaExceeded { max_operations } => {
+                TypeErrorKind::QuotaExceeded { max_operations }.into()
+            }
+            isl::LimitError::Aborted => TypeErrorKind::GeoError(error.to_string()).into(),
+        }
+    }
+}
+impl From<poly_geom::GeomError> for TypeError {
+    fn from(error: poly_geom::GeomError) -> Self {
+        match error {
+            poly_geom::GeomError::Limit(e) => e.into(),
+            poly_geom::GeomError::Isl(e) => e.into(),
+            _ => TypeErrorKind::GeoError(error.to_string()).into(),
+        }
+    }
+}
+impl From<isl::IslError> for TypeError {
+    fn from(error: isl::IslError) -> Self {
+        match error {
+            isl::IslError::Limit(limit)
+            | isl::IslError::Parse(isl::ParseError::Limit(limit))
+            | isl::IslError::Schedule(isl::ScheduleError::Limit(limit))
+            | isl::IslError::Scan(isl::ScanError::Limit(limit))
+            | isl::IslError::LexOpt(isl::LexOptError::Limit(limit)) => limit.into(),
+            _ => TypeErrorKind::GeoError(error.to_string()).into(),
+        }
+    }
+}
+type Result<T> = std::result::Result<T, TypeError>;
+
+#[derive(Clone, Debug)]
+pub enum AnalyticKind {
+    /// Polynomial weight on the exact Presburger summation domain.
+    Polynomial(isl::PwQPolynomial),
+    /// Validated exponential expression, including coefficients and affine phases.
+    Exponential { freq_expr_kind: poly_ir::ExprKind },
+}
+#[derive(Clone, Debug)]
+pub struct AnalyticSumInfo {
+    pub span: Span,
+    pub kind: AnalyticKind,
+    /// Runtime scalar name and corresponding formal polynomial parameter name.
+    pub scalar_parameters: Vec<(String, String)>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct CheckedProgram {
+    pub func_types: Vec<(String, Ty)>,
+    pub rec_schedules: Vec<(String, isl::Schedule)>,
+    pub closed_sums: Vec<AnalyticSumInfo>,
+    pub fourier_kernels: usize,
+}
+/// Verify a program under a scoped isl operation quota.
+pub fn check_program(
+    ctx: &isl::Context,
+    program: &Program,
+    options: TypeckOptions,
+) -> std::result::Result<CheckedProgram, Vec<TypeError>> {
+    ctx.with_max_operations(options.max_operations, |ctx| {
+        checker::check(ctx, program).map_err(Errors)
+    })
+    .map_err(|Errors(errors)| errors)
+}
+struct Errors(Vec<TypeError>);
+impl From<isl::LimitError> for Errors {
+    fn from(error: isl::LimitError) -> Self {
+        Self(vec![error.into()])
+    }
+}
+impl From<isl::ParseError> for TypeError {
+    fn from(error: isl::ParseError) -> Self {
+        isl::IslError::Parse(error).into()
+    }
+}
