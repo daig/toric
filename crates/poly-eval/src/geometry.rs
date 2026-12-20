@@ -2,14 +2,59 @@ use super::{
     DiscreteBrion, Dom, DomExpr, EvalResult, Evaluator, LatticeId, NncPoly, Params, PolyExpr,
     PolyFourier, Rat, RatVec, affine, param, parameters,
 };
-use poly_geom::HalfSpace;
+use poly_geom::{CosetGroup, HalfSpace, PresburgerExpr, PresburgerPred};
+use poly_ir::{CosetId, Program};
+
+pub(super) fn coset_group(program: &Program, id: CosetId) -> EvalResult<CosetGroup> {
+    let def = program.coset(id);
+    Ok(CosetGroup::new(
+        program.lattice(def.superlattice).lattice.clone(),
+        program.lattice(def.sublattice).lattice.clone(),
+    )?)
+}
+
+fn specialize_expr(expr: &mut PresburgerExpr, params: &Params) -> EvalResult<()> {
+    use PresburgerExpr::*;
+    match expr {
+        Param(name) => *expr = Const(Rat::from_int(param(params, name)?)),
+        Neg(a) | Scale(_, a) | Div(a, _) | Mod(a, _) => specialize_expr(a, params)?,
+        Add(a, b) | Sub(a, b) => {
+            specialize_expr(a, params)?;
+            specialize_expr(b, params)?;
+        }
+        Const(_) | Coord(_) => {}
+    }
+    Ok(())
+}
+fn specialize_pred(pred: &mut PresburgerPred, params: &Params) -> EvalResult<()> {
+    use PresburgerPred::*;
+    match pred {
+        Compare { lhs, rhs, .. } | NotEqual(lhs, rhs) => {
+            specialize_expr(lhs, params)?;
+            specialize_expr(rhs, params)?;
+        }
+        And(a, b) | Or(a, b) => {
+            specialize_pred(a, params)?;
+            specialize_pred(b, params)?;
+        }
+        Not(p) => specialize_pred(p, params)?,
+        True | False => {}
+    }
+    Ok(())
+}
 
 impl Evaluator<'_> {
+    pub(super) fn resolve_coset(&self, id: CosetId) -> EvalResult<CosetGroup> {
+        coset_group(self.program, id)
+    }
     pub(super) fn resolve_poly(&self, expr: &PolyExpr, params: &Params) -> EvalResult<NncPoly> {
         use PolyExpr::*;
         let space = |id| self.program.space(id).space.clone();
         let resolve = |e| self.resolve_poly(e, params);
         Ok(match expr {
+            ShiftCoset { var, .. } => {
+                return Err(super::invalid(&format!("unbound coset shift `{var}`")));
+            }
             Ref { id, param_args } => {
                 let def = self.program.poly(*id);
                 let values = param_args
@@ -98,6 +143,9 @@ impl Evaluator<'_> {
         use DomExpr::*;
         let resolve = |e| self.resolve_dom(e, params);
         Ok(match expr {
+            ShiftCoset { var, .. } => {
+                return Err(super::invalid(&format!("unbound coset shift `{var}`")));
+            }
             Ref { id, param_args } => {
                 let def = self.program.dom(*id);
                 let values = param_args
@@ -105,6 +153,26 @@ impl Evaluator<'_> {
                     .map(|p| affine(p, params))
                     .collect::<EvalResult<Vec<_>>>()?;
                 self.resolve_dom(&def.expr, &parameters(&def.params, &values)?)?
+            }
+            Presburger { lattice, pred, .. } => {
+                let mut concrete = pred.clone();
+                specialize_pred(&mut concrete, params)?;
+                (
+                    *lattice,
+                    Dom::from_presburger(
+                        self.ctx,
+                        self.program.lattice(*lattice).lattice.clone(),
+                        Vec::new(),
+                        &concrete,
+                    )?,
+                )
+            }
+            Sublattice { dom, sublattice } => {
+                let (_, d) = resolve(dom)?;
+                (
+                    *sublattice,
+                    d.restrict_to_sublattice(&self.program.lattice(*sublattice).lattice)?,
+                )
             }
             PolyAtLattice { poly, lattice } => (
                 *lattice,

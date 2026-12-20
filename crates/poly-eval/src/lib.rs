@@ -9,8 +9,8 @@ mod scalar;
 use poly_geom::ConstraintRel::{Eq, Ge, Gt, Le, Lt};
 use poly_geom::{Complex, DiscreteBrion, Dom, GeomError, NncPoly, PolyFourier, Rat, RatVec};
 use poly_ir::{
-    BinaryOp, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, ParamAff, ParamDecl, PolyExpr,
-    Program, SpaceId, Ty, UnaryOp,
+    BinaryOp, CosetId, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, ParamAff, ParamDecl,
+    PolyExpr, Program, SpaceId, Ty, UnaryOp,
 };
 use std::{
     cell::RefCell,
@@ -34,6 +34,16 @@ pub enum Value {
         lattice: LatticeId,
         lattice_coords: Vec<i64>,
         ambient_coords: Vec<f64>,
+    },
+    /// Canonical HNF remainder in the superlattice basis.
+    Coset {
+        coset: CosetId,
+        coords: Vec<i64>,
+    },
+    /// One entry per coset in ascending rank order.
+    CosetTable {
+        coset: CosetId,
+        entries: Vec<Value>,
     },
     Table(TableValue),
     Bandlimited(BandlimitedValue),
@@ -145,7 +155,7 @@ type Params = BTreeMap<String, i64>;
 type Env = HashMap<String, Binding>;
 #[derive(Clone)]
 enum Binding {
-    Value(Rc<Value>, Option<Ty>),
+    Value(Rc<Value>, Option<Rc<Ty>>),
     Rec(Rc<Recurrence>),
 }
 struct Recurrence {
@@ -316,7 +326,7 @@ impl<'a> Evaluator<'a> {
         for (decl, value) in func.args.iter().zip(args) {
             env.insert(
                 decl.name.clone(),
-                Binding::Value(Rc::new(value.clone()), Some(decl.ty.clone())),
+                Binding::Value(Rc::new(value.clone()), Some(Rc::new(decl.ty.clone()))),
             );
         }
         self.eval(&func.body, &params, &env)
@@ -328,6 +338,16 @@ impl<'a> Evaluator<'a> {
             .lattice(lattice)
             .lattice
             .to_ambient_coords(&RatVec::from_ints(k))?)
+    }
+    fn coset_vector(&self, value: Value) -> EvalResult<Value> {
+        let Value::Coset { coset, coords } = value else {
+            return Err(mismatch("coset"));
+        };
+        let sup = self.program.coset(coset).superlattice;
+        Ok(Value::VecR {
+            space: self.program.lattice(sup).space,
+            coords: self.ambient(sup, &coords)?.to_f64_vec(),
+        })
     }
     fn index_value(&self, lattice: LatticeId, k: &[i64]) -> EvalResult<Value> {
         Ok(Value::Index {
@@ -348,15 +368,18 @@ impl<'a> Evaluator<'a> {
             let Binding::Value(v, _) = lookup(env, name)? else {
                 return Err(mismatch("index"));
             };
-            let Value::Index {
-                lattice,
-                lattice_coords,
-                ..
-            } = v.as_ref()
-            else {
-                return Err(mismatch("index"));
+            let point = match v.as_ref() {
+                Value::Index {
+                    lattice,
+                    lattice_coords,
+                    ..
+                } => self.ambient(*lattice, lattice_coords)?,
+                Value::Coset { coset, coords } => {
+                    self.ambient(self.program.coset(*coset).superlattice, coords)?
+                }
+                _ => return Err(mismatch("index")),
             };
-            x = x.add(&mat.mul_vec(&self.ambient(*lattice, lattice_coords)?)?)?;
+            x = x.add(&mat.mul_vec(&point)?)?;
         }
         for (name, vec) in &index.param_terms {
             x = x.add(&vec.scale(&Rat::from_int(param(params, name)?)))?;
@@ -465,29 +488,150 @@ impl<'a> Evaluator<'a> {
                     .collect::<EvalResult<_>>()?,
             },
             LatticeCoord { var, axis } => {
-                let Value::Index { lattice_coords, .. } =
-                    self.eval(&Expr::var(var), params, env)?
-                else {
-                    return Err(mismatch("index"));
+                let coords = match self.eval(&Expr::var(var), params, env)? {
+                    Value::Index { lattice_coords, .. } => lattice_coords,
+                    Value::Coset { coords, .. } => coords,
+                    _ => return Err(mismatch("index")),
                 };
                 Value::Int(
-                    *lattice_coords
+                    *coords
                         .get(*axis)
                         .ok_or_else(|| invalid("coordinate axis"))?,
                 )
             }
             IndexToVecR(var) => {
-                let Value::Index {
-                    lattice,
-                    ambient_coords,
-                    ..
-                } = self.eval(&Expr::var(var), params, env)?
+                let value = self.eval(&Expr::var(var), params, env)?;
+                match value {
+                    Value::Index {
+                        lattice,
+                        ambient_coords,
+                        ..
+                    } => Value::VecR {
+                        space: self.program.lattice(lattice).space,
+                        coords: ambient_coords,
+                    },
+                    _ => self.coset_vector(value)?,
+                }
+            }
+            CosetToVecR(inner) => {
+                let value = self.eval(inner, params, env)?;
+                self.coset_vector(value)?
+            }
+            CosetLit { coset, coords } => Value::Coset {
+                coset: *coset,
+                coords: self.resolve_coset(*coset)?.reduce_coords(coords)?,
+            },
+            CosetZero(coset) => Value::Coset {
+                coset: *coset,
+                coords: self.resolve_coset(*coset)?.zero_coords(),
+            },
+            CosetOrder(coset) => Value::Int(
+                i64::try_from(self.resolve_coset(*coset)?.order())
+                    .map_err(|_| invalid("coset order overflow"))?,
+            ),
+            CosetProject { coset, index } => {
+                let key =
+                    self.index_key(self.program.coset(*coset).superlattice, index, params, env)?;
+                Value::Coset {
+                    coset: *coset,
+                    coords: self.resolve_coset(*coset)?.reduce_coords(&key)?,
+                }
+            }
+            CosetCharacter {
+                primal,
+                dual,
+                inverse,
+            } => {
+                let Value::Coset {
+                    coset: cp,
+                    coords: a,
+                } = self.eval(primal, params, env)?
                 else {
-                    return Err(mismatch("index"));
+                    return Err(mismatch("primal coset"));
                 };
-                Value::VecR {
-                    space: self.program.lattice(lattice).space,
-                    coords: ambient_coords,
+                let Value::Coset {
+                    coset: cd,
+                    coords: b,
+                } = self.eval(dual, params, env)?
+                else {
+                    return Err(mismatch("dual coset"));
+                };
+                Value::Complex(self.resolve_coset(cp)?.character(
+                    &a,
+                    &self.resolve_coset(cd)?,
+                    &b,
+                    *inverse,
+                )?)
+            }
+            CosetIndex { table, index } => {
+                // Borrow named tables to avoid cloning every entry for each lookup.
+                let computed;
+                let table = if let Var(name) = &table.kind {
+                    let Binding::Value(value, _) = lookup(env, name)? else {
+                        return Err(mismatch("coset table"));
+                    };
+                    value.as_ref()
+                } else {
+                    computed = self.eval(table, params, env)?;
+                    &computed
+                };
+                let Value::CosetTable { coset, entries } = table else {
+                    return Err(mismatch("coset table"));
+                };
+                let Value::Coset { coset: ci, coords } = self.eval(index, params, env)? else {
+                    return Err(mismatch("coset index"));
+                };
+                let group = self.resolve_coset(*coset)?;
+                if group != self.resolve_coset(ci)? {
+                    return Err(mismatch("coset index group mismatch"));
+                }
+                let rank = group.rank_of_coords(&coords)?;
+                entries
+                    .get(rank)
+                    .cloned()
+                    .ok_or(EvalError::OutOfBounds(coords))?
+            }
+            CosetFor { var, coset, body }
+            | CosetRuntimeSum { var, coset, body }
+            | CosetStaticSum { var, coset, body } => {
+                let coset = *coset;
+                let group = self.resolve_coset(coset)?;
+                let count = group
+                    .len_usize()
+                    .ok_or_else(|| invalid("coset order exceeds usize"))?;
+                let mut inner = env.clone();
+                let program = self.program;
+                let mut values = (0..count).map(|rank| {
+                    let coords = group.coords_of_rank(rank)?;
+                    if matches!(expr.kind, CosetStaticSum { .. }) {
+                        let shift = group
+                            .superlattice()
+                            .to_ambient_coords(&RatVec::from_ints(&coords))?;
+                        let arm = body.substitute_coset_var(var, coset, &coords, &shift);
+                        self.eval(&arm, params, env)
+                    } else {
+                        bind(&mut inner, var, Value::Coset { coset, coords });
+                        self.eval(body, params, &inner)
+                    }
+                });
+                if matches!(expr.kind, CosetFor { .. }) {
+                    Value::CosetTable {
+                        coset,
+                        entries: values.collect::<EvalResult<_>>()?,
+                    }
+                } else {
+                    let mut acc = values
+                        .next()
+                        .ok_or_else(|| invalid("empty coset group"))??;
+                    for value in values {
+                        let op = if matches!(acc, Value::VecR { .. }) {
+                            BinaryOp::VecAdd
+                        } else {
+                            BinaryOp::Add
+                        };
+                        acc = scalar::binary(program, op, acc, value?)?;
+                    }
+                    acc
                 }
             }
             Unary(op, e) => scalar::unary(self.program, *op, self.eval(e, params, env)?)?,
@@ -507,7 +651,10 @@ impl<'a> Evaluator<'a> {
                 let mut inner = env.clone();
                 inner.insert(
                     name.clone(),
-                    Binding::Value(Rc::new(v), ty.clone().or_else(|| self.expr_ty(value, env))),
+                    Binding::Value(
+                        Rc::new(v),
+                        ty.clone().or_else(|| self.expr_ty(value, env)).map(Rc::new),
+                    ),
                 );
                 self.eval(body, params, &inner)?
             }

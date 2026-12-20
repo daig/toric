@@ -5,6 +5,7 @@ use super::{
 use isl::{PwQPolynomial, QPolynomial, SetDim};
 use poly_geom::{ConstraintRel, NncPoly, ParamHalfSpace, Rat, RatVec};
 use poly_ir::{PolyExpr, PolyId, SpaceId};
+use std::rc::Rc;
 
 pub(super) fn eval_poly(poly: &PwQPolynomial) -> EvalResult<isl::Val> {
     let space = poly
@@ -133,7 +134,7 @@ impl Evaluator<'_> {
                 let mut eval_env = env.clone();
                 for (name, value, ty) in plan.hoisted {
                     let val = self.eval(&value, params, &eval_env)?;
-                    eval_env.insert(name, Binding::Value(std::rc::Rc::new(val), Some(ty)));
+                    eval_env.insert(name, Binding::Value(Rc::new(val), Some(Rc::new(ty))));
                 }
                 let mut total = Complex::ZERO;
                 for term in plan.terms {
@@ -278,6 +279,16 @@ impl Evaluator<'_> {
         }))
     }
 
+    fn coset_vec_ty(&self, id: poly_ir::CosetId) -> Ty {
+        let space = self
+            .program
+            .lattice(self.program.coset(id).superlattice)
+            .space;
+        Ty::VecR {
+            space,
+            dim: self.program.space(space).space.dim(),
+        }
+    }
     fn poly_space(&self, poly: &PolyExpr) -> Option<SpaceId> {
         use PolyExpr::*;
         Some(match poly {
@@ -302,6 +313,7 @@ impl Evaluator<'_> {
             | Subtract(p, _)
             | MinkowskiSum(p, _)
             | MinkowskiDiff(p, _)
+            | ShiftCoset { poly: p, .. }
             | Translate { poly: p, .. }
             | Scale { poly: p, .. }
             | DilateParam { poly: p, .. } => self.poly_space(p)?,
@@ -312,13 +324,55 @@ impl Evaluator<'_> {
     pub(super) fn expr_ty(&self, expr: &Expr, env: &Env) -> Option<Ty> {
         use ExprKind::*;
         Some(match &expr.kind {
-            IntLit(_) | ParamRef(_) | LatticeCoord { .. } | Card(_) | PolyDim(_) => Ty::Int,
+            CosetLit { coset, .. } | CosetZero(coset) | CosetProject { coset, .. } => {
+                Ty::Coset(*coset)
+            }
+            CosetToVecR(e) => {
+                let Ty::Coset(id) = self.expr_ty(e, env)? else {
+                    return None;
+                };
+                self.coset_vec_ty(id)
+            }
+            CosetFor { var, coset, body }
+            | CosetRuntimeSum { var, coset, body }
+            | CosetStaticSum { var, coset, body } => {
+                let mut inner = env.clone();
+                inner.insert(
+                    var.clone(),
+                    Binding::Value(
+                        Rc::new(Value::Tuple(vec![])),
+                        Some(Rc::new(Ty::Coset(*coset))),
+                    ),
+                );
+                let ty = self.expr_ty(body, &inner)?;
+                if matches!(expr.kind, CosetFor { .. }) {
+                    Ty::CosetTable {
+                        coset: *coset,
+                        elem: Box::new(ty),
+                    }
+                } else {
+                    ty
+                }
+            }
+            CosetIndex { table, .. } => {
+                let Ty::CosetTable { elem, .. } = self.expr_ty(table, env)? else {
+                    return None;
+                };
+                *elem
+            }
+            CosetOrder(_)
+            | IntLit(_)
+            | ParamRef(_)
+            | LatticeCoord { .. }
+            | Card(_)
+            | PolyDim(_) => Ty::Int,
             FloatLit(_)
             | Vol(_)
             | HausdorffVol(_)
             | LatticeDet(_)
             | Binary(BinaryOp::Dot, _, _) => Ty::Float,
-            ComplexLit(_)
+            CosetCharacter { .. }
+            | ComplexLit(_)
             | HausdorffFourierEval { .. }
             | FourierEval { .. }
             | BandlimitedEval { .. } => Ty::Complex,
@@ -382,8 +436,8 @@ impl Evaluator<'_> {
                 inner.insert(
                     name.clone(),
                     Binding::Value(
-                        std::rc::Rc::new(Value::Tuple(vec![])),
-                        ty.clone().or_else(|| self.expr_ty(value, env)),
+                        Rc::new(Value::Tuple(vec![])),
+                        ty.clone().or_else(|| self.expr_ty(value, env)).map(Rc::new),
                     ),
                 );
                 self.expr_ty(body, &inner)?
@@ -457,6 +511,9 @@ impl Evaluator<'_> {
                 }
             }
             IndexToVecR(n) => {
+                if let Ty::Coset(id) = binding_ty(env.get(n)?)? {
+                    return Some(self.coset_vec_ty(id));
+                }
                 let Binding::Value(v, _) = env.get(n)? else {
                     return None;
                 };
@@ -525,7 +582,7 @@ fn zero_ty(ty: &Ty) -> EvalResult<Value> {
 }
 fn binding_ty(binding: &Binding) -> Option<Ty> {
     Some(match binding {
-        Binding::Value(v, ty) => ty.clone().or_else(|| value_ty(v))?,
+        Binding::Value(v, ty) => ty.as_deref().cloned().or_else(|| value_ty(v))?,
         Binding::Rec(rec) => Ty::Table {
             dom: DomExpr::Empty(rec.lattice),
             elem: Box::new(rec.elem_ty.clone()),
@@ -544,6 +601,11 @@ fn value_ty(v: &Value) -> Option<Ty> {
             space: *space,
             dim: coords.len(),
         },
+        Value::Coset { coset, .. } => Ty::Coset(*coset),
+        Value::CosetTable { coset, entries } => Ty::CosetTable {
+            coset: *coset,
+            elem: Box::new(value_ty(entries.first()?)?),
+        },
         Value::Index { lattice, .. } => Ty::Index(DomExpr::Empty(*lattice)),
         Value::Table(t) => Ty::Table {
             dom: DomExpr::Empty(t.lattice),
@@ -557,7 +619,8 @@ fn value_ty(v: &Value) -> Option<Ty> {
 
 fn contains_oscillatory_ops(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Unary(
+        ExprKind::CosetCharacter { .. }
+        | ExprKind::Unary(
             UnaryOp::ExpI
             | UnaryOp::Exp
             | UnaryOp::Cos
@@ -567,8 +630,14 @@ fn contains_oscillatory_ops(e: &Expr) -> bool {
             | UnaryOp::Conj,
             _,
         ) => true,
-        ExprKind::Unary(_, x) => contains_oscillatory_ops(x),
-        ExprKind::Binary(_, a, b) => contains_oscillatory_ops(a) || contains_oscillatory_ops(b),
+        ExprKind::CosetToVecR(x)
+        | ExprKind::CosetFor { body: x, .. }
+        | ExprKind::CosetRuntimeSum { body: x, .. }
+        | ExprKind::CosetStaticSum { body: x, .. }
+        | ExprKind::Unary(_, x) => contains_oscillatory_ops(x),
+        ExprKind::CosetIndex { table: a, index: b } | ExprKind::Binary(_, a, b) => {
+            contains_oscillatory_ops(a) || contains_oscillatory_ops(b)
+        }
         _ => false,
     }
 }

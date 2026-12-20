@@ -1,3 +1,4 @@
+use super::geometry::coset_group;
 use super::{BinaryOp, Complex, EvalError, EvalResult, Program, UnaryOp, Value, invalid, mismatch};
 
 impl Value {
@@ -26,6 +27,10 @@ pub(super) fn unary(program: &Program, op: UnaryOp, value: Value) -> EvalResult<
     use UnaryOp::*;
     use Value::*;
     Ok(match (op, value) {
+        (Neg, Coset { coset, coords }) => Coset {
+            coset,
+            coords: coset_group(program, coset)?.neg_coords(&coords)?,
+        },
         (Neg, Int(v)) => Int(v.checked_neg().ok_or_else(|| invalid("integer overflow"))?),
         (Neg, Float(v)) => Float(-v),
         (Neg, Complex(v)) => Complex(-v),
@@ -58,6 +63,27 @@ pub(super) fn binary(program: &Program, op: BinaryOp, lhs: Value, rhs: Value) ->
     use BinaryOp::*;
     use Value::*;
     Ok(match (op, lhs, rhs) {
+        (
+            op,
+            Coset { coset, coords: a },
+            Coset {
+                coset: other,
+                coords: b,
+            },
+        ) => {
+            let group = coset_group(program, coset)?;
+            if group != coset_group(program, other)? {
+                return Err(mismatch("coset group mismatch"));
+            }
+            let coords = match op {
+                Eq => return Ok(Bool(a == b)),
+                Ne => return Ok(Bool(a != b)),
+                Add => group.add_coords(&a, &b)?,
+                Sub => group.sub_coords(&a, &b)?,
+                _ => return Err(mismatch("coset operator")),
+            };
+            Coset { coset, coords }
+        }
         (Eq, a, b) => Bool(a == b),
         (Ne, a, b) => Bool(a != b),
         (op, Int(a), Int(b)) => {

@@ -916,3 +916,367 @@ fn pyramid_stokes_complex_projection_and_real_vector() {
         assert!((actual - factor.re * x).abs() < 1e-11);
     }
 }
+
+fn coset_table_ty(coset: CosetId) -> Ty {
+    Ty::CosetTable {
+        coset,
+        elem: Box::new(Ty::Complex),
+    }
+}
+
+fn tap(name: &str, index: Expr) -> Expr {
+    Expr::new(ExprKind::CosetIndex {
+        table: Box::new(Expr::var(name)),
+        index: Box::new(index),
+    })
+}
+
+fn transform(c: CosetId, d: CosetId, inverse: bool) -> Expr {
+    let (outer, out, inner, input) = if inverse {
+        ("g", c, "k", d)
+    } else {
+        ("k", d, "g", c)
+    };
+    let character = Expr::new(ExprKind::CosetCharacter {
+        primal: Box::new(Expr::var("g")),
+        dual: Box::new(Expr::var("k")),
+        inverse,
+    });
+    let sum = Expr::new(ExprKind::CosetRuntimeSum {
+        var: inner.into(),
+        coset: input,
+        body: Box::new(Expr::binary(
+            BinaryOp::Mul,
+            tap("f", Expr::var(inner)),
+            character,
+        )),
+    });
+    let body = if inverse {
+        Expr::binary(BinaryOp::Div, sum, Expr::new(ExprKind::CosetOrder(c)))
+    } else {
+        sum
+    };
+    Expr::new(ExprKind::CosetFor {
+        var: outer.into(),
+        coset: out,
+        body: Box::new(body),
+    })
+}
+
+fn samples(value: &Value) -> Vec<Complex> {
+    let Value::CosetTable { entries, .. } = value else {
+        panic!("expected coset table")
+    };
+    entries.iter().map(|v| complex(v.clone())).collect()
+}
+
+const L2: &[&[i64]] = &[&[1, 1], &[1, 4]];
+
+#[test]
+fn finite_fourier_inversion_parseval_and_convolution() {
+    let ctx = Context::new();
+    for (cols, count) in [(L2, 3), (&[&[2, 1][..], &[0, 2][..]][..], 4)] {
+        let (mut p, s, z) = setup(2);
+        let lattice = Lattice::from_int_cols(AmbientSpace::euclidean(2), cols).unwrap();
+        let dual = p.add_lattice("dual", s, lattice.dual().unwrap());
+        let l = p.add_lattice("L", s, lattice);
+        let c = p.add_coset("C", z, l);
+        let d = p.add_coset("D", dual, z);
+        for (name, input, out, inverse) in [("forward", c, d, false), ("inverse", d, c, true)] {
+            function(
+                &mut p,
+                name,
+                vec![],
+                vec![ArgDecl::new("f", coset_table_ty(input))],
+                coset_table_ty(out),
+                transform(c, d, inverse),
+            );
+        }
+        let diff = Expr::binary(BinaryOp::Sub, Expr::var("x"), Expr::var("g"));
+        let product = Expr::binary(BinaryOp::Mul, tap("f", Expr::var("g")), tap("h", diff));
+        function(
+            &mut p,
+            "convolve",
+            vec![],
+            vec![
+                ArgDecl::new("f", coset_table_ty(c)),
+                ArgDecl::new("h", coset_table_ty(c)),
+            ],
+            coset_table_ty(c),
+            Expr::new(ExprKind::CosetFor {
+                var: "x".into(),
+                coset: c,
+                body: Box::new(Expr::new(ExprKind::CosetRuntimeSum {
+                    var: "g".into(),
+                    coset: c,
+                    body: Box::new(product),
+                })),
+            }),
+        );
+        let signal = |offset: f64| Value::CosetTable {
+            coset: c,
+            entries: (0..count)
+                .map(|i| {
+                    let x = f64::from(i);
+                    Value::Complex(Complex::new(x * 0.25 + offset, x * x * 0.125 - offset))
+                })
+                .collect(),
+        };
+        let f = signal(0.5);
+        let h = signal(-0.3);
+        let apply =
+            |name, v: &Value| eval_function(&ctx, &p, name, &[], std::slice::from_ref(v)).unwrap();
+        let spectrum = apply("forward", &f);
+        let recovered = apply("inverse", &spectrum);
+        let energy = |v| samples(v).iter().map(|x| x.norm().powi(2)).sum::<f64>();
+        assert!((energy(&f) - energy(&spectrum) / f64::from(count)).abs() < 1e-12);
+        assert_eq!(samples(&recovered).len(), usize::try_from(count).unwrap());
+        for (a, b) in samples(&f).into_iter().zip(samples(&recovered)) {
+            assert!((a - b).norm() < 1e-12);
+        }
+        let h_hat = apply("forward", &h);
+        let conv = eval_function(&ctx, &p, "convolve", &[], &[f, h]).unwrap();
+        let actual = samples(&apply("forward", &conv));
+        let a = samples(&spectrum);
+        let b = samples(&h_hat);
+        assert_eq!(actual.len(), usize::try_from(count).unwrap());
+        for i in 0..actual.len() {
+            assert!((actual[i] - a[i] * b[i]).norm() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn static_periodic_taps_match_unsplit_exponential_sum() {
+    let ctx = Context::new();
+    let (mut p, s, z) = setup(2);
+    let l = p.add_lattice(
+        "L2",
+        s,
+        Lattice::from_int_cols(AmbientSpace::euclidean(2), L2).unwrap(),
+    );
+    let c = p.add_coset("C", z, l);
+    let dom = box_dom(s, z, &[(-2, 4), (-3, 2)]);
+    let shifted = DomExpr::Sublattice {
+        dom: Box::new(DomExpr::ShiftCoset {
+            dom: Box::new(dom.clone()),
+            var: "g".into(),
+            sign: -1,
+        }),
+        sublattice: l,
+    };
+    let vector = |name: &str| Expr::new(ExprKind::IndexToVecR(name.into()));
+    let wave = |pt| {
+        Expr::unary(
+            UnaryOp::ExpI,
+            Expr::binary(
+                BinaryOp::Mul,
+                Expr::float(std::f64::consts::TAU),
+                Expr::binary(BinaryOp::Dot, pt, Expr::var("xi")),
+            ),
+        )
+    };
+    let phase = wave(Expr::binary(BinaryOp::VecAdd, vector("n"), vector("g")));
+    let split = Expr::new(ExprKind::CosetStaticSum {
+        var: "g".into(),
+        coset: c,
+        body: Box::new(Expr::new(ExprKind::ClosedSum {
+            var: "n".into(),
+            dom: shifted,
+            body: Box::new(Expr::binary(
+                BinaryOp::Mul,
+                tap("taps", Expr::var("g")),
+                phase,
+            )),
+        })),
+    });
+    let projected = Expr::new(ExprKind::CosetProject {
+        coset: c,
+        index: IndexExpr::var("n", 2),
+    });
+    let direct = Expr::new(ExprKind::Sum {
+        var: "n".into(),
+        dom,
+        body: Box::new(Expr::binary(
+            BinaryOp::Mul,
+            tap("taps", projected),
+            wave(vector("n")),
+        )),
+    });
+    for (name, expr) in [("direct", direct), ("split", split)] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![
+                ArgDecl::new("taps", coset_table_ty(c)),
+                ArgDecl::new("xi", Ty::VecR { space: s, dim: 2 }),
+            ],
+            Ty::Complex,
+            expr,
+        );
+    }
+    let taps = Value::CosetTable {
+        coset: c,
+        entries: [
+            Complex::ONE,
+            Complex::new(-0.25, 0.5),
+            Complex::new(0.3, -0.7),
+        ]
+        .map(Value::Complex)
+        .to_vec(),
+    };
+    let mut fast = Evaluator::new(&ctx, &p);
+    let mut slow = Evaluator::new(&ctx, &p).with_closed_sum_mode(ClosedSumMode::BruteForce);
+    for coords in [vec![0., 0.], vec![0.13, -0.27], vec![0.5, 0.5]] {
+        let args = [taps.clone(), Value::VecR { space: s, coords }];
+        let expected = complex(slow.call("direct", &[], &args).unwrap());
+        let a = complex(fast.call("split", &[], &args).unwrap());
+        let b = complex(slow.call("split", &[], &args).unwrap());
+        assert!(
+            (a - b).norm() < 1e-12 && (b - expected).norm() < 1e-12,
+            "{a:?} {b:?} {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn checkerboard_congruences() {
+    use PresburgerExpr as E;
+    use PresburgerPred as P;
+    let ctx = Context::new();
+    let (mut p, _, z) = setup(2);
+    let params = vec![ParamDecl::new("N")];
+    for (name, color) in [("Red", 0), ("Black", 1)] {
+        let mut pred = P::Compare {
+            lhs: E::Mod(
+                Box::new(E::Add(Box::new(E::Coord(0)), Box::new(E::Coord(1)))),
+                2,
+            ),
+            rel: ConstraintRel::Eq,
+            rhs: E::Const(Rat::from_int(color)),
+        };
+        for axis in 0..2 {
+            for (rel, rhs) in [
+                (ConstraintRel::Ge, E::Const(Rat::from_int(0))),
+                (ConstraintRel::Lt, E::Param("N".into())),
+            ] {
+                pred = P::And(
+                    Box::new(pred),
+                    Box::new(P::Compare {
+                        lhs: E::Coord(axis),
+                        rel,
+                        rhs,
+                    }),
+                );
+            }
+        }
+        let id = p.add_dom(
+            name,
+            z,
+            params.clone(),
+            DomExpr::Presburger {
+                lattice: z,
+                param_names: vec!["N".into()],
+                pred,
+            },
+        );
+        function(
+            &mut p,
+            name,
+            params.clone(),
+            vec![],
+            Ty::Int,
+            Expr::new(ExprKind::ClosedSum {
+                var: "n".into(),
+                dom: DomExpr::Ref {
+                    id,
+                    param_args: vec![ParamAff::var("N")],
+                },
+                body: Box::new(Expr::int(1)),
+            }),
+        );
+    }
+    let mut fast = Evaluator::new(&ctx, &p);
+    let mut slow = Evaluator::new(&ctx, &p).with_closed_sum_mode(ClosedSumMode::BruteForce);
+    for n in [0, 1, 2, 5, 8] {
+        for (name, count) in [("Red", n * n / 2 + n % 2), ("Black", n * n / 2)] {
+            let expected = Value::Int(count);
+            assert_eq!(fast.call(name, &[n], &[]).unwrap(), expected);
+            assert_eq!(slow.call(name, &[n], &[]).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn coset_representatives_and_group_checks() {
+    let ctx = Context::new();
+    let (mut p, s, z) = setup(2);
+    let l = p.add_lattice(
+        "L",
+        s,
+        Lattice::from_int_cols(AmbientSpace::euclidean(2), &[&[2, 1], &[0, 2]]).unwrap(),
+    );
+    let c = p.add_coset("C", z, l);
+    let alias = p.add_coset("Alias", z, l);
+    let trivial = p.add_coset("Trivial", z, z);
+    let lit = |coset, x, y| {
+        Expr::new(ExprKind::CosetLit {
+            coset,
+            coords: vec![x, y],
+        })
+    };
+    let carry = Expr::binary(BinaryOp::Add, lit(c, 1, 0), lit(alias, 1, 0));
+    let neg = Expr::unary(UnaryOp::Neg, lit(c, 1, 0));
+    let check = Expr::binary(BinaryOp::Eq, carry, lit(alias, 2, 0));
+    let zero = Expr::binary(BinaryOp::Add, neg, lit(c, 1, 0));
+    let projected = Expr::new(ExprKind::CosetProject {
+        coset: c,
+        index: IndexExpr::shifted("g", RatVec::from_ints(&[1, 0])),
+    });
+    let offsets = Expr::new(ExprKind::CosetRuntimeSum {
+        coset: c,
+        var: "g".into(),
+        body: Box::new(Expr::new(ExprKind::CosetToVecR(Box::new(projected)))),
+    });
+    let vec_ty = Ty::VecR { space: s, dim: 2 };
+    let body = Expr::new(ExprKind::Tuple(vec![check, zero, offsets]));
+    function(
+        &mut p,
+        "laws",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![Ty::Bool, Ty::Coset(c), vec_ty]),
+        body,
+    );
+    function(
+        &mut p,
+        "mismatch",
+        vec![],
+        vec![],
+        Ty::Bool,
+        Expr::binary(
+            BinaryOp::Ne,
+            Expr::new(ExprKind::CosetZero(c)),
+            Expr::new(ExprKind::CosetZero(trivial)),
+        ),
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "laws", &[], &[]).unwrap(),
+        Value::Tuple(vec![
+            Value::Bool(true),
+            Value::Coset {
+                coset: c,
+                coords: vec![0, 0]
+            },
+            Value::VecR {
+                space: s,
+                coords: vec![2., 2.]
+            }
+        ])
+    );
+    assert!(matches!(
+        eval_function(&ctx, &p, "mismatch", &[], &[]),
+        Err(EvalError::TypeMismatch(_))
+    ));
+}
