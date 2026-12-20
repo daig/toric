@@ -1,0 +1,23 @@
+[package]
+name = "poly-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CLI driver (check, run, build) for the poly geometric & spectral index-set language"
+
+[[bin]]
+name = "poly"
+path = "src/main.rs"
+
+[dependencies]
+isl = { workspace = true }
+poly-codegen = { workspace = true }
+poly-eval = { workspace = true }
+poly-geom = { workspace = true }
+poly-ir = { workspace = true }
+poly-syntax = { workspace = true }
+poly-typeck = { workspace = true }
+
+[lints]
+workspace = true

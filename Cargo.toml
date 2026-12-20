@@ -7,6 +7,7 @@ members = [
     "crates/poly-eval",
     "crates/poly-codegen",
     "crates/poly-syntax",
+    "crates/poly-cli",
 ]
 
 [workspace.package]
@@ -21,6 +22,8 @@ poly-geom = { path = "crates/poly-geom" }
 poly-ir = { path = "crates/poly-ir" }
 poly-typeck = { path = "crates/poly-typeck" }
 poly-eval = { path = "crates/poly-eval" }
+poly-codegen = { path = "crates/poly-codegen" }
+poly-syntax = { path = "crates/poly-syntax" }
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
