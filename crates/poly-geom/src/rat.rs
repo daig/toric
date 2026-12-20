@@ -225,7 +225,10 @@ impl Neg for Rat {
 impl Add for &Rat {
     type Output = Rat;
     fn add(self, rhs: &Rat) -> Rat {
-        Rat::new(&self.num * &rhs.den + &rhs.num * &self.den, &self.den * &rhs.den)
+        Rat::new(
+            &self.num * &rhs.den + &rhs.num * &self.den,
+            &self.den * &rhs.den,
+        )
     }
 }
 
@@ -239,7 +242,10 @@ impl Add for Rat {
 impl Sub for &Rat {
     type Output = Rat;
     fn sub(self, rhs: &Rat) -> Rat {
-        Rat::new(&self.num * &rhs.den - &rhs.num * &self.den, &self.den * &rhs.den)
+        Rat::new(
+            &self.num * &rhs.den - &rhs.num * &self.den,
+            &self.den * &rhs.den,
+        )
     }
 }
 
@@ -346,11 +352,7 @@ impl RatVec {
             });
         }
         Ok(Self(
-            self.0
-                .iter()
-                .zip(&other.0)
-                .map(|(a, b)| a + b)
-                .collect(),
+            self.0.iter().zip(&other.0).map(|(a, b)| a + b).collect(),
         ))
     }
 
@@ -362,11 +364,7 @@ impl RatVec {
             });
         }
         Ok(Self(
-            self.0
-                .iter()
-                .zip(&other.0)
-                .map(|(a, b)| a - b)
-                .collect(),
+            self.0.iter().zip(&other.0).map(|(a, b)| a - b).collect(),
         ))
     }
 
@@ -764,7 +762,13 @@ impl RatMat {
         let mut u: Vec<Vec<BigInt>> = (0..n)
             .map(|r| {
                 (0..n)
-                    .map(|c| if r == c { BigInt::one() } else { BigInt::zero() })
+                    .map(|c| {
+                        if r == c {
+                            BigInt::one()
+                        } else {
+                            BigInt::zero()
+                        }
+                    })
                     .collect()
             })
             .collect();

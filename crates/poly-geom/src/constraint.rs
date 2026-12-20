@@ -89,12 +89,7 @@ pub struct ParamHalfSpace {
 }
 
 impl ParamHalfSpace {
-    pub fn new(
-        var_coeffs: RatVec,
-        param_coeffs: RatVec,
-        rel: ConstraintRel,
-        rhs: Rat,
-    ) -> Self {
+    pub fn new(var_coeffs: RatVec, param_coeffs: RatVec, rel: ConstraintRel, rhs: Rat) -> Self {
         Self {
             var_coeffs,
             param_coeffs,

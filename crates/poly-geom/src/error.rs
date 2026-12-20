@@ -45,9 +45,14 @@ impl fmt::Display for GeomError {
             Self::NonPositiveDefiniteGram => {
                 write!(f, "Gram matrix must be strictly positive definite")
             }
-            Self::SingularLattice => write!(f, "lattice basis matrix must be square and invertible"),
+            Self::SingularLattice => {
+                write!(f, "lattice basis matrix must be square and invertible")
+            }
             Self::IncommensurateLattices => {
-                write!(f, "lattices are not commensurate (sublattice relation does not hold)")
+                write!(
+                    f,
+                    "lattices are not commensurate (sublattice relation does not hold)"
+                )
             }
             Self::NonLinearLatticeSet(msg) => write!(f, "non-lattice congruence set: {msg}"),
             Self::UnboundedPolytope => write!(f, "operation requires a bounded polytope"),
