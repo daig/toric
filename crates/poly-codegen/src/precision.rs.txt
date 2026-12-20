@@ -1,0 +1,433 @@
+// Signed binary integers used by the fixed-point cone evaluator. The precision
+// is selected from the cone phases, independently of the number of lattice points.
+#[derive(Clone, Default)]
+struct Wide {
+    negative: bool,
+    words: Vec<u32>,
+}
+impl Wide {
+    fn integer(value: i128) -> Self {
+        let mut abs = value.unsigned_abs();
+        let mut words = Vec::new();
+        while abs != 0 {
+            words.push(abs as u32);
+            abs >>= 32;
+        }
+        Self {
+            negative: value < 0,
+            words,
+        }
+    }
+    fn normalize(mut self) -> Self {
+        while self.words.last() == Some(&0) {
+            self.words.pop();
+        }
+        if self.words.is_empty() {
+            self.negative = false;
+        }
+        self
+    }
+    fn zero(&self) -> bool {
+        self.words.is_empty()
+    }
+    fn bits(&self) -> usize {
+        self.words
+            .last()
+            .map_or(0, |w| 32 * self.words.len() - w.leading_zeros() as usize)
+    }
+    fn neg(mut self) -> Self {
+        if !self.zero() {
+            self.negative = !self.negative;
+        }
+        self
+    }
+    fn cmp_abs(&self, b: &Self) -> std::cmp::Ordering {
+        self.words
+            .len()
+            .cmp(&b.words.len())
+            .then_with(|| self.words.iter().rev().cmp(b.words.iter().rev()))
+    }
+    fn add(&self, b: &Self) -> Self {
+        if self.negative != b.negative {
+            return match self.cmp_abs(b) {
+                std::cmp::Ordering::Less => b.sub_abs(self),
+                _ => self.sub_abs(b),
+            };
+        }
+        let mut words = Vec::new();
+        let mut carry = 0u64;
+        for i in 0..self.words.len().max(b.words.len()) {
+            let v = u64::from(*self.words.get(i).unwrap_or(&0))
+                + u64::from(*b.words.get(i).unwrap_or(&0))
+                + carry;
+            words.push(v as u32);
+            carry = v >> 32;
+        }
+        if carry != 0 {
+            words.push(carry as u32);
+        }
+        Self {
+            negative: self.negative,
+            words,
+        }
+    }
+    fn sub_abs(&self, b: &Self) -> Self {
+        let mut words = self.words.clone();
+        let mut borrow = 0i64;
+        for (i, w) in words.iter_mut().enumerate() {
+            let v = i64::from(*w) - i64::from(*b.words.get(i).unwrap_or(&0)) - borrow;
+            *w = v as u32;
+            borrow = i64::from(v < 0);
+        }
+        Self {
+            negative: self.negative,
+            words,
+        }
+        .normalize()
+    }
+    fn sub(&self, b: &Self) -> Self {
+        self.add(&b.clone().neg())
+    }
+    fn mul(&self, b: &Self) -> Self {
+        if self.zero() || b.zero() {
+            return Self::default();
+        }
+        let mut words = vec![0u32; self.words.len() + b.words.len()];
+        for (i, &x) in self.words.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &y) in b.words.iter().enumerate() {
+                let v = u64::from(x) * u64::from(y) + u64::from(words[i + j]) + carry;
+                words[i + j] = v as u32;
+                carry = v >> 32;
+            }
+            words[i + b.words.len()] = carry as u32;
+        }
+        Self {
+            negative: self.negative != b.negative,
+            words,
+        }
+        .normalize()
+    }
+    fn shl(&self, bits: usize) -> Self {
+        if self.zero() {
+            return Self::default();
+        }
+        let mut words = vec![0; bits / 32];
+        let mut carry = 0u64;
+        for &w in &self.words {
+            let v = (u64::from(w) << (bits % 32)) | carry;
+            words.push(v as u32);
+            carry = v >> 32;
+        }
+        if carry != 0 {
+            words.push(carry as u32);
+        }
+        Self {
+            negative: self.negative,
+            words,
+        }
+    }
+    fn shr(&self, bits: usize) -> Self {
+        let mut words = Vec::new();
+        for i in bits / 32..self.words.len() {
+            let mut v = self.words[i] >> (bits % 32);
+            if bits % 32 != 0 {
+                v |= self.words.get(i + 1).copied().unwrap_or(0) << (32 - bits % 32);
+            }
+            words.push(v);
+        }
+        Self {
+            negative: self.negative,
+            words,
+        }
+        .normalize()
+    }
+    fn div(&self, b: &Self) -> Self {
+        assert!(!b.zero(), "zero fixed-point denominator");
+        if b.words.len() == 1 {
+            let mut words = self.words.clone();
+            let mut r = 0u64;
+            let d = u64::from(b.words[0]);
+            for w in words.iter_mut().rev() {
+                let v = (r << 32) | u64::from(*w);
+                *w = (v / d) as u32;
+                r = v % d;
+            }
+            return Self {
+                negative: self.negative != b.negative,
+                words,
+            }
+            .normalize();
+        }
+        if self.cmp_abs(b) == std::cmp::Ordering::Less {
+            return Self::default();
+        }
+        let mut remainder = self.clone();
+        remainder.negative = false;
+        let shift = self.bits() - b.bits();
+        let mut divisor = b.shl(shift);
+        divisor.negative = false;
+        let mut words = vec![0; shift / 32 + 1];
+        for i in (0..=shift).rev() {
+            if remainder.cmp_abs(&divisor) != std::cmp::Ordering::Less {
+                remainder = remainder.sub_abs(&divisor);
+                words[i / 32] |= 1 << (i % 32);
+            }
+            divisor = divisor.shr(1);
+        }
+        Self {
+            negative: self.negative != b.negative,
+            words,
+        }
+        .normalize()
+    }
+    fn binary_float(value: f64, precision: usize) -> Self {
+        let bits = value.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let mantissa = (bits & ((1u64 << 52) - 1)) | if exponent == 0 { 0 } else { 1 << 52 };
+        let mut result = Self::integer(i128::from(mantissa));
+        let shift = exponent.max(1) - 1075 + precision as i32;
+        result = if shift >= 0 {
+            result.shl(shift as usize)
+        } else {
+            result.shr((-shift) as usize)
+        };
+        if value.is_sign_negative() {
+            result.neg()
+        } else {
+            result
+        }
+    }
+    fn float(&self, precision: usize) -> f64 {
+        let shift = self.bits().saturating_sub(53);
+        let mantissa = self
+            .shr(shift)
+            .words
+            .iter()
+            .rev()
+            .fold(0.0, |a, &w| a * 4294967296.0 + f64::from(w));
+        let leading = self.bits().min(53).saturating_sub(1) as i32;
+        let value = (mantissa * 2.0_f64.powi(-leading))
+            * 2.0_f64.powi(shift as i32 - precision as i32 + leading);
+        if self.negative { -value } else { value }
+    }
+}
+#[derive(Clone, Default)]
+struct WideComplex {
+    re: Wide,
+    im: Wide,
+}
+impl WideComplex {
+    fn add(&self, b: &Self) -> Self {
+        Self {
+            re: self.re.add(&b.re),
+            im: self.im.add(&b.im),
+        }
+    }
+    fn neg(self) -> Self {
+        Self {
+            re: self.re.neg(),
+            im: self.im.neg(),
+        }
+    }
+}
+struct FixedPrecision {
+    bits: usize,
+    one: Wide,
+    tau: Wide,
+}
+impl FixedPrecision {
+    fn new(bits: usize) -> Self {
+        let one = Wide::integer(1).shl(bits);
+        let atan = |base: i128| {
+            let mut power = one.div(&Wide::integer(base));
+            let mut sum = Wide::default();
+            let mut n = 1i128;
+            while !power.zero() {
+                sum = sum.add(&power.div(&Wide::integer(n)));
+                power = power.div(&Wide::integer(base * base)).neg();
+                n += 2;
+            }
+            sum
+        };
+        let tau = atan(5)
+            .mul(&Wide::integer(32))
+            .sub(&atan(239).mul(&Wide::integer(8)));
+        Self { bits, one, tau }
+    }
+    fn real(&self, n: i128) -> WideComplex {
+        WideComplex {
+            re: Wide::integer(n).shl(self.bits),
+            im: Wide::default(),
+        }
+    }
+    fn mul(&self, a: &WideComplex, b: &WideComplex) -> WideComplex {
+        WideComplex {
+            re: a.re.mul(&b.re).sub(&a.im.mul(&b.im)).shr(self.bits),
+            im: a.re.mul(&b.im).add(&a.im.mul(&b.re)).shr(self.bits),
+        }
+    }
+    fn div(&self, a: &WideComplex, b: &WideComplex) -> WideComplex {
+        let norm = b.re.mul(&b.re).add(&b.im.mul(&b.im));
+        WideComplex {
+            re: a
+                .re
+                .mul(&b.re)
+                .add(&a.im.mul(&b.im))
+                .shl(self.bits)
+                .div(&norm),
+            im: a
+                .im
+                .mul(&b.re)
+                .sub(&a.re.mul(&b.im))
+                .shl(self.bits)
+                .div(&norm),
+        }
+    }
+    fn divide_integer(a: &WideComplex, n: i128) -> WideComplex {
+        let divisor = Wide::integer(n);
+        WideComplex {
+            re: a.re.div(&divisor),
+            im: a.im.div(&divisor),
+        }
+    }
+    fn centered(&self, phase: &Wide) -> Wide {
+        let integral = phase.shr(self.bits).shl(self.bits);
+        let frac = phase.sub(&integral);
+        let half = self.one.shr(1);
+        if frac.cmp_abs(&half) == std::cmp::Ordering::Greater {
+            if frac.negative {
+                frac.add(&self.one)
+            } else {
+                frac.sub(&self.one)
+            }
+        } else {
+            frac
+        }
+    }
+    fn phase(&self, ray: &[i128], eta: &[Wide]) -> Wide {
+        self.centered(&ray.iter().zip(eta).fold(Wide::default(), |s, (&r, v)| {
+            s.add(&v.mul(&Wide::integer(r)))
+        }))
+    }
+    fn exponential(&self, phase: &Wide) -> WideComplex {
+        let theta = WideComplex {
+            re: Wide::default(),
+            im: phase.mul(&self.tau).shr(self.bits),
+        };
+        let mut term = self.real(1);
+        let mut sum = term.clone();
+        for j in 1.. {
+            term = Self::divide_integer(&self.mul(&term, &theta), j);
+            if term.re.zero() && term.im.zero() {
+                break;
+            }
+            sum = sum.add(&term);
+        }
+        sum
+    }
+    fn multiply_series(&self, a: &[WideComplex], b: &[WideComplex]) -> Vec<WideComplex> {
+        (0..a.len())
+            .map(|j| {
+                (0..=j).fold(WideComplex::default(), |s, i| {
+                    s.add(&self.mul(&a[i], &b[j - i]))
+                })
+            })
+            .collect()
+    }
+    fn cone(
+        &self,
+        sign: i8,
+        apex: &[i128],
+        rays: &[Vec<i128>],
+        eta: &[Wide],
+        direction: &[i128],
+    ) -> WideComplex {
+        let phases = rays.iter().map(|r| self.phase(r, eta)).collect::<Vec<_>>();
+        let order = phases.iter().filter(|p| p.zero()).count();
+        let delta = |v: &[i128]| v.iter().zip(direction).map(|(a, b)| a * b).sum::<i128>();
+        let mut series = vec![WideComplex::default(); order + 1];
+        series[0] = self.real(i128::from(sign));
+        for (ray, phase) in rays.iter().zip(phases) {
+            let shift = usize::from(phase.zero());
+            let exp = self.exponential(&phase);
+            let mut denominator = vec![WideComplex::default(); order + 1 + shift];
+            denominator[0] = self.real(1).add(&exp.clone().neg());
+            let step = self.real(delta(ray));
+            let mut coefficient = exp;
+            for (j, value) in denominator.iter_mut().enumerate().skip(1) {
+                coefficient = Self::divide_integer(&self.mul(&coefficient, &step), j as i128);
+                *value = coefficient.clone().neg();
+            }
+            let denominator = &denominator[shift..];
+            let mut reciprocal = vec![WideComplex::default(); order + 1];
+            reciprocal[0] = self.div(&self.real(1), &denominator[0]);
+            for j in 1..=order {
+                let sum = (1..=j).fold(WideComplex::default(), |s, i| {
+                    s.add(&self.mul(&denominator[i], &reciprocal[j - i]))
+                });
+                reciprocal[j] = self.div(&sum.neg(), &denominator[0]);
+            }
+            series = self.multiply_series(&series, &reciprocal);
+        }
+        let mut numerator = vec![WideComplex::default(); order + 1];
+        numerator[0] = self.exponential(&self.phase(apex, eta));
+        let step = self.real(delta(apex));
+        for j in 1..=order {
+            numerator[j] = Self::divide_integer(&self.mul(&numerator[j - 1], &step), j as i128);
+        }
+        self.multiply_series(&series, &numerator).pop().unwrap()
+    }
+}
+fn precise_cones(
+    eta: &[f64],
+    cones: &[(i8, Vec<i128>, Vec<Vec<i128>>)],
+    direction: &[i128],
+) -> Complex {
+    // Every finite binary64 is represented exactly with 1074 fractional bits.
+    // Use that representation to estimate cancellation before choosing precision.
+    let exact_eta = eta
+        .iter()
+        .map(|&x| Wide::binary_float(x, 1074))
+        .collect::<Vec<_>>();
+    let probe = FixedPrecision {
+        bits: 1074,
+        one: Wide::integer(1).shl(1074),
+        tau: Wide::default(),
+    };
+    let mut bits = 128;
+    for (_, apex, rays) in cones {
+        let phases = rays
+            .iter()
+            .map(|r| probe.phase(r, &exact_eta))
+            .collect::<Vec<_>>();
+        let poles = phases.iter().filter(|p| p.zero()).count();
+        let loss = phases
+            .iter()
+            .filter(|p| !p.zero())
+            .map(|p| 1074usize.saturating_sub(p.bits()) + 1)
+            .sum::<usize>();
+        let magnitude = apex
+            .iter()
+            .chain(rays.iter().flatten())
+            .map(|v| (v.unsigned_abs().checked_ilog2().unwrap_or(0) + 1) as usize)
+            .max()
+            .unwrap_or(1);
+        bits = bits.max(
+            128 + 2 * (poles + 3) * loss + 2 * (poles + 1) * (magnitude + 64) + 16 * rays.len(),
+        );
+    }
+    // Exact fractional inputs and enough extra bits for Laurent cancellation.
+    bits = bits.max(1074);
+    let precision = FixedPrecision::new(bits);
+    let eta = eta
+        .iter()
+        .map(|&x| Wide::binary_float(x, bits))
+        .collect::<Vec<_>>();
+    let sum = cones
+        .iter()
+        .fold(WideComplex::default(), |sum, (sign, apex, rays)| {
+            sum.add(&precision.cone(*sign, apex, rays, &eta, direction))
+        });
+    Complex::new(sum.re.float(bits), sum.im.float(bits))
+}

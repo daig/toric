@@ -1,0 +1,202 @@
+use crate::{CodegenError, CodegenResult, IntegerExpr as I, Predicate as P};
+use isl::{Aff, LocalSpace, LocalSpaceDim, PwAff, PwQPolynomial, Set};
+use std::fmt::Write;
+
+pub(crate) fn integer(value: &isl::Val) -> CodegenResult<i128> {
+    value
+        .to_string()
+        .parse()
+        .map_err(|_| CodegenError::Unsupported("integer coefficient exceeds i128".into()))
+}
+
+fn numerator(a: &Aff, params: usize, coords: usize) -> CodegenResult<(I, i128)> {
+    let coeff = a
+        .coefficients()
+        .ok_or_else(|| CodegenError::Unsupported("NaN affine expression".into()))?;
+    let den = integer(&a.denominator().unwrap())?;
+    Ok((linear(a.local_space(), &coeff, params, coords)?, den))
+}
+pub(crate) fn integer_affine(a: &Aff, params: usize, coords: usize) -> CodegenResult<I> {
+    let (n, d) = numerator(a, params, coords)?;
+    Ok(I::FloorDiv(Box::new(n), d))
+}
+pub(crate) fn affine(a: &Aff, p: &[String], k: &[String]) -> CodegenResult<String> {
+    Ok(integer_affine(a, p.len(), k.len())?.rust(p, k))
+}
+pub(crate) fn affine_float(a: &Aff, p: &[String], k: &[String]) -> CodegenResult<String> {
+    let (num, den) = numerator(a, p.len(), k.len())?;
+    Ok(format!("(({}) as f64 / {den}f64)", num.rust(p, k)))
+}
+fn linear(
+    local: &LocalSpace,
+    coeff: &isl::IntVec,
+    params: usize,
+    coords: usize,
+) -> CodegenResult<I> {
+    let mut parts = vec![I::Constant(integer(&coeff.element(0))?)];
+    for (i, var) in (0..params)
+        .map(I::Parameter)
+        .chain((0..coords).map(I::Coordinate))
+        .enumerate()
+    {
+        let c = integer(&coeff.element(i + 1))?;
+        if c != 0 {
+            parts.push(I::Mul(vec![I::Constant(c), var]));
+        }
+    }
+    for i in 0..local.n_div() {
+        let c = integer(&coeff.element(1 + params + coords + i))?;
+        if c != 0 {
+            if !local.div_is_known(i) {
+                return Err(CodegenError::Unsupported("unknown local division".into()));
+            }
+            parts.push(I::Mul(vec![
+                I::Constant(c),
+                integer_affine(&local.div(i), params, coords)?,
+            ]));
+        }
+    }
+    Ok(I::Add(parts))
+}
+pub(crate) fn predicate(set: &Set, params: usize, coords: usize) -> CodegenResult<P> {
+    let mut disj = Vec::new();
+    for basic in set.clone().compute_divs()?.basic_sets() {
+        let mut conj = Vec::new();
+        for c in basic.constraints() {
+            let lhs = linear(c.local_space(), &c.coefficients(), params, coords)?;
+            conj.push(if c.is_equality() {
+                P::EqualZero(lhs)
+            } else {
+                P::Nonnegative(lhs)
+            });
+        }
+        disj.push(P::And(conj));
+    }
+    Ok(P::Or(disj))
+}
+pub(crate) fn guard(set: &Set, p: &[String], k: &[String]) -> CodegenResult<String> {
+    Ok(predicate(set, p.len(), k.len())?.rust(p, k))
+}
+pub(crate) fn integer_pw_aff(a: &PwAff, params: usize, coords: usize) -> CodegenResult<I> {
+    let mut result = I::Constant(0);
+    let pieces = a.pieces().collect::<Vec<_>>();
+    for (set, a) in pieces.into_iter().rev() {
+        result = I::Select(
+            Box::new(predicate(&set, params, coords)?),
+            Box::new(integer_affine(&a, params, coords)?),
+            Box::new(result),
+        );
+    }
+    Ok(result)
+}
+fn gcd(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+pub(crate) fn integer_polynomial(
+    poly: &PwQPolynomial,
+    params: usize,
+    coords: usize,
+) -> CodegenResult<I> {
+    let pieces = poly.pieces().collect::<Vec<_>>();
+    let mut result = I::Constant(0);
+    for (set, q) in pieces.into_iter().rev() {
+        let mut denominator = 1i128;
+        let mut terms = Vec::new();
+        for term in q.terms()? {
+            let coefficient = term.coefficient();
+            let n = integer(&coefficient.numerator().unwrap())?;
+            let d = integer(&coefficient.denominator().unwrap())?;
+            denominator = (denominator / gcd(denominator, d))
+                .checked_mul(d)
+                .ok_or_else(|| {
+                    CodegenError::Unsupported("polynomial denominator exceeds i128".into())
+                })?;
+            let mut factors = Vec::new();
+            for (dim, count) in [(LocalSpaceDim::Param, params), (LocalSpaceDim::Set, coords)] {
+                for i in 0..count {
+                    let exp = term.exponent(dim, i);
+                    if exp > 0 {
+                        let var = if dim == LocalSpaceDim::Param {
+                            I::Parameter(i)
+                        } else {
+                            I::Coordinate(i)
+                        };
+                        factors.push(I::Pow(Box::new(var), exp));
+                    }
+                }
+            }
+            for i in 0..term.dim(LocalSpaceDim::Div) {
+                let exp = term.exponent(LocalSpaceDim::Div, i);
+                if exp > 0 {
+                    factors.push(I::Pow(
+                        Box::new(integer_affine(&term.div(i), params, coords)?),
+                        exp,
+                    ));
+                }
+            }
+            terms.push((n, d, factors));
+        }
+        let mut sum = Vec::new();
+        for (n, d, mut factors) in terms {
+            let scaled = n.checked_mul(denominator / d).ok_or_else(|| {
+                CodegenError::Unsupported("scaled polynomial coefficient exceeds i128".into())
+            })?;
+            factors.insert(0, I::Constant(scaled));
+            sum.push(I::Mul(factors));
+        }
+        let value = I::ExactDiv(Box::new(I::Add(sum)), denominator);
+        result = I::Select(
+            Box::new(predicate(&set, params, coords)?),
+            Box::new(value),
+            Box::new(result),
+        );
+    }
+    Ok(result)
+}
+pub(crate) fn polynomial(
+    poly: &PwQPolynomial,
+    p: &[String],
+    k: &[String],
+    float: bool,
+) -> CodegenResult<String> {
+    if !float {
+        return Ok(integer_polynomial(poly, p.len(), k.len())?.rust(p, k));
+    }
+    let mut out = String::new();
+    for (set, q) in poly.pieces() {
+        let mut sum = vec!["0.0f64".to_owned()];
+        for term in q.terms()? {
+            let mut factors = vec![format!("{:?}f64", term.coefficient().to_f64())];
+            for (dim, vars) in [(LocalSpaceDim::Param, p), (LocalSpaceDim::Set, k)] {
+                for (i, var) in vars.iter().enumerate() {
+                    let exp = term.exponent(dim, i);
+                    if exp > 0 {
+                        factors.push(format!("({var} as f64).powi({exp})"));
+                    }
+                }
+            }
+            for i in 0..term.dim(LocalSpaceDim::Div) {
+                let exp = term.exponent(LocalSpaceDim::Div, i);
+                if exp > 0 {
+                    factors.push(format!(
+                        "({} as f64).powi({exp})",
+                        affine(&term.div(i), p, k)?
+                    ));
+                }
+            }
+            sum.push(factors.join(" * "));
+        }
+        write!(
+            out,
+            "if {} {{ {} }} else ",
+            guard(&set, p, k)?,
+            sum.join(" + ")
+        )
+        .unwrap();
+    }
+    out.push_str("{ 0.0f64 }");
+    Ok(format!("({out})"))
+}

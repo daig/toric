@@ -1,0 +1,1334 @@
+//! Standalone Rust emission.
+use crate::{
+    Backend, CodegenError, CodegenResult, LoweredFourier, LoweredFunction, LoweredLayout,
+    LoweredLoop, LoweredModule, ast, layout, math,
+};
+use poly_geom::{DiscreteBrion, Dom, PolyFourier, RatMat};
+use poly_ir::{
+    BinaryOp, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, LayoutHint, ParamAff, PolyExpr,
+    Program, ScheduleHint, Ty, UnaryOp,
+};
+use poly_typeck::{AnalyticKind, CheckedProgram, resolve_dom_expr, resolve_poly_expr};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+pub struct RustBackend;
+impl Backend for RustBackend {
+    fn emit_module(&self, module: &LoweredModule) -> CodegenResult<String> {
+        let mut result = "#![forbid(unsafe_code)]\n#![allow(unused_parens, unused_variables, unused_mut, non_snake_case, dead_code)]\n".to_owned();
+        if module.emit_runtime_prelude {
+            result.push_str(include_str!("runtime.rs.txt"));
+            result.push_str(include_str!("precision.rs.txt"));
+        }
+        for f in &module.functions {
+            let mut args = f
+                .params
+                .iter()
+                .map(|p| format!("p_{}: i64", p.name))
+                .collect::<Vec<_>>();
+            args.extend(
+                f.args
+                    .iter()
+                    .map(|a| format!("v_{}: {}", a.name, rust_ty(&a.ty))),
+            );
+            writeln!(
+                result,
+                "pub fn {}({}) -> {} {{\n{}\n}}",
+                f.name,
+                args.join(", "),
+                rust_ty(&f.ret_ty),
+                indent_body(&f.body)
+            )
+            .unwrap();
+        }
+        for layout in &module.layouts {
+            result.push_str(&emit_layout(layout));
+        }
+        for schedule in &module.loops {
+            result.push_str(&emit_loop(schedule)?);
+        }
+        for kernel in &module.fourier {
+            result.push_str(&emit_fourier(kernel));
+        }
+        Ok(result)
+    }
+}
+
+fn param_bindings(params: &[String]) -> String {
+    let mut out = String::new();
+    for (i, n) in params.iter().enumerate() {
+        write!(out, "let p_{n}=params[{i}];").unwrap();
+    }
+    out
+}
+fn emit_layout(layout: &LoweredLayout) -> String {
+    let params = layout
+        .params
+        .iter()
+        .map(|n| format!("p_{n}"))
+        .collect::<Vec<_>>();
+    let coords = (0..layout.dim)
+        .map(|i| format!("k[{i}]"))
+        .collect::<Vec<_>>();
+    let name = &layout.name;
+    let bindings = param_bindings(&layout.params);
+    let size = layout.storage.alloc_size.rust(&params, &[]);
+    let index = layout.storage.flat_index.rust(&params, &coords);
+    let guard = layout.contains.rust(&params, &coords);
+    let size = indent_body(&format!(
+        "{bindings} usize::try_from({size}).expect(\"allocation size overflow\")"
+    ));
+    let index = indent_body(&format!(
+        "{bindings} usize::try_from({index}).expect(\"index overflow\")"
+    ));
+    let guard = indent_body(&format!("{bindings} k.len()=={} && {guard}", layout.dim));
+    format!(
+        "fn {name}_size(params:&[i64])->usize {{\n{size}\n}}\nfn {name}_index(params:&[i64],k:&[i64])->usize {{\n{index}\n}}\nfn {name}_contains(params:&[i64],k:&[i64])->bool {{\n{guard}\n}}\n"
+    )
+}
+fn emit_loop(schedule: &LoweredLoop) -> CodegenResult<String> {
+    let statements = if let Some(node) = &schedule.ast {
+        ast::statements(node, &schedule.params, "f(&k);")?
+    } else {
+        String::new()
+    };
+    let body = indent_body(&format!("{}{statements}", param_bindings(&schedule.params)));
+    Ok(format!(
+        "fn {}<F:FnMut(&[i64])+?Sized>(params:&[i64],f:&mut F) {{\n{body}\n}}\n",
+        schedule.name
+    ))
+}
+
+fn emit_fourier(kernel: &LoweredFourier) -> String {
+    let eta = matrix_vector(&kernel.metric, "x");
+    let factor = kernel
+        .metric
+        .det()
+        .expect("verified metric")
+        .to_f64()
+        .sqrt();
+    let mut body = format!(
+        "let eta = {eta}; if eta.iter().all(|&x|x==0.0) {{ return Complex::from_real({}); }} let mut total = Complex::ZERO;",
+        float(kernel.volume)
+    );
+    for simplex in &kernel.simplices {
+        let phases = simplex
+            .vertices
+            .iter()
+            .map(|v| {
+                format!(
+                    "{} * dot(&eta, &{v:?})",
+                    if kernel.inverse {
+                        "std::f64::consts::TAU"
+                    } else {
+                        "-std::f64::consts::TAU"
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        write!(
+            body,
+            "total = total + opitz_divided_difference(&[{}]) * {}; ",
+            phases.join(", "),
+            float(simplex.det_abs * factor)
+        )
+        .unwrap();
+    }
+    body.push_str("total");
+    format!(
+        "fn {}(x: &[f64]) -> Complex {{\n{}\n}}\n",
+        kernel.name,
+        indent_body(&body)
+    )
+}
+
+/// Indent the generated blocks while preserving literal strings.
+fn indent_body(source: &str) -> String {
+    let mut indent = 1usize;
+    let mut line = String::new();
+    let mut output = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let flush = |line: &mut String, output: &mut String, indent: usize| {
+        if !line.trim().is_empty() {
+            writeln!(output, "{}{}", "    ".repeat(indent), line.trim()).unwrap();
+        }
+        line.clear();
+    };
+    for ch in source.chars() {
+        if quoted {
+            line.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                quoted = true;
+                line.push(ch);
+            }
+            '{' => {
+                line.push(ch);
+                flush(&mut line, &mut output, indent);
+                indent += 1;
+            }
+            '}' => {
+                flush(&mut line, &mut output, indent);
+                indent = indent.saturating_sub(1);
+                line.push(ch);
+            }
+            ';' => {
+                line.push(ch);
+                flush(&mut line, &mut output, indent);
+            }
+            _ => line.push(ch),
+        }
+    }
+    flush(&mut line, &mut output, indent);
+    output
+}
+fn unsupported(message: impl Into<String>) -> CodegenError {
+    CodegenError::Unsupported(message.into())
+}
+fn rust_ty(ty: &Ty) -> String {
+    match ty {
+        Ty::Int => "i64".into(),
+        Ty::Float => "f64".into(),
+        Ty::Complex => "Complex".into(),
+        Ty::Bool => "bool".into(),
+        Ty::VecR { dim, .. } => format!("[f64; {dim}]"),
+        Ty::Index(_) => "Vec<i64>".into(),
+        Ty::Table { elem, .. } => format!("Table<{}>", rust_ty(elem)),
+        Ty::Bandlimited { .. } => "Bandlimited".into(),
+        Ty::Tuple(items) if items.is_empty() => "()".into(),
+        Ty::Tuple(items) => format!(
+            "({},)",
+            items.iter().map(rust_ty).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+fn default_value(ty: &Ty) -> String {
+    match ty {
+        Ty::VecR { dim, .. } => format!("[0.0f64;{dim}]"),
+        Ty::Tuple(items) if items.is_empty() => "()".into(),
+        Ty::Tuple(items) => format!(
+            "({},)",
+            items
+                .iter()
+                .map(default_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => "Default::default()".into(),
+    }
+}
+fn param_aff(a: &ParamAff) -> String {
+    let mut terms = vec![format!("{}i128", a.constant)];
+    terms.extend(
+        a.terms
+            .iter()
+            .map(|(n, c)| format!("{c}i128 * (p_{n} as i128)")),
+    );
+    format!(
+        "i64::try_from({}).expect(\"parameter overflow\")",
+        terms.join(" + ")
+    )
+}
+fn float(v: f64) -> String {
+    if v.is_nan() {
+        "f64::NAN".into()
+    } else if v == f64::INFINITY {
+        "f64::INFINITY".into()
+    } else if v == f64::NEG_INFINITY {
+        "f64::NEG_INFINITY".into()
+    } else {
+        format!("{v:?}f64")
+    }
+}
+fn matrix_vector(matrix: &RatMat, input: &str) -> String {
+    let rows = (0..matrix.rows())
+        .map(|i| {
+            let mut terms = vec!["0.0f64".to_string()];
+            terms.extend((0..matrix.cols()).map(|j| {
+                format!(
+                    "{} * ({input}[{j}] as f64)",
+                    float(matrix.get(i, j).to_f64())
+                )
+            }));
+            terms.join(" + ")
+        })
+        .collect::<Vec<_>>();
+    format!("[{}]", rows.join(", "))
+}
+type Binding = (String, Ty);
+type Env = HashMap<String, Binding>;
+struct Compiler<'a> {
+    ctx: &'a isl::Context,
+    program: &'a Program,
+    checked: &'a CheckedProgram,
+    names: Vec<String>,
+    context: isl::Set,
+    helpers: Vec<LoweredFourier>,
+    loops: Vec<LoweredLoop>,
+    layouts: Vec<LoweredLayout>,
+    analytic_index: usize,
+    rec_index: usize,
+    next_buffer: usize,
+}
+impl Compiler<'_> {
+    fn dom(&self, expr: &DomExpr) -> CodegenResult<Dom> {
+        Ok(resolve_dom_expr(
+            self.ctx,
+            self.program,
+            expr,
+            &self.names,
+            &self.context,
+        )?)
+    }
+    fn lattice_id(&self, expr: &DomExpr) -> LatticeId {
+        match expr {
+            DomExpr::Ref { id, .. } => self.program.dom(*id).lattice,
+            DomExpr::PolyAtLattice { lattice, .. }
+            | DomExpr::Empty(lattice)
+            | DomExpr::Universe(lattice) => *lattice,
+            DomExpr::Intersect(a, _)
+            | DomExpr::Union(a, _)
+            | DomExpr::Subtract(a, _)
+            | DomExpr::Translate { dom: a, .. } => self.lattice_id(a),
+        }
+    }
+    fn params(&self) -> Vec<String> {
+        self.names.iter().map(|n| format!("p_{n}")).collect()
+    }
+    fn poly(&self, expr: &PolyExpr) -> CodegenResult<poly_geom::NncPoly> {
+        Ok(resolve_poly_expr(
+            self.ctx,
+            self.program,
+            expr,
+            &self.names,
+            &self.context,
+        )?)
+    }
+    fn volume(&self, expr: &PolyExpr) -> CodegenResult<String> {
+        let poly = self.poly(expr)?;
+        if poly.n_params() == 0 {
+            return Ok(float(poly.volume_squared()?.to_f64().sqrt()));
+        }
+        let closure = poly.closure_rational_set()?;
+        let pieces = closure.basic_sets().collect::<Vec<_>>();
+        let mut terms = Vec::new();
+        self.volume_union(&pieces, None, 0, 1, &mut terms)?;
+        let factor = poly.space().gram_det().to_f64().sqrt()
+            / (1..=poly.dim()).fold(1.0, |a, b| a * b as f64);
+        Ok(format!(
+            "((0.0f64 {}) * {})",
+            terms.join(" "),
+            float(factor)
+        ))
+    }
+    fn volume_union(
+        &self,
+        pieces: &[isl::BasicSet],
+        previous: Option<&isl::BasicSet>,
+        start: usize,
+        sign: i32,
+        terms: &mut Vec<String>,
+    ) -> CodegenResult<()> {
+        for i in start..pieces.len() {
+            let intersection = if let Some(prior) = previous {
+                prior.clone().intersect(&pieces[i])?
+            } else {
+                pieces[i].clone()
+            };
+            if intersection.is_empty()? {
+                continue;
+            }
+            let vertices = intersection.compute_vertices()?;
+            let mut out = String::new();
+            for cell in vertices.cells() {
+                let predicate = math::guard(
+                    &isl::Set::from_basic_set(cell.domain().clone()),
+                    &self.params(),
+                    &[],
+                )?;
+                let mut simplices = Vec::new();
+                cell.foreach_simplex(|simplex| {
+                    simplices.push(simplex);
+                    Ok(())
+                })?;
+                let mut determinants = vec!["0.0f64".to_string()];
+                for simplex in simplices {
+                    let mut points = Vec::new();
+                    for j in 0..simplex.vertex_ids().len() {
+                        let vertex = simplex.vertex(j).expr()?;
+                        points.push(
+                            vertex
+                                .iter()
+                                .map(|a| math::affine_float(a, &self.params(), &[]))
+                                .collect::<CodegenResult<Vec<_>>>()?,
+                        );
+                    }
+                    let dim = intersection.set_space().n_set();
+                    if points.len() != dim + 1 {
+                        continue;
+                    }
+                    let columns = points[1..]
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "vec![{}]",
+                                p.iter()
+                                    .zip(&points[0])
+                                    .map(|(x, o)| format!("({x}-{o})"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    determinants.push(format!("determinant(vec![{}]).abs()", columns.join(", ")));
+                }
+                write!(
+                    out,
+                    "if {predicate} {{ {} }} else ",
+                    determinants.join(" + ")
+                )
+                .unwrap();
+            }
+            out.push_str("{ 0.0f64 }");
+            terms.push(format!("{} ({out})", if sign > 0 { "+" } else { "-" }));
+            self.volume_union(pieces, Some(&intersection), i + 1, -sign, terms)?;
+        }
+        Ok(())
+    }
+    fn kernel(&mut self, expr: &PolyExpr, inverse: bool) -> CodegenResult<String> {
+        let empty = self.ctx.read_set("{ [] }")?;
+        let poly = match resolve_poly_expr(self.ctx, self.program, expr, &[], &empty) {
+            Ok(poly) => poly,
+            Err(original) => {
+                let point = self.context.sample_point()?.ok_or(original.clone())?;
+                let mut fixed = self.context.clone();
+                let mut closure = self.poly(expr)?.closure_rational_set()?;
+                for i in 0..self.names.len() {
+                    let value = point.coordinate(isl::SetDim::Param, i);
+                    fixed = fixed.fix_val(isl::SetDim::Param, i, value.clone())?;
+                    closure = closure.fix_val(isl::SetDim::Param, i, value)?;
+                }
+                if !self.context.is_subset(&fixed)? {
+                    return Err(original.into());
+                }
+                let poly = self.poly(expr)?;
+                let closure = closure.project_out(isl::SetDim::Param, 0, self.names.len())?;
+                let mut concrete = poly_geom::NncPoly::empty(self.ctx, poly.space().clone());
+                for piece in closure.basic_sets() {
+                    let halfspaces = piece
+                        .constraints()
+                        .iter()
+                        .map(|c| {
+                            let coeffs = (0..poly.dim())
+                                .map(|i| {
+                                    poly_geom::Rat::from_isl_val(
+                                        &c.coefficient(isl::LocalSpaceDim::Set, i),
+                                    )
+                                    .expect("finite coefficient")
+                                })
+                                .collect();
+                            poly_geom::HalfSpace::new(
+                                poly_geom::RatVec::new(coeffs),
+                                if c.is_equality() {
+                                    poly_geom::ConstraintRel::Eq
+                                } else {
+                                    poly_geom::ConstraintRel::Ge
+                                },
+                                -poly_geom::Rat::from_isl_val(&c.constant())
+                                    .expect("finite constant"),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    concrete = concrete.union(&poly_geom::NncPoly::from_halfspaces(
+                        self.ctx,
+                        poly.space().clone(),
+                        &halfspaces,
+                    )?)?;
+                }
+                concrete
+            }
+        };
+        let kernel = PolyFourier::compile(&poly)?;
+        let mut name = format!("__poly_kernel_{}", self.helpers.len());
+        while self.program.function(&name).is_some() {
+            name.push('_');
+        }
+        self.helpers.push(LoweredFourier {
+            name: name.clone(),
+            inverse,
+            metric: poly.space().gram().clone(),
+            volume: kernel.volume(),
+            simplices: kernel.simplices().to_vec(),
+        });
+        Ok(name)
+    }
+    fn schedule_ast(
+        &self,
+        dom: &Dom,
+        schedule: Option<&isl::Schedule>,
+        hint: Option<&ScheduleHint>,
+    ) -> CodegenResult<Option<isl::AstNode>> {
+        if dom.is_empty()? {
+            return Ok(None);
+        }
+        let domain = isl::UnionSet::from_set(dom.raw_coords().clone());
+        let mut schedule =
+            if let Some(s) = schedule.filter(|_| !matches!(hint, Some(ScheduleHint::Affine(_)))) {
+                s.clone()
+            } else {
+                let coordinates = layout::fresh_names("x", dom.dim(), &self.names);
+                let coords = coordinates.join(", ");
+                let output = if let Some(ScheduleHint::Affine(matrix)) = hint {
+                    let (rows, _) = matrix.clear_denominators();
+                    rows.iter()
+                        .map(|row| {
+                            row.iter()
+                                .zip(&coordinates)
+                                .map(|(c, x)| format!("{c} * {x}"))
+                                .collect::<Vec<_>>()
+                                .join(" + ")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    coords.clone()
+                };
+                let map = self
+                    .ctx
+                    .read_map(&format!(
+                        "{}{{ [{coords}] -> [{output}] }}",
+                        layout::prefix(&self.names)
+                    ))?
+                    .intersect_domain(dom.raw_coords())?;
+                let partial = isl::MultiUnionPwAff::from_union_map(isl::UnionMap::from_map(map))?
+                    .ok_or_else(|| unsupported("schedule map"))?;
+                isl::Schedule::from_spec(
+                    &domain,
+                    isl::ScheduleSpec::band(&partial, isl::ScheduleSpec::leaf()),
+                )?
+            };
+        if let Some(ScheduleHint::Tile(sizes)) = hint {
+            if sizes
+                .iter()
+                .any(|&size| size == 0 || i64::try_from(size).is_err())
+            {
+                return Err(unsupported("invalid tile size"));
+            }
+            let band = schedule.at([0]);
+            if band.kind() == isl::ScheduleNodeKind::Band
+                && band.band_n_member() == sizes.len()
+                && band.band_is_permutable()
+            {
+                let values = isl::MultiVal::from_iter(
+                    band.band_partial_schedule().set_space(),
+                    sizes.iter().map(|n| self.ctx.val(*n as i64)),
+                );
+                schedule = band.band_tile(&values)?.schedule().clone();
+            }
+        }
+        let node = isl::AstBuild::new(self.ctx).node_from_schedule(&schedule)?;
+        Ok(Some(node))
+    }
+    fn table_init(&mut self, dom: &Dom, hint: &LayoutHint, elem: &Ty) -> CodegenResult<String> {
+        let storage = layout::plan_layout(dom, hint)?;
+        let contains = math::predicate(dom.raw_coords(), dom.n_params(), dom.dim())?;
+        let visitor = self.add_loop(dom, None, None)?;
+        let mut name = format!("__poly_layout_{}", self.layouts.len());
+        while ["size", "index", "contains"]
+            .iter()
+            .any(|suffix| self.program.function(&format!("{name}_{suffix}")).is_some())
+        {
+            name.push('_');
+        }
+        self.layouts.push(LoweredLayout {
+            name: name.clone(),
+            params: self.names.clone(),
+            dim: dom.dim(),
+            storage,
+            contains,
+            visitor: visitor.clone(),
+        });
+        Ok(format!(
+            "{{ let params=vec![{}]; let size={name}_size(&params); Table::<{}> {{data:vec![{};size],params,index:{name}_index,contains:{name}_contains,visit:|params,f|{visitor}(params,f)}} }}",
+            self.params().join(", "),
+            rust_ty(elem),
+            default_value(elem)
+        ))
+    }
+    fn add_loop(
+        &mut self,
+        dom: &Dom,
+        schedule: Option<&isl::Schedule>,
+        hint: Option<&ScheduleHint>,
+    ) -> CodegenResult<String> {
+        let ast = self.schedule_ast(dom, schedule, hint)?;
+        let mut name = format!("__poly_loop_{}", self.loops.len());
+        while self.program.function(&name).is_some() {
+            name.push('_');
+        }
+        self.loops.push(LoweredLoop {
+            name: name.clone(),
+            params: self.names.clone(),
+            ast,
+        });
+        Ok(name)
+    }
+    fn loops(
+        &mut self,
+        dom: &Dom,
+        schedule: Option<&isl::Schedule>,
+        hint: Option<&ScheduleHint>,
+        body: &str,
+    ) -> CodegenResult<String> {
+        let name = self.add_loop(dom, schedule, hint)?;
+        Ok(format!(
+            "{name}(&[{}], &mut |k| {{ {body} }});",
+            self.params().join(", ")
+        ))
+    }
+    fn index_key(
+        &self,
+        target: &poly_geom::Lattice,
+        index: &IndexExpr,
+        env: &Env,
+    ) -> CodegenResult<String> {
+        let inv = target.basis_inv();
+        let offset = inv.mul_vec(&index.offset)?;
+        let mut rows = (0..target.dim())
+            .map(|i| vec![format!("{}i128", offset[i].num())])
+            .collect::<Vec<_>>();
+        // Clear denominators for each output coordinate before the integer division.
+        let mut coeffs = Vec::new();
+        for (name, mat) in &index.var_terms {
+            let (value, Ty::Index(domain)) =
+                env.get(name).ok_or_else(|| unsupported("index variable"))?
+            else {
+                return Err(unsupported("index variable type"));
+            };
+            let src = &self.program.lattice(self.lattice_id(domain)).lattice;
+            let m = inv.mul_mat(mat)?.mul_mat(src.basis())?;
+            for i in 0..target.dim() {
+                for j in 0..src.dim() {
+                    coeffs.push((i, m.get(i, j).clone(), format!("{value}[{j}]")));
+                }
+            }
+        }
+        for (name, vec) in &index.param_terms {
+            let v = inv.mul_vec(vec)?;
+            for i in 0..target.dim() {
+                coeffs.push((i, v[i].clone(), format!("p_{name}")));
+            }
+        }
+        for (i, row) in rows.iter_mut().enumerate() {
+            let mut denominator = offset[i].den().clone();
+            for (_, c, _) in coeffs.iter().filter(|(j, _, _)| *j == i) {
+                denominator *= c.den();
+            }
+            row[0] = format!("{}i128", offset[i].num() * (&denominator / offset[i].den()));
+            for (_, c, v) in coeffs.iter().filter(|(j, _, _)| *j == i) {
+                row.push(format!(
+                    "{}i128 * ({v} as i128)",
+                    c.num() * (&denominator / c.den())
+                ));
+            }
+            *row = vec![format!(
+                "(({}) / {denominator}i128) as i64",
+                row.join(" + ")
+            )];
+        }
+        Ok(format!(
+            "[{}]",
+            rows.into_iter().flatten().collect::<Vec<_>>().join(", ")
+        ))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn table(
+        &mut self,
+        var: &str,
+        domain: &DomExpr,
+        hint: &LayoutHint,
+        body: Option<&Expr>,
+        arms: &[(DomExpr, Expr)],
+        rec: Option<(&str, &Ty, Option<&ScheduleHint>)>,
+        env: &Env,
+    ) -> CodegenResult<Binding> {
+        let dom = self.dom(domain)?;
+        let mut inner = env.clone();
+        inner.insert(var.into(), (format!("v_{var}"), Ty::Index(domain.clone())));
+        let buffer = format!("buffer_{}", self.next_buffer);
+        self.next_buffer += 1;
+        if let Some((name, elem, _)) = rec {
+            inner.insert(
+                name.into(),
+                (
+                    buffer.clone(),
+                    Ty::Table {
+                        dom: domain.clone(),
+                        elem: Box::new(elem.clone()),
+                        layout: hint.clone(),
+                    },
+                ),
+            );
+        }
+        let (value, elem) = if let Some(expr) = body {
+            self.expr(expr, &inner)?
+        } else {
+            let mut result = String::new();
+            let mut elem = None;
+            let coords = (0..dom.dim())
+                .map(|i| format!("k[{i}]"))
+                .collect::<Vec<_>>();
+            for (arm, expr) in arms {
+                let (value, ty) = self.expr(expr, &inner)?;
+                elem = Some(ty);
+                write!(
+                    result,
+                    "if {} {{ {value} }} else ",
+                    math::guard(self.dom(arm)?.raw_coords(), &self.params(), &coords)?
+                )
+                .unwrap();
+            }
+            result.push_str("{ panic!(\"nonexhaustive table\") }");
+            (result, elem.ok_or_else(|| unsupported("empty arms"))?)
+        };
+        let (schedule, schedule_hint) = if let Some((name, _, hint)) = rec {
+            let (checked_name, s) = self
+                .checked
+                .rec_schedules
+                .get(self.rec_index)
+                .ok_or_else(|| unsupported("missing recurrence schedule"))?;
+            if checked_name != name {
+                return Err(CodegenError::Internal(
+                    "recurrence schedule order mismatch".into(),
+                ));
+            }
+            self.rec_index += 1;
+            (Some(s.clone()), hint)
+        } else {
+            (None, None)
+        };
+        let init = self.table_init(&dom, hint, &elem)?;
+        let statements = self.loops(&dom,schedule.as_ref(),schedule_hint,&format!("let v_{var} = k.to_vec(); let value = {value}; let pos = ({buffer}.index)(&{buffer}.params,&k); {buffer}.data[pos] = value;"))?;
+        Ok((
+            format!("{{ let mut {buffer} = {init}; {statements} {buffer} }}"),
+            Ty::Table {
+                dom: domain.clone(),
+                elem: Box::new(elem),
+                layout: hint.clone(),
+            },
+        ))
+    }
+    #[allow(
+        clippy::too_many_lines,
+        clippy::many_single_char_names,
+        clippy::enum_glob_use
+    )]
+    fn expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        use ExprKind::*;
+        Ok(match &expr.kind {
+            IntLit(n) => (format!("{n}i64"), Ty::Int),
+            FloatLit(n) => (float(*n), Ty::Float),
+            ComplexLit(c) => (
+                format!("Complex::new({}, {})", float(c.re), float(c.im)),
+                Ty::Complex,
+            ),
+            BoolLit(v) => (v.to_string(), Ty::Bool),
+            ParamRef(n) => (format!("p_{n}"), Ty::Int),
+            Var(n) => {
+                let (v, t) = env
+                    .get(n)
+                    .ok_or_else(|| unsupported(format!("unknown variable {n}")))?;
+                (format!("{v}.clone()"), t.clone())
+            }
+            VecLit { space, elements } => (
+                format!(
+                    "[{}]",
+                    elements
+                        .iter()
+                        .map(|e| self.expr(e, env).map(|b| b.0))
+                        .collect::<CodegenResult<Vec<_>>>()?
+                        .join(", ")
+                ),
+                Ty::VecR {
+                    space: *space,
+                    dim: elements.len(),
+                },
+            ),
+            LatticeCoord { var, axis } => (
+                format!(
+                    "{}[{axis}]",
+                    env.get(var).ok_or_else(|| unsupported("unknown index"))?.0
+                ),
+                Ty::Int,
+            ),
+            IndexToVecR(var) => {
+                let (v, Ty::Index(domain)) =
+                    env.get(var).ok_or_else(|| unsupported("unknown index"))?
+                else {
+                    return Err(unsupported("index type"));
+                };
+                let lattice = self.program.lattice(self.lattice_id(domain));
+                (
+                    matrix_vector(lattice.lattice.basis(), v),
+                    Ty::VecR {
+                        space: lattice.space,
+                        dim: lattice.lattice.dim(),
+                    },
+                )
+            }
+            Unary(op, e) => {
+                let (v, t) = self.expr(e, env)?;
+                match op {
+                    UnaryOp::Neg if matches!(t, Ty::VecR { .. }) => {
+                        (format!("({v}).map(|x| -x)"), t)
+                    }
+                    UnaryOp::Neg => (format!("(-({v}))"), t),
+                    UnaryOp::Not => (format!("(!({v}))"), Ty::Bool),
+                    UnaryOp::Conj => (format!("({v}).conj()"), Ty::Complex),
+                    UnaryOp::Re => (format!("({v}).re"), Ty::Float),
+                    UnaryOp::Im => (format!("({v}).im"), Ty::Float),
+                    UnaryOp::Norm => (format!("({v}).norm()"), Ty::Float),
+                    UnaryOp::Exp => (format!("({v}).exp()"), t),
+                    UnaryOp::ExpI => (format!("Complex::exp_i({v})"), Ty::Complex),
+                    UnaryOp::Sin => (format!("({v}).sin()"), Ty::Float),
+                    UnaryOp::Cos => (format!("({v}).cos()"), Ty::Float),
+                    UnaryOp::Sqrt => (format!("({v}).sqrt()"), Ty::Float),
+                    UnaryOp::IntToFloat => (format!("({v} as f64)"), Ty::Float),
+                    UnaryOp::FloatToComplex => (format!("Complex::from_real({v})"), Ty::Complex),
+                }
+            }
+            Binary(op, a, b) => {
+                let (a, ta) = self.expr(a, env)?;
+                let (b, tb) = self.expr(b, env)?;
+                let symbol = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Mod => "%",
+                    BinaryOp::Eq => "==",
+                    BinaryOp::Ne => "!=",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Le => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Ge => ">=",
+                    BinaryOp::And => "&&",
+                    BinaryOp::Or => "||",
+                    BinaryOp::Dot => {
+                        return if let Ty::VecR { space, .. } = ta {
+                            Ok((
+                                format!(
+                                    "{{ let rhs = {b}; dot(&{a}, &{}) }}",
+                                    matrix_vector(self.program.space(space).space.gram(), "rhs")
+                                ),
+                                Ty::Float,
+                            ))
+                        } else {
+                            Err(unsupported("dot operands"))
+                        };
+                    }
+                    BinaryOp::VecAdd | BinaryOp::VecSub | BinaryOp::VecScale => {
+                        let (ty, operator) = match op {
+                            BinaryOp::VecAdd => (ta, "+"),
+                            BinaryOp::VecSub => (ta, "-"),
+                            _ => (tb, "*"),
+                        };
+                        let left = if *op == BinaryOp::VecScale {
+                            "lhs"
+                        } else {
+                            "lhs[i]"
+                        };
+                        let Ty::VecR { dim, .. } = ty else {
+                            return Err(unsupported("vector operation"));
+                        };
+                        return Ok((
+                            format!(
+                                "{{ let lhs = {a}; let rhs = {b}; std::array::from_fn::<f64,{dim},_>(|i| {left} {operator} rhs[i]) }}"
+                            ),
+                            ty,
+                        ));
+                    }
+                };
+                let ty = if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                        | BinaryOp::And
+                        | BinaryOp::Or
+                ) {
+                    Ty::Bool
+                } else {
+                    ta
+                };
+                (format!("(({a}) {symbol} ({b}))"), ty)
+            }
+            Let {
+                name, value, body, ..
+            } => {
+                let (value, ty) = self.expr(value, env)?;
+                let mut inner = env.clone();
+                inner.insert(name.clone(), (format!("v_{name}"), ty));
+                let (body, ty) = self.expr(body, &inner)?;
+                (format!("{{ let v_{name} = {value}; {body} }}"), ty)
+            }
+            If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let (c, _) = self.expr(cond, env)?;
+                let (a, t) = self.expr(then_br, env)?;
+                let (b, _) = self.expr(else_br, env)?;
+                (format!("if {c} {{ {a} }} else {{ {b} }}"), t)
+            }
+            Tuple(items) => {
+                let values = items
+                    .iter()
+                    .map(|e| self.expr(e, env))
+                    .collect::<CodegenResult<Vec<_>>>()?;
+                let (values, types): (Vec<_>, Vec<_>) = values.into_iter().unzip();
+                (
+                    if values.is_empty() {
+                        "()".into()
+                    } else {
+                        format!("({},)", values.join(", "))
+                    },
+                    Ty::Tuple(types),
+                )
+            }
+            TupleField(e, i) => {
+                let (v, Ty::Tuple(types)) = self.expr(e, env)? else {
+                    return Err(unsupported("tuple field"));
+                };
+                (format!("({v}).{i}"), types[*i].clone())
+            }
+            Call {
+                func,
+                param_args,
+                args,
+            } => {
+                let mut values = param_args.iter().map(param_aff).collect::<Vec<_>>();
+                for a in args {
+                    values.push(self.expr(a, env)?.0);
+                }
+                (
+                    format!("{func}({})", values.join(", ")),
+                    self.program
+                        .function(func)
+                        .ok_or_else(|| unsupported("function"))?
+                        .ret_ty
+                        .clone(),
+                )
+            }
+            TableFor {
+                var,
+                dom,
+                body,
+                layout,
+            } => self.table(var, dom, layout, Some(body), &[], None, env)?,
+            TableMatch {
+                var,
+                dom,
+                arms,
+                layout,
+            } => self.table(var, dom, layout, None, arms, None, env)?,
+            RecTable {
+                name,
+                elem_ty,
+                var,
+                dom,
+                arms,
+                layout,
+                schedule_hint,
+            } => self.table(
+                var,
+                dom,
+                layout,
+                None,
+                arms,
+                Some((name, elem_ty, schedule_hint.as_ref())),
+                env,
+            )?,
+            Index { table, index } => {
+                let (value, ty) = if let Var(n) = &table.kind {
+                    env.get(n)
+                        .cloned()
+                        .ok_or_else(|| unsupported("table variable"))?
+                } else {
+                    self.expr(table, env)?
+                };
+                let Ty::Table { dom, elem, .. } = ty else {
+                    return Err(unsupported("table index"));
+                };
+                let key = self.index_key(
+                    &self.program.lattice(self.lattice_id(&dom)).lattice,
+                    index,
+                    env,
+                )?;
+                (format!("({value}).get(&{key}).clone()"), *elem)
+            }
+            Sum { var, dom, body } => {
+                let domain = self.dom(dom)?;
+                let mut inner = env.clone();
+                inner.insert(var.clone(), (format!("v_{var}"), Ty::Index(dom.clone())));
+                let (value, ty) = self.expr(body, &inner)?;
+                let loops = self.loops(
+                    &domain,
+                    None,
+                    None,
+                    &format!("let v_{var}=k.to_vec(); total = total + {value};"),
+                )?;
+                (
+                    format!(
+                        "{{ let mut total: {} = Default::default(); {loops} total }}",
+                        rust_ty(&ty)
+                    ),
+                    ty,
+                )
+            }
+            ClosedSum { var, dom, body } => self.closed(var, dom, body, env)?,
+            Card(dom) => (
+                format!(
+                    "i64::try_from({}).expect(\"cardinality overflow\")",
+                    math::polynomial(
+                        &poly_geom::ehrhart_card(&self.dom(dom)?)?,
+                        &self.params(),
+                        &[],
+                        false
+                    )?
+                ),
+                Ty::Int,
+            ),
+            Vol(poly) => (self.volume(poly)?, Ty::Float),
+            LatticeDet(l) => (
+                float(self.program.lattice(*l).lattice.det_f64()?),
+                Ty::Float,
+            ),
+            FourierEval { poly, arg, inverse } => {
+                let (v, _) = self.expr(arg, env)?;
+                let kernel = self.kernel(poly, *inverse)?;
+                (format!("{kernel}(&{v})"), Ty::Complex)
+            }
+            BandlimitedMake {
+                poly,
+                lattice,
+                window,
+                samples,
+            } => {
+                let (v, _) = self.expr(samples, env)?;
+                self.field(poly, *lattice, window, &v)?
+            }
+            BandlimitedEval { field, point } => {
+                let (f, _) = self.expr(field, env)?;
+                let (p, _) = self.expr(point, env)?;
+                (format!("({f}).eval(&{p})"), Ty::Complex)
+            }
+            BandlimitedSamples(field) => {
+                let (f, t) = self.expr(field, env)?;
+                let Ty::Bandlimited {
+                    lattice, window, ..
+                } = t
+                else {
+                    return Err(unsupported("field type"));
+                };
+                (
+                    format!("({f}).samples"),
+                    Ty::Table {
+                        dom: DomExpr::PolyAtLattice {
+                            poly: window,
+                            lattice,
+                        },
+                        elem: Box::new(Ty::Complex),
+                        layout: LayoutHint::Affine,
+                    },
+                )
+            }
+            BandlimitedMulResample {
+                lhs,
+                rhs,
+                out_lattice,
+            } => {
+                let (a, ta) = self.expr(lhs, env)?;
+                let (b, tb) = self.expr(rhs, env)?;
+                let (
+                    Ty::Bandlimited {
+                        poly: p, window: w, ..
+                    },
+                    Ty::Bandlimited {
+                        poly: q, window: z, ..
+                    },
+                ) = (ta, tb)
+                else {
+                    return Err(unsupported("field product"));
+                };
+                let poly = PolyExpr::MinkowskiSum(Box::new(p), Box::new(q));
+                let window = PolyExpr::Intersect(Box::new(w), Box::new(z));
+                let domain = DomExpr::PolyAtLattice {
+                    poly: window.clone(),
+                    lattice: *out_lattice,
+                };
+                let dom = self.dom(&domain)?;
+                let init = self.table_init(&dom, &LayoutHint::Affine, &Ty::Complex)?;
+                let x = matrix_vector(dom.lattice().basis(), "k");
+                let loops=self.loops(&dom,None,None,&format!("let x = {x}; let pos=(samples.index)(&samples.params,&k); samples.data[pos]=lhs.eval(&x)*rhs.eval(&x);"))?;
+                let (field, ty) = self.field(&poly, *out_lattice, &window, "samples")?;
+                (
+                    format!(
+                        "{{ let lhs={a}; let rhs={b}; let mut samples={init}; {loops} {field} }}"
+                    ),
+                    ty,
+                )
+            }
+        })
+    }
+    fn field(
+        &mut self,
+        poly: &PolyExpr,
+        lattice: LatticeId,
+        window: &PolyExpr,
+        samples: &str,
+    ) -> CodegenResult<Binding> {
+        let dom = self.dom(&DomExpr::PolyAtLattice {
+            poly: window.clone(),
+            lattice,
+        })?;
+        let kernel = self.kernel(poly, true)?;
+        let x = matrix_vector(dom.lattice().basis(), "k");
+        Ok((
+            format!(
+                "Bandlimited {{ samples: {samples}, ambient: |k| ({x}).to_vec(), lattice: {}, lattice_det: {}, kernel: {kernel} }}",
+                lattice.0,
+                float(dom.lattice().det_f64()?)
+            ),
+            Ty::Bandlimited {
+                poly: poly.clone(),
+                lattice,
+                window: window.clone(),
+            },
+        ))
+    }
+    fn closed(
+        &mut self,
+        var: &str,
+        domain: &DomExpr,
+        body: &Expr,
+        env: &Env,
+    ) -> CodegenResult<Binding> {
+        let dom = self.dom(domain)?;
+        let info = self
+            .checked
+            .closed_sums
+            .get(self.analytic_index)
+            .ok_or_else(|| unsupported("missing closed sum analysis"))?
+            .clone();
+        self.analytic_index += 1;
+        let mut inner = env.clone();
+        inner.insert(var.into(), (format!("v_{var}"), Ty::Index(domain.clone())));
+        let (_, ty) = self.expr(body, &inner)?;
+        match info.kind {
+            AnalyticKind::Polynomial(weight) => {
+                let mut names = self.names.clone();
+                let mut params = self.params();
+                for (runtime, formal) in info.scalar_parameters {
+                    names.push(formal);
+                    params.push(
+                        env.get(&runtime)
+                            .ok_or_else(|| unsupported("scalar coefficient"))?
+                            .0
+                            .clone(),
+                    );
+                }
+                let mut result = Vec::new();
+                for (set, q) in weight.pieces() {
+                    let symbolic =
+                        Dom::from_lattice_coords(dom.lattice().clone(), names.clone(), set)?;
+                    let sum = DiscreteBrion::compile(&symbolic)?.polynomial_sum(&q)?;
+                    result.push(math::polynomial(&sum, &params, &[], ty == Ty::Float)?);
+                }
+                let value = if result.is_empty() {
+                    if ty == Ty::Float {
+                        "0.0".into()
+                    } else {
+                        "0i128".into()
+                    }
+                } else {
+                    result.join(" + ")
+                };
+                Ok((
+                    if ty == Ty::Int {
+                        format!("i64::try_from({value}).expect(\"closed sum overflow\")")
+                    } else {
+                        format!("({value})")
+                    },
+                    ty,
+                ))
+            }
+            AnalyticKind::Exponential { .. } => self.exponential(var, &dom, body, &inner),
+        }
+    }
+    fn exponential(
+        &mut self,
+        var: &str,
+        dom: &Dom,
+        body: &Expr,
+        env: &Env,
+    ) -> CodegenResult<Binding> {
+        let ExprKind::Unary(UnaryOp::ExpI, phase) = &body.kind else {
+            if let ExprKind::Binary(op, a, b) = &body.kind {
+                let (lhs, rhs) = match op {
+                    BinaryOp::Add | BinaryOp::Sub => (
+                        self.exponential(var, dom, a, env)?.0,
+                        self.exponential(var, dom, b, env)?.0,
+                    ),
+                    BinaryOp::Mul => {
+                        if let Ok((value, _)) = self.exponential(var, dom, a, env) {
+                            (value, self.expr(b, env)?.0)
+                        } else {
+                            (self.expr(a, env)?.0, self.exponential(var, dom, b, env)?.0)
+                        }
+                    }
+                    _ => return Err(unsupported("exponential integrand")),
+                };
+                let symbol = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    _ => "*",
+                };
+                return Ok((format!("(({lhs}) {symbol} ({rhs}))"), Ty::Complex));
+            }
+            return Err(unsupported("exponential integrand"));
+        };
+        let (phase, _) = self.expr(phase, env)?;
+        let d = dom.dim();
+        let brion = DiscreteBrion::compile(dom)?;
+        let card = math::polynomial(&brion.ehrhart_card()?, &self.params(), &[], false)?;
+        let mut out = format!(
+            "{{ let phase = |v_{var}: Vec<i64>| -> f64 {{ {phase} }}; let origin=phase(vec![0;{d}]); let eta=(0..{d}).map(|i| {{let mut k=vec![0;{d}]; k[i]=1; phase(k)-origin}}).collect::<Vec<_>>(); "
+        );
+        write!(out,"if eta.iter().all(|x| (x/std::f64::consts::TAU).fract() == 0.0) {{ Complex::exp_i(origin) * ({card} as f64) }} else ").unwrap();
+        for chamber in brion.chambers() {
+            let guard = math::guard(
+                &isl::Set::from_basic_set(chamber.chamber.clone()),
+                &self.params(),
+                &[],
+            )?;
+            let mut cones = Vec::new();
+            for cone in &chamber.cones {
+                let apex = cone
+                    .apex
+                    .iter()
+                    .map(|a| math::affine(a, &self.params(), &[]))
+                    .collect::<CodegenResult<Vec<_>>>()?
+                    .join(", ");
+                let rays = cone
+                    .rays
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "vec![{}]",
+                            r.iter()
+                                .map(|v| format!("{v}i128"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                cones.push(format!("({}, vec![{apex}], vec![{rays}])", cone.sign));
+            }
+            write!(out, "if {guard} {{ eval_unimodular_cone_exp(&eta, &[{}]) * Complex::exp_i(origin) }} else ",cones.join(", ")).unwrap();
+        }
+        out.push_str("{ Complex::ZERO } }");
+        Ok((out, Ty::Complex))
+    }
+}
+
+pub(crate) fn lower(
+    ctx: &isl::Context,
+    program: &Program,
+    checked: &CheckedProgram,
+) -> CodegenResult<LoweredModule> {
+    let mut compiler = Compiler {
+        ctx,
+        program,
+        checked,
+        names: vec![],
+        context: ctx.read_set("{ : }")?,
+        helpers: vec![],
+        loops: vec![],
+        layouts: vec![],
+        analytic_index: 0,
+        rec_index: 0,
+        next_buffer: 0,
+    };
+    let mut functions = Vec::new();
+    for f in &program.functions {
+        compiler.names = f.params.iter().map(|p| p.name.clone()).collect();
+        let constraints = f
+            .param_constraints
+            .iter()
+            .map(|c| {
+                let mut terms = vec![c.lhs.constant.to_string()];
+                terms.extend(c.lhs.terms.iter().map(|(n, k)| format!("{k} * {n}")));
+                let rel = match c.rel {
+                    poly_geom::ConstraintRel::Ge => ">=",
+                    poly_geom::ConstraintRel::Gt => ">",
+                    poly_geom::ConstraintRel::Le => "<=",
+                    poly_geom::ConstraintRel::Lt => "<",
+                    poly_geom::ConstraintRel::Eq => "=",
+                };
+                format!("{} {rel} 0", terms.join(" + "))
+            })
+            .collect::<Vec<_>>();
+        compiler.context = ctx.read_set(&format!(
+            "{}{{ : {} }}",
+            layout::prefix(&compiler.names),
+            if constraints.is_empty() {
+                "true".into()
+            } else {
+                constraints.join(" and ")
+            }
+        ))?;
+        let env = f
+            .args
+            .iter()
+            .map(|a| (a.name.clone(), (format!("v_{}", a.name), a.ty.clone())))
+            .collect();
+        let (body, _) = compiler.expr(&f.body, &env)?;
+        functions.push(LoweredFunction {
+            name: f.name.clone(),
+            params: f.params.clone(),
+            args: f.args.clone(),
+            ret_ty: f.ret_ty.clone(),
+            body,
+        });
+    }
+    if compiler.analytic_index != checked.closed_sums.len()
+        || compiler.rec_index != checked.rec_schedules.len()
+    {
+        return Err(CodegenError::Internal(
+            "checked program analyses do not match lowering traversal".into(),
+        ));
+    }
+    Ok(LoweredModule {
+        functions,
+        fourier: compiler.helpers,
+        loops: compiler.loops,
+        layouts: compiler.layouts,
+        emit_runtime_prelude: true,
+    })
+}
