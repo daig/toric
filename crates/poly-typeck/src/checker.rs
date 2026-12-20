@@ -4,8 +4,8 @@ use isl::{Context, Map, ScheduleConstraints, Set, SetDim, UnionMap, UnionSet};
 use poly_geom::{CoverageError, Dom, Rat, RatMat, RatVec};
 use poly_ir::analytic::{OscillatoryPlan, domain_lattice, normalize_oscillatory};
 use poly_ir::{
-    BinaryOp, DomExpr, Expr, ExprKind, GeoPredicate, IndexExpr, LayoutHint, PolyExpr, Program,
-    ScheduleHint, SpaceId, Span, Ty, UnaryOp,
+    BinaryOp, CosetId, DomExpr, Expr, ExprKind, GeoPredicate, IndexExpr, LayoutHint, PolyExpr,
+    Program, ScheduleHint, SpaceId, Span, Ty, UnaryOp,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -39,6 +39,11 @@ fn duplicates<'a>(
 
 fn validate_names(p: &Program) -> Vec<TypeError> {
     let mut errors = Vec::new();
+    duplicates(
+        &mut errors,
+        "coset",
+        p.cosets.iter().map(|d| (&d.name, d.span)),
+    );
     duplicates(
         &mut errors,
         "space",
@@ -115,6 +120,12 @@ pub(crate) fn check(
             }
         }
     }
+    for (i, coset) in p.cosets.iter().enumerate() {
+        if let Err(mut error) = checker.r.coset(CosetId(i)).and_then(|g| Ok(g.radices()?)) {
+            error.span = coset.span;
+            errors.push(error);
+        }
+    }
     for definition in &p.polys {
         let result: Result<()> = (|| {
             let names = param_names(&definition.params);
@@ -186,9 +197,9 @@ pub(crate) fn check(
             for arg in &f.args {
                 c.validate_type(&arg.ty)?;
                 c.vars.insert(arg.name.clone(), arg.ty.clone());
-                if let Ty::Index(dom) = &arg.ty {
+                if let Some(dom) = c.index_domain(&arg.ty)? {
                     c.index_bindings.insert(arg.name.clone(), c.indices.len());
-                    c.indices.push((arg.name.clone(), c.r.dom(dom)?));
+                    c.indices.push((arg.name.clone(), dom));
                 }
             }
             for pred in &f.geo_obligations {
@@ -271,6 +282,15 @@ fn mismatch(expected: &Ty, actual: &Ty) -> TypeError {
     }
     .into()
 }
+fn numeric_target(x: &Ty, y: &Ty) -> Ty {
+    if *x == Ty::Complex || *y == Ty::Complex {
+        Ty::Complex
+    } else if *x == Ty::Float || *y == Ty::Float {
+        Ty::Float
+    } else {
+        Ty::Int
+    }
+}
 fn numeric(t: &Ty) -> bool {
     matches!(t, Ty::Int | Ty::Float | Ty::Complex)
 }
@@ -339,6 +359,11 @@ impl Checker<'_, '_> {
             ) => {
                 self.equal(x, y)?;
                 self.r.dom(a)?.is_equal(&self.r.dom(b)?)?
+            }
+            (Ty::Coset(a), Ty::Coset(b)) => self.r.coset(*a)? == self.r.coset(*b)?,
+            (Ty::CosetTable { coset: a, elem: x }, Ty::CosetTable { coset: b, elem: y }) => {
+                self.equal(x, y)?;
+                self.r.coset(*a)? == self.r.coset(*b)?
             }
             (Ty::Index(a), Ty::Index(b)) => self.r.dom(a)?.is_equal(&self.r.dom(b)?)?,
             (
@@ -478,6 +503,53 @@ impl Checker<'_, '_> {
         sum.ok_or_else(|| invalid("facet_sum requires at least one facet"))
     }
 
+    fn coset_sum(
+        &mut self,
+        var: &str,
+        coset: CosetId,
+        body: &Expr,
+        span: Span,
+    ) -> Result<(Expr, Ty)> {
+        let group = self.r.coset(coset)?;
+        let Some(count) = group.len_usize().filter(|&m| m <= 64) else {
+            return Err(invalid(format!(
+                "coset_sum order {} exceeds static unrolling limit 64; use runtime `sum` instead",
+                group.order()
+            )));
+        };
+        let mut sum = None;
+        for rank in 0..count {
+            let coords = group.coords_of_rank(rank)?;
+            let shift = group
+                .superlattice()
+                .to_ambient_coords(&RatVec::from_ints(&coords))?;
+            let mut arm = body.substitute_coset_var(var, coset, &coords, &shift);
+            let mut ty = self.expr(&mut arm)?;
+            Self::check_coset_summand(&ty)?;
+            if let Some((mut lhs, prev)) = sum {
+                let op = if numeric(&ty) && numeric(&prev) {
+                    let target = numeric_target(&prev, &ty);
+                    promote(&mut lhs, &prev, &target);
+                    promote(&mut arm, &ty, &target);
+                    ty = target;
+                    BinaryOp::Add
+                } else {
+                    self.equal(&prev, &ty)?;
+                    BinaryOp::VecAdd
+                };
+                arm = Expr::with_span(ExprKind::Binary(op, Box::new(lhs), Box::new(arm)), span);
+            }
+            sum = Some((arm, ty));
+        }
+        sum.ok_or_else(|| invalid("empty coset group"))
+    }
+    fn check_coset_summand(ty: &Ty) -> Result<()> {
+        if numeric(ty) || matches!(ty, Ty::VecR { .. }) {
+            Ok(())
+        } else {
+            Err(invalid("coset sum body must be numeric or vector"))
+        }
+    }
     fn prove_packing(&self, expression: &PolyExpr, lattice: &poly_geom::Lattice) -> Result<()> {
         match self.static_poly(expression) {
             Ok(poly) => return packed(&poly, lattice),
@@ -519,6 +591,13 @@ impl Checker<'_, '_> {
         match t {
             Ty::Table { dom, elem, layout } => {
                 self.layout(&self.r.dom(dom)?, layout)?;
+                self.validate_type(elem)?;
+            }
+            Ty::Coset(id) => {
+                self.r.coset(*id)?;
+            }
+            Ty::CosetTable { coset, elem } => {
+                self.r.coset(*coset)?;
                 self.validate_type(elem)?;
             }
             Ty::Index(d) => {
@@ -708,6 +787,21 @@ impl Checker<'_, '_> {
             .intersect_domain(domain)?)
     }
     fn layout(&self, d: &Dom, layout: &LayoutHint) -> Result<()> {
+        if let LayoutHint::Coset { sublattice } = layout {
+            let sub = self.r.lattice(*sublattice)?;
+            if !sub.is_sublattice_of(d.lattice())? {
+                return Err(invalid(
+                    "coset layout sublattice must be a sublattice of the table domain lattice",
+                ));
+            }
+            let group = sub.cosets_in(d.lattice())?;
+            if !matches!(group.len_usize(), Some(1..=256)) {
+                return Err(invalid(format!(
+                    "coset layout index {} exceeds maximum multi-buffer count 256",
+                    group.order()
+                )));
+            }
+        }
         if let LayoutHint::Custom { matrix, offset } = layout {
             let map = self.affine_map(
                 d.raw_coords(),
@@ -725,6 +819,14 @@ impl Checker<'_, '_> {
         Ok(())
     }
     fn index_map(&self, target: &Dom, index: &IndexExpr) -> Result<(Map, IndexBlocks)> {
+        self.build_index_map(target, index).map_err(|mut error| {
+            if index.span != Span::default() {
+                error.span = index.span;
+            }
+            error
+        })
+    }
+    fn build_index_map(&self, target: &Dom, index: &IndexExpr) -> Result<(Map, IndexBlocks)> {
         let total = self.indices.iter().map(|(_, d)| d.dim()).sum();
         let mut combined = self.r.context.clone().insert_set_dims(0, total);
         let mut blocks = Vec::new();
@@ -743,7 +845,7 @@ impl Checker<'_, '_> {
         let mut params = RatMat::zeros(target.dim(), self.r.names.len());
         let inv = target.lattice().basis_inv();
         for (name, m) in &index.var_terms {
-            if !matches!(self.vars.get(name), Some(Ty::Index(_))) {
+            if !matches!(self.vars.get(name), Some(Ty::Index(_) | Ty::Coset(_))) {
                 return Err(invalid(format!("{name} is not an index variable")));
             }
             let pos = *self.index_bindings.get(name).ok_or_else(|| unknown(name))?;
@@ -791,7 +893,20 @@ impl Checker<'_, '_> {
         Ok((map, blocks))
     }
     fn bind(&mut self, var: &str, dom: &DomExpr, d: Dom, body: &mut Expr) -> Result<Ty> {
-        let old = self.vars.insert(var.into(), Ty::Index(dom.clone()));
+        self.bind_index(var, Ty::Index(dom.clone()), d, body)
+    }
+    fn index_domain(&self, ty: &Ty) -> Result<Option<Dom>> {
+        Ok(match ty {
+            Ty::Index(dom) => Some(self.r.dom(dom)?),
+            Ty::Coset(id) => Some(self.r.coset_rep_dom(*id)?),
+            _ => None,
+        })
+    }
+    fn bind_coset(&mut self, var: &str, coset: CosetId, body: &mut Expr) -> Result<Ty> {
+        self.bind_index(var, Ty::Coset(coset), self.r.coset_rep_dom(coset)?, body)
+    }
+    fn bind_index(&mut self, var: &str, ty: Ty, d: Dom, body: &mut Expr) -> Result<Ty> {
+        let old = self.vars.insert(var.into(), ty);
         let old_rec = self.rec_bindings.remove(var);
         let old_index = self.index_bindings.insert(var.into(), self.indices.len());
         self.indices.push((var.into(), d));
@@ -814,8 +929,93 @@ impl Checker<'_, '_> {
             err
         })
     }
+    // Keep recursive arithmetic trees off the larger geometry inference frame.
+    fn infer(&mut self, expression: &mut Expr) -> Result<Ty> {
+        Ok(match &mut expression.kind {
+            ExprKind::Unary(op, x) => {
+                let t = self.expr(x)?;
+                match op {
+                    UnaryOp::Neg if numeric(&t) || matches!(t, Ty::Coset(_) | Ty::VecR { .. }) => t,
+                    UnaryOp::Not if t == Ty::Bool => Ty::Bool,
+                    UnaryOp::Conj if t == Ty::Complex => Ty::Complex,
+                    UnaryOp::Re | UnaryOp::Im if t == Ty::Complex => Ty::Float,
+                    UnaryOp::Norm if matches!(t, Ty::Complex | Ty::VecR { .. }) => Ty::Float,
+                    UnaryOp::Exp if matches!(t, Ty::Float | Ty::Complex) => t,
+                    UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Sqrt if t == Ty::Float => Ty::Float,
+                    UnaryOp::ExpI | UnaryOp::FloatToComplex if t == Ty::Float => Ty::Complex,
+                    UnaryOp::IntToFloat if t == Ty::Int => Ty::Float,
+                    _ => return Err(invalid(format!("invalid {op:?} operand {t}"))),
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                let kernels = self.out.compiled_fourier.len();
+                let sums = self.out.closed_sums.len();
+                let recs = self.out.rec_schedules.len();
+                let x = self.expr(a)?;
+                let left_kernels = self.out.compiled_fourier.len() - kernels;
+                let left_sums = self.out.closed_sums.len() - sums;
+                let left_recs = self.out.rec_schedules.len() - recs;
+                let y = self.expr(b)?;
+                match op {
+                    BinaryOp::Add | BinaryOp::Sub if matches!(x, Ty::Coset(_)) => {
+                        self.equal(&x, &y)?;
+                        x
+                    }
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+                        if numeric(&x) && numeric(&y) =>
+                    {
+                        let target = numeric_target(&x, &y);
+                        promote(a, &x, &target);
+                        promote(b, &y, &target);
+                        target
+                    }
+                    BinaryOp::Mod if x == Ty::Int && y == Ty::Int => Ty::Int,
+                    BinaryOp::Eq | BinaryOp::Ne => {
+                        self.equal(&x, &y)?;
+                        Ty::Bool
+                    }
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+                        if matches!(x, Ty::Int | Ty::Float) && x == y =>
+                    {
+                        Ty::Bool
+                    }
+                    BinaryOp::And | BinaryOp::Or if x == Ty::Bool && y == Ty::Bool => Ty::Bool,
+                    BinaryOp::Dot | BinaryOp::VecAdd | BinaryOp::VecSub
+                        if matches!(x, Ty::VecR { .. }) && x == y =>
+                    {
+                        if *op == BinaryOp::Dot {
+                            Ty::Float
+                        } else {
+                            x
+                        }
+                    }
+                    BinaryOp::VecScale | BinaryOp::Mul
+                        if matches!(x, Ty::Int | Ty::Float) && matches!(y, Ty::VecR { .. }) =>
+                    {
+                        promote(a, &x, &Ty::Float);
+                        *op = BinaryOp::VecScale;
+                        y
+                    }
+                    BinaryOp::VecScale | BinaryOp::Mul
+                        if matches!(y, Ty::Int | Ty::Float) && matches!(x, Ty::VecR { .. }) =>
+                    {
+                        promote(b, &y, &Ty::Float);
+                        std::mem::swap(a, b);
+                        // The backend visits the elaborated scalar first.
+                        self.out.compiled_fourier[kernels..].rotate_left(left_kernels);
+                        self.out.closed_sums[sums..].rotate_left(left_sums);
+                        self.out.rec_schedules[recs..].rotate_left(left_recs);
+                        *op = BinaryOp::VecScale;
+                        x
+                    }
+                    _ => return Err(invalid(format!("invalid {op:?} operands {x}, {y}"))),
+                }
+            }
+            _ => return self.infer_non_operator(expression),
+        })
+    }
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-    fn infer(&mut self, e: &mut Expr) -> Result<Ty> {
+    fn infer_non_operator(&mut self, e: &mut Expr) -> Result<Ty> {
         let span = e.span;
         let hausdorff = matches!(e.kind, ExprKind::HausdorffFourierEval { .. });
         let closed = matches!(e.kind, ExprKind::ClosedSum { .. });
@@ -863,6 +1063,85 @@ impl Checker<'_, '_> {
                 }
                 Ty::Int
             }
+            ExprKind::CosetLit { coset, coords } => {
+                let group = self.r.coset(*coset)?;
+                if coords.len() != group.superlattice().dim()
+                    || &group.reduce_coords(coords)? != coords
+                {
+                    return Err(invalid("non-canonical coset literal coordinates"));
+                }
+                Ty::Coset(*coset)
+            }
+            ExprKind::CosetOrder(id) => {
+                i64::try_from(self.r.coset(*id)?.order())
+                    .map_err(|_| invalid("coset order exceeds Int range"))?;
+                Ty::Int
+            }
+            ExprKind::CosetZero(id) => {
+                self.r.coset(*id)?;
+                Ty::Coset(*id)
+            }
+            ExprKind::CosetProject { coset, index } => {
+                self.r.coset(*coset)?;
+                let sup = self.r.program.coset(*coset).superlattice;
+                self.index_map(&self.r.universe_dom(sup)?, index)?;
+                Ty::Coset(*coset)
+            }
+            ExprKind::IndexToVecR(var) if matches!(self.vars.get(var), Some(Ty::Coset(_))) => {
+                e.kind = ExprKind::CosetToVecR(Box::new(Expr::with_span(
+                    ExprKind::Var(var.clone()),
+                    span,
+                )));
+                return self.expr(e);
+            }
+            ExprKind::CosetToVecR(inner) => {
+                let Ty::Coset(id) = self.expr(inner)? else {
+                    return Err(invalid("expected coset value"));
+                };
+                let space = self
+                    .r
+                    .program
+                    .lattice(self.r.program.coset(id).superlattice)
+                    .space;
+                Ty::VecR {
+                    space,
+                    dim: self.r.space(space)?.dim(),
+                }
+            }
+            ExprKind::CosetCharacter { primal, dual, .. } => {
+                let (Ty::Coset(cp), Ty::Coset(cd)) = (self.expr(primal)?, self.expr(dual)?) else {
+                    return Err(invalid("character expects two coset values"));
+                };
+                if self.r.coset(cp)?.dual()? != self.r.coset(cd)? {
+                    return Err(invalid(
+                        "character second argument must belong to the Pontryagin dual coset group",
+                    ));
+                }
+                Ty::Complex
+            }
+            ExprKind::CosetFor { var, coset, body } => Ty::CosetTable {
+                coset: *coset,
+                elem: Box::new(self.bind_coset(var, *coset, body)?),
+            },
+            ExprKind::CosetIndex { table, index } => {
+                let tt = self.expr(table)?;
+                let ti = self.expr(index)?;
+                let Ty::CosetTable { coset, elem } = tt else {
+                    return Err(invalid("coset indexing requires a coset table"));
+                };
+                self.equal(&Ty::Coset(coset), &ti)?;
+                *elem
+            }
+            ExprKind::CosetRuntimeSum { var, coset, body } => {
+                let ty = self.bind_coset(var, *coset, body)?;
+                Self::check_coset_summand(&ty)?;
+                ty
+            }
+            ExprKind::CosetStaticSum { var, coset, body } => {
+                let (sum, ty) = self.coset_sum(var, *coset, body, span)?;
+                *e = sum;
+                ty
+            }
             ExprKind::IndexToVecR(var) => {
                 let d = &self.indices[*self
                     .index_bindings
@@ -881,86 +1160,8 @@ impl Checker<'_, '_> {
                     dim: d.dim(),
                 }
             }
-            ExprKind::Unary(op, x) => {
-                let t = self.expr(x)?;
-                match op {
-                    UnaryOp::Neg if numeric(&t) || matches!(t, Ty::VecR { .. }) => t,
-                    UnaryOp::Not if t == Ty::Bool => Ty::Bool,
-                    UnaryOp::Conj if t == Ty::Complex => Ty::Complex,
-                    UnaryOp::Re | UnaryOp::Im if t == Ty::Complex => Ty::Float,
-                    UnaryOp::Norm if matches!(t, Ty::Complex | Ty::VecR { .. }) => Ty::Float,
-                    UnaryOp::Exp if matches!(t, Ty::Float | Ty::Complex) => t,
-                    UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Sqrt if t == Ty::Float => Ty::Float,
-                    UnaryOp::ExpI | UnaryOp::FloatToComplex if t == Ty::Float => Ty::Complex,
-                    UnaryOp::IntToFloat if t == Ty::Int => Ty::Float,
-                    _ => return Err(invalid(format!("invalid {op:?} operand {t}"))),
-                }
-            }
-            ExprKind::Binary(op, a, b) => {
-                let kernels = self.out.compiled_fourier.len();
-                let sums = self.out.closed_sums.len();
-                let recs = self.out.rec_schedules.len();
-                let x = self.expr(a)?;
-                let left_kernels = self.out.compiled_fourier.len() - kernels;
-                let left_sums = self.out.closed_sums.len() - sums;
-                let left_recs = self.out.rec_schedules.len() - recs;
-                let y = self.expr(b)?;
-                match op {
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
-                        if numeric(&x) && numeric(&y) =>
-                    {
-                        let target = if x == Ty::Complex || y == Ty::Complex {
-                            Ty::Complex
-                        } else if x == Ty::Float || y == Ty::Float {
-                            Ty::Float
-                        } else {
-                            Ty::Int
-                        };
-                        promote(a, &x, &target);
-                        promote(b, &y, &target);
-                        target
-                    }
-                    BinaryOp::Mod if x == Ty::Int && y == Ty::Int => Ty::Int,
-                    BinaryOp::Eq | BinaryOp::Ne => {
-                        self.equal(&x, &y)?;
-                        Ty::Bool
-                    }
-                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-                        if matches!(x, Ty::Int | Ty::Float) && x == y =>
-                    {
-                        Ty::Bool
-                    }
-                    BinaryOp::And | BinaryOp::Or if x == Ty::Bool && y == Ty::Bool => Ty::Bool,
-                    BinaryOp::Dot | BinaryOp::VecAdd | BinaryOp::VecSub
-                        if matches!(x, Ty::VecR { .. }) && x == y =>
-                    {
-                        if *op == BinaryOp::Dot {
-                            Ty::Float
-                        } else {
-                            x
-                        }
-                    }
-                    BinaryOp::VecScale | BinaryOp::Mul
-                        if matches!(x, Ty::Int | Ty::Float) && matches!(y, Ty::VecR { .. }) =>
-                    {
-                        promote(a, &x, &Ty::Float);
-                        *op = BinaryOp::VecScale;
-                        y
-                    }
-                    BinaryOp::VecScale | BinaryOp::Mul
-                        if matches!(y, Ty::Int | Ty::Float) && matches!(x, Ty::VecR { .. }) =>
-                    {
-                        promote(b, &y, &Ty::Float);
-                        std::mem::swap(a, b);
-                        // The backend visits the elaborated scalar first.
-                        self.out.compiled_fourier[kernels..].rotate_left(left_kernels);
-                        self.out.closed_sums[sums..].rotate_left(left_sums);
-                        self.out.rec_schedules[recs..].rotate_left(left_recs);
-                        *op = BinaryOp::VecScale;
-                        x
-                    }
-                    _ => return Err(invalid(format!("invalid {op:?} operands {x}, {y}"))),
-                }
+            ExprKind::Unary(..) | ExprKind::Binary(..) => {
+                unreachable!("operators handled by infer")
             }
             ExprKind::Let {
                 name,
@@ -973,7 +1174,7 @@ impl Checker<'_, '_> {
                     self.equal(t, &v)?;
                 }
                 let previous_len = self.indices.len();
-                let alias = if let Ty::Index(dom) = &v {
+                let alias = if let Some(dom) = self.index_domain(&v)? {
                     if let ExprKind::Var(source) = &value.kind {
                         Some(
                             *self
@@ -982,7 +1183,7 @@ impl Checker<'_, '_> {
                                 .ok_or_else(|| unknown(source))?,
                         )
                     } else {
-                        self.indices.push((name.clone(), self.r.dom(dom)?));
+                        self.indices.push((name.clone(), dom));
                         Some(previous_len)
                     }
                 } else {
@@ -1120,14 +1321,7 @@ impl Checker<'_, '_> {
                 let Ty::Table { dom, elem, .. } = table_type else {
                     return Err(invalid("indexing requires table"));
                 };
-                let (map, blocks) =
-                    self.index_map(&self.r.dom(&dom)?, index)
-                        .map_err(|mut error| {
-                            if index.span != Span::default() {
-                                error.span = index.span;
-                            }
-                            error
-                        })?;
+                let (map, blocks) = self.index_map(&self.r.dom(&dom)?, index)?;
                 if let ExprKind::Var(n) = &expr.kind
                     && let Some(rec_index) = self.rec_bindings.get(n)
                 {
@@ -1155,11 +1349,11 @@ impl Checker<'_, '_> {
                     self.out.closed_sums.push(AnalyticSumInfo {
                         span: e.span,
                         ret_ty: Ty::Float,
-                        kind: AnalyticKind::Oscillatory(OscillatoryPlan {
+                        kind: AnalyticKind::Oscillatory(Box::new(OscillatoryPlan {
                             ret_ty: Ty::Float,
                             hoisted: vec![],
                             terms: vec![],
-                        }),
+                        })),
                         scalar_parameters: vec![],
                     });
                 }
@@ -1481,7 +1675,7 @@ impl Checker<'_, '_> {
         Ok(AnalyticSumInfo {
             span,
             ret_ty: ret_ty.clone(),
-            kind: AnalyticKind::Oscillatory(plan),
+            kind: AnalyticKind::Oscillatory(Box::new(plan)),
             scalar_parameters: vec![],
         })
     }

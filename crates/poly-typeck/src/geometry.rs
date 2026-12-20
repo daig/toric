@@ -1,8 +1,11 @@
 use crate::{Result, TypeErrorKind};
-use poly_geom::{AmbientSpace, ConstraintRel, Dom, Lattice, NncPoly, ParamHalfSpace, Rat, RatVec};
+use poly_geom::{
+    AmbientSpace, ConstraintRel, CosetGroup, Dom, Lattice, NncPoly, ParamHalfSpace, PresburgerExpr,
+    PresburgerPred, Rat, RatVec,
+};
 use poly_ir::{
-    BinaryOp, DomExpr, DomId, Expr, GeoPredicate, LatticeId, ParamAff, ParamConstraint, ParamDecl,
-    PolyExpr, PolyId, Program, SpaceId, UnaryOp,
+    BinaryOp, CosetId, DomExpr, DomId, Expr, GeoPredicate, LatticeId, ParamAff, ParamConstraint,
+    ParamDecl, PolyExpr, PolyId, Program, SpaceId, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,6 +13,11 @@ use std::fmt::Write;
 
 pub(crate) fn invalid(message: impl Into<String>) -> crate::TypeError {
     TypeErrorKind::InvalidOperation(message.into()).into()
+}
+fn unbound_shift(var: &str) -> crate::TypeError {
+    invalid(format!(
+        "coset shift `{var}` may only appear inside `coset_sum {var} in ...`"
+    ))
 }
 pub(crate) fn unknown(message: impl Into<String>) -> crate::TypeError {
     TypeErrorKind::UnknownIdentifier(message.into()).into()
@@ -175,6 +183,74 @@ impl<'a> Resolver<'a> {
             .map(|l| &l.lattice)
             .ok_or_else(|| unknown(format!("lattice {}", id.0)))
     }
+    pub fn coset(&self, id: CosetId) -> Result<CosetGroup> {
+        let def = self
+            .program
+            .cosets
+            .get(id.0)
+            .ok_or_else(|| unknown(format!("coset {}", id.0)))?;
+        Ok(CosetGroup::new(
+            self.lattice(def.superlattice)?.clone(),
+            self.lattice(def.sublattice)?.clone(),
+        )?)
+    }
+    pub fn coset_rep_dom(&self, id: CosetId) -> Result<Dom> {
+        let rep = self.coset(id)?.rep_dom(self.ctx)?;
+        if self.names.is_empty() {
+            return Ok(rep);
+        }
+        let coords = rep.raw_coords().clone().align_params(self.context.space());
+        Ok(Dom::from_lattice_coords(
+            rep.lattice().clone(),
+            self.names.to_vec(),
+            coords.intersect_params(self.context)?,
+        )?)
+    }
+    pub fn universe_dom(&self, id: LatticeId) -> Result<Dom> {
+        self.dom(&DomExpr::Universe(id))
+    }
+
+    fn presburger_expr(&self, expr: &PresburgerExpr, env: &Env) -> Result<PresburgerExpr> {
+        use PresburgerExpr as E;
+        let sub = |e| self.presburger_expr(e, env).map(Box::new);
+        Ok(match expr {
+            E::Const(_) | E::Coord(_) => expr.clone(),
+            E::Param(name) => {
+                let (coeffs, constant) = env.get(name).ok_or_else(|| unknown(name))?;
+                let mut sum = E::Const(constant.clone());
+                for (name, k) in self.names.iter().zip(coeffs.as_slice()) {
+                    if !k.is_zero() {
+                        let term = E::Scale(k.clone(), Box::new(E::Param(name.clone())));
+                        sum = E::Add(Box::new(sum), Box::new(term));
+                    }
+                }
+                sum
+            }
+            E::Neg(x) => E::Neg(sub(x)?),
+            E::Add(x, y) => E::Add(sub(x)?, sub(y)?),
+            E::Sub(x, y) => E::Sub(sub(x)?, sub(y)?),
+            E::Scale(k, x) => E::Scale(k.clone(), sub(x)?),
+            E::Div(x, k) => E::Div(sub(x)?, *k),
+            E::Mod(x, k) => E::Mod(sub(x)?, *k),
+        })
+    }
+    fn presburger(&self, pred: &PresburgerPred, env: &Env) -> Result<PresburgerPred> {
+        use PresburgerPred as P;
+        let sub = |p| self.presburger(p, env).map(Box::new);
+        let expr = |e| self.presburger_expr(e, env);
+        Ok(match pred {
+            P::True | P::False => pred.clone(),
+            P::Compare { lhs, rel, rhs } => P::Compare {
+                lhs: expr(lhs)?,
+                rel: *rel,
+                rhs: expr(rhs)?,
+            },
+            P::NotEqual(x, y) => P::NotEqual(expr(x)?, expr(y)?),
+            P::And(x, y) => P::And(sub(x)?, sub(y)?),
+            P::Or(x, y) => P::Or(sub(x)?, sub(y)?),
+            P::Not(x) => P::Not(sub(x)?),
+        })
+    }
     #[allow(clippy::many_single_char_names)]
     fn aff(&self, a: &ParamAff, env: &Env) -> Result<(RatVec, Rat)> {
         let mut p = RatVec::zeros(self.names.len());
@@ -244,6 +320,7 @@ impl<'a> Resolver<'a> {
         }
         let sub = |e| self.poly_in(e, env, depth + 1, enforce);
         Ok(match e {
+            PolyExpr::ShiftCoset { var, .. } => return Err(unbound_shift(var)),
             PolyExpr::Ref { id, param_args } => {
                 let d = self
                     .program
@@ -515,6 +592,16 @@ impl<'a> Resolver<'a> {
         }
         let sub = |e| self.dom_in(e, env, depth + 1, enforce);
         Ok(match e {
+            DomExpr::Presburger { lattice, pred, .. } => Dom::from_presburger(
+                self.ctx,
+                self.lattice(*lattice)?.clone(),
+                self.names.to_vec(),
+                &self.presburger(pred, env)?,
+            )?,
+            DomExpr::Sublattice { dom, sublattice } => {
+                sub(dom)?.restrict_to_sublattice(self.lattice(*sublattice)?)?
+            }
+            DomExpr::ShiftCoset { var, .. } => return Err(unbound_shift(var)),
             DomExpr::Ref { id, param_args } => {
                 let d = self
                     .program
@@ -717,8 +804,9 @@ impl Resolver<'_> {
                 D::Intersect(a, b) | D::Union(a, b) | D::Subtract(a, b) => {
                     doms.extend([a.as_ref(), b.as_ref()]);
                 }
-                D::Translate { dom, .. } => doms.push(dom),
-                D::Universe(_) | D::Empty(_) => {}
+                D::ShiftCoset { var, .. } => return Err(unbound_shift(var)),
+                D::Sublattice { dom, .. } | D::Translate { dom, .. } => doms.push(dom),
+                D::Presburger { .. } | D::Universe(_) | D::Empty(_) => {}
             }
         }
         while let Some(poly) = polys.pop() {
@@ -731,6 +819,7 @@ impl Resolver<'_> {
                         .ok_or_else(|| unknown(format!("poly {}", id.0)))?;
                     assume(&d.params, param_args, &d.param_constraints)?;
                 }
+                P::ShiftCoset { var, .. } => return Err(unbound_shift(var)),
                 P::Interior(a)
                 | P::RelInt(a)
                 | P::Closure(a)
@@ -755,6 +844,10 @@ impl Resolver<'_> {
     fn type_in(&self, ty: &poly_ir::Ty, env: &Env) -> Result<poly_ir::Ty> {
         use poly_ir::Ty;
         Ok(match ty {
+            Ty::CosetTable { coset, elem } => Ty::CosetTable {
+                coset: *coset,
+                elem: Box::new(self.type_in(elem, env)?),
+            },
             Ty::Index(dom) => Ty::Index(self.dom_ir(dom, env, 0)?),
             Ty::Table { dom, elem, layout } => Ty::Table {
                 dom: self.dom_ir(dom, env, 0)?,
@@ -811,6 +904,16 @@ impl Resolver<'_> {
         }
         let sub = |expr| self.dom_ir(expr, env, depth + 1);
         Ok(match expr {
+            DomExpr::Presburger { lattice, pred, .. } => DomExpr::Presburger {
+                lattice: *lattice,
+                param_names: self.names.to_vec(),
+                pred: self.presburger(pred, env)?,
+            },
+            DomExpr::Sublattice { dom, sublattice } => DomExpr::Sublattice {
+                dom: Box::new(sub(dom)?),
+                sublattice: *sublattice,
+            },
+            DomExpr::ShiftCoset { var, .. } => return Err(unbound_shift(var)),
             DomExpr::Ref { id, param_args } => {
                 let definition = self
                     .program

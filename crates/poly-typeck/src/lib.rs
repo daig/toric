@@ -147,7 +147,7 @@ pub enum AnalyticKind {
     /// Polynomial weight on the exact Presburger summation domain.
     Polynomial(isl::PwQPolynomial),
     /// Canonical polynomial-exponential or trigonometric plan.
-    Oscillatory(poly_ir::analytic::OscillatoryPlan),
+    Oscillatory(Box<poly_ir::analytic::OscillatoryPlan>),
 }
 #[derive(Clone, Debug)]
 pub struct AnalyticSumInfo {

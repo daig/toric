@@ -1499,3 +1499,322 @@ fn pyramid_unrolls_numeric_and_vector_facet_bodies() {
         assert_eq!(check(&out.elaborated).unwrap().elaborated, out.elaborated);
     }
 }
+
+fn quotient_grid() -> (Program, DomExpr, LatticeId, CosetId) {
+    let (mut p, all, ..) = grid();
+    let coarse = p.lattices[0].lattice.scale(&Rat::from(2)).unwrap();
+    let sub = p.add_lattice("L2", SpaceId(0), coarse);
+    let coset = p.add_coset("C", LatticeId(0), sub);
+    (p, all, sub, coset)
+}
+
+#[test]
+fn coset_definitions_check_names_and_inclusion() {
+    let (mut p, _, sub, _) = quotient_grid();
+    check(&p).unwrap();
+    p.add_coset("C", LatticeId(0), sub);
+    assert!(check(&p).is_err());
+    p.cosets.pop();
+    p.add_coset("backwards", sub, LatticeId(0));
+    let span = Span::new(10, 20);
+    p.cosets[1].span = span;
+    let err = check(&p).unwrap_err();
+    assert_eq!(err[0].span, span);
+    assert!(matches!(err[0].kind, TypeErrorKind::GeoError(_)));
+}
+
+#[test]
+fn coset_tables_and_group_operations() {
+    let (mut p, _, sub, coset) = quotient_grid();
+    let alias = p.add_coset("other", LatticeId(0), sub);
+    let body = Expr::binary(
+        BinaryOp::Sub,
+        Expr::binary(BinaryOp::Add, Expr::var("g"), Expr::var("h")),
+        Expr::unary(UnaryOp::Neg, Expr::var("g")),
+    );
+    let tab = Expr::new(ExprKind::CosetFor {
+        var: "g".into(),
+        coset,
+        body: Box::new(body),
+    });
+    let mut f = function(
+        Ty::Coset(alias),
+        Expr::new(ExprKind::Let {
+            name: "t".into(),
+            ty: Some(Ty::CosetTable {
+                coset: alias,
+                elem: Box::new(Ty::Coset(alias)),
+            }),
+            value: Box::new(tab),
+            body: Box::new(Expr::new(ExprKind::CosetIndex {
+                table: Box::new(Expr::var("t")),
+                index: Box::new(Expr::new(ExprKind::CosetZero(alias))),
+            })),
+        }),
+    );
+    f.args.push(ArgDecl::new("h", Ty::Coset(alias)));
+    p.add_function(f);
+    check(&p).unwrap();
+    p.functions[0].body = Expr::new(ExprKind::CosetLit {
+        coset,
+        coords: vec![2, 0],
+    });
+    assert!(check(&p).is_err());
+}
+
+#[test]
+fn coset_character_and_projection() {
+    let (mut p, _, sub, coset) = quotient_grid();
+    let fine = p.add_lattice("half", SpaceId(0), p.lattice(sub).lattice.dual().unwrap());
+    let dual = p.add_coset("dual", fine, LatticeId(0));
+    let character = |id| {
+        Expr::new(ExprKind::CosetCharacter {
+            primal: Box::new(Expr::new(ExprKind::CosetZero(coset))),
+            dual: Box::new(Expr::new(ExprKind::CosetZero(id))),
+            inverse: false,
+        })
+    };
+    p.add_function(function(Ty::Complex, character(dual)));
+    check(&p).unwrap();
+    p.functions[0].body = character(coset);
+    assert!(check(&p).unwrap_err()[0].to_string().contains("Pontryagin"));
+    let mut index = IndexExpr::var("x", 2);
+    let span = Span::new(3, 7);
+    index.span = span;
+    let mut f = function(
+        Ty::Coset(coset),
+        Expr::new(ExprKind::CosetProject { coset, index }),
+    );
+    f.args.push(ArgDecl::new(
+        "x",
+        Ty::Index(DomExpr::Universe(LatticeId(0))),
+    ));
+    p.functions[0] = f;
+    check(&p).unwrap();
+    p.functions[0].args[0].ty = Ty::Index(DomExpr::Universe(fine));
+    let errors = check(&p).unwrap_err();
+    assert_eq!(errors[0].span, span);
+    assert!(matches!(
+        errors[0].kind,
+        TypeErrorKind::IndexOutOfBounds {
+            witness_coords: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn coset_representatives_in_affine_reads() {
+    let (mut p, all, sub, coset) = quotient_grid();
+    let mut index = IndexExpr::var("x", 2);
+    index.var_terms.push(("g".into(), RatMat::identity(2)));
+    let access = Expr::new(ExprKind::Index {
+        table: Box::new(Expr::var("a")),
+        index,
+    });
+    let mut f = function(
+        Ty::Int,
+        Expr::new(ExprKind::Let {
+            name: "g".into(),
+            ty: None,
+            value: Box::new(Expr::var("h")),
+            body: Box::new(access.clone()),
+        }),
+    );
+    let coarse = |dom| {
+        Ty::Index(DomExpr::Sublattice {
+            dom: Box::new(dom),
+            sublattice: sub,
+        })
+    };
+    let inside = DomExpr::Intersect(
+        Box::new(all.clone()),
+        Box::new(DomExpr::Translate {
+            dom: Box::new(all.clone()),
+            shift: RatVec::from_ints(&[-1, -1]),
+        }),
+    );
+    f.args = vec![
+        ArgDecl::new("a", table(all.clone())),
+        ArgDecl::new("x", coarse(inside)),
+        ArgDecl::new("h", Ty::Coset(coset)),
+    ];
+    p.add_function(f);
+    check(&p).unwrap();
+    p.functions[0].args.pop();
+    p.functions[0].body = Expr::new(ExprKind::CosetRuntimeSum {
+        var: "g".into(),
+        coset,
+        body: Box::new(access),
+    });
+    check(&p).unwrap();
+    p.functions[0].args[1].ty = coarse(all);
+    assert!(matches!(
+        check(&p).unwrap_err()[0].kind,
+        TypeErrorKind::IndexOutOfBounds {
+            witness_coords: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn coset_static_sum_expands_each_closed_sum() {
+    let (mut p, all, sub, coset) = quotient_grid();
+    let shifted = DomExpr::ShiftCoset {
+        dom: Box::new(all),
+        var: "g".into(),
+        sign: -1,
+    };
+    let slice = DomExpr::Sublattice {
+        dom: Box::new(shifted),
+        sublattice: sub,
+    };
+    let body = closed(&slice, Expr::int(1));
+    p.add_function(function(Ty::Int, body.clone()));
+    assert!(
+        check(&p).unwrap_err()[0]
+            .to_string()
+            .contains("coset shift")
+    );
+    p.functions[0].body = Expr::new(ExprKind::CosetStaticSum {
+        var: "g".into(),
+        coset,
+        body: Box::new(body),
+    });
+    let checked = check(&p).unwrap();
+    assert_eq!(checked.closed_sums.len(), 4);
+    let tree = format!("{:?}", checked.elaborated.functions[0].body);
+    assert!(!tree.contains("CosetStaticSum") && !tree.contains("ShiftCoset"));
+    assert_eq!(tree.matches("Translate").count(), 4);
+}
+
+#[test]
+fn coset_layout_and_unroll_limits() {
+    let (mut p, all, sub, coset) = quotient_grid();
+    let scaled = p.lattices[0].lattice.scale(&Rat::from(17)).unwrap();
+    let big = p.add_lattice("large", SpaceId(0), scaled);
+    let fine = p.add_lattice("fine", SpaceId(0), p.lattice(sub).lattice.dual().unwrap());
+    let mut f = function(Ty::Int, Expr::new(ExprKind::CosetOrder(coset)));
+    let layout = |sublattice| Ty::Table {
+        dom: all.clone(),
+        elem: Box::new(Ty::Int),
+        layout: LayoutHint::Coset { sublattice },
+    };
+    f.args.push(ArgDecl::new("a", layout(sub)));
+    p.add_function(f);
+    check(&p).unwrap();
+    for (id, message) in [(fine, "sublattice"), (big, "256")] {
+        p.functions[0].args[0].ty = layout(id);
+        assert!(check(&p).unwrap_err()[0].to_string().contains(message));
+    }
+    let large = p.add_coset("large_group", LatticeId(0), big);
+    p.functions[0] = function(
+        Ty::Int,
+        Expr::new(ExprKind::CosetStaticSum {
+            var: "g".into(),
+            coset: large,
+            body: Box::new(Expr::int(1)),
+        }),
+    );
+    assert!(check(&p).unwrap_err()[0].to_string().contains("limit 64"));
+}
+
+#[test]
+fn presburger_red_black_partition() {
+    use PresburgerExpr as E;
+    use PresburgerPred as P;
+    let (mut p, all, ..) = grid();
+    let lattice = LatticeId(0);
+    let grid_id = p.add_dom("Grid", lattice, vec![ParamDecl::new("N")], all);
+    let mut pieces = vec![];
+    for (name, parity) in [("Red", 0), ("Black", 1)] {
+        let mut pred = P::Compare {
+            lhs: E::Mod(
+                Box::new(E::Add(Box::new(E::Coord(0)), Box::new(E::Coord(1)))),
+                2,
+            ),
+            rel: ConstraintRel::Eq,
+            rhs: E::Const(Rat::from(parity)),
+        };
+        for axis in 0..2 {
+            for (rel, rhs) in [
+                (ConstraintRel::Ge, E::Const(Rat::zero())),
+                (ConstraintRel::Le, E::Param("last".into())),
+            ] {
+                pred = P::And(
+                    Box::new(pred),
+                    Box::new(P::Compare {
+                        lhs: E::Coord(axis),
+                        rel,
+                        rhs,
+                    }),
+                );
+            }
+        }
+        let id = p.add_dom(
+            name,
+            lattice,
+            vec![ParamDecl::new("last")],
+            DomExpr::Presburger {
+                lattice,
+                param_names: vec!["last".into()],
+                pred,
+            },
+        );
+        pieces.push(DomExpr::Ref {
+            id,
+            param_args: vec![ParamAff {
+                terms: vec![("N".into(), 1)],
+                constant: -1,
+            }],
+        });
+    }
+    p.add_param_static_assert(ParamStaticAssert {
+        params: vec![ParamDecl::new("N")],
+        param_constraints: vec![],
+        predicate: GeoPredicate::DomPartition {
+            target: DomExpr::Ref {
+                id: grid_id,
+                param_args: vec![ParamAff::var("N")],
+            },
+            pieces,
+            span: Span::default(),
+        },
+        span: Span::default(),
+    });
+    check(&p).unwrap();
+    p.doms[2].expr = p.doms[1].expr.clone();
+    assert!(matches!(
+        check(&p).unwrap_err()[0].kind,
+        TypeErrorKind::PredicateFailed { .. }
+    ));
+}
+
+#[test]
+fn coset_vector_conversion_is_elaborated() {
+    let (mut p, _, _, coset) = quotient_grid();
+    let ty = Ty::VecR {
+        space: SpaceId(0),
+        dim: 2,
+    };
+    let mut f = function(ty.clone(), Expr::new(ExprKind::IndexToVecR("g".into())));
+    f.args.push(ArgDecl::new("g", Ty::Coset(coset)));
+    p.add_function(f);
+    assert!(matches!(
+        check(&p).unwrap().elaborated.functions[0].body.kind,
+        ExprKind::CosetToVecR(_)
+    ));
+    p.functions[0] = function(
+        ty,
+        Expr::new(ExprKind::CosetStaticSum {
+            var: "g".into(),
+            coset,
+            body: Box::new(Expr::new(ExprKind::CosetToVecR(Box::new(Expr::var("g"))))),
+        }),
+    );
+    assert!(matches!(
+        check(&p).unwrap().elaborated.functions[0].body.kind,
+        ExprKind::Binary(BinaryOp::VecAdd, ..)
+    ));
+}
