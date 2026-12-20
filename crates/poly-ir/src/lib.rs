@@ -170,6 +170,12 @@ pub enum PolyExpr {
     Interior(Box<Self>),
     RelInt(Box<Self>),
     Closure(Box<Self>),
+    /// Relative boundary `closure(P) \ rel_int(P)`.
+    Boundary(Box<Self>),
+    /// Closed convex hull `hull(P)`.
+    ConvexHull(Box<Self>),
+    /// Polar dual with respect to the ambient Gram matrix.
+    Polar(Box<Self>),
     Complement(Box<Self>),
     Intersect(Box<Self>, Box<Self>),
     Union(Box<Self>, Box<Self>),
@@ -605,6 +611,10 @@ pub enum ExprKind {
     Card(DomExpr),
     /// Exact continuous Euclidean volume `vol(poly) -> Float`.
     Vol(PolyExpr),
+    /// Intrinsic dimension `dim(poly)`, or -1 for the empty set.
+    PolyDim(PolyExpr),
+    /// Intrinsic Hausdorff measure of the top stratum.
+    HausdorffVol(PolyExpr),
     /// Exact lattice determinant `det(L) -> Float`.
     LatticeDet(LatticeId),
     /// Compiled singularity-free polytope Fourier kernel `fourier(poly)(arg)` (`inverse=false`)
@@ -613,6 +623,20 @@ pub enum ExprKind {
         poly: PolyExpr,
         arg: Box<Expr>,
         inverse: bool,
+    },
+    /// Top-stratum Hausdorff Fourier kernel, forward or inverse.
+    HausdorffFourierEval {
+        poly: PolyExpr,
+        arg: Box<Expr>,
+        inverse: bool,
+    },
+    /// Unroll `facet_sum (F, n) in poly => body` with facet placeholder
+    /// `facet_poly` and outward unit normal `normal_var` bound in the body.
+    FacetSum {
+        poly: PolyExpr,
+        facet_poly: PolyId,
+        normal_var: String,
+        body: Box<Expr>,
     },
     /// Construct `Bandlimited<P, L, W>` from samples `(W @ L) => Complex` (proves `packs(P, L*)`).
     BandlimitedMake {
@@ -635,6 +659,237 @@ pub enum ExprKind {
         rhs: Box<Expr>,
         out_lattice: LatticeId,
     },
+}
+
+impl PolyExpr {
+    /// Replace free, unparameterized references to `target` with `replacement`.
+    pub fn substitute_poly_ref(&self, target: PolyId, replacement: &PolyExpr) -> Self {
+        let mut result = self.clone();
+        PolySubstitution {
+            target,
+            replacement,
+        }
+        .poly(&mut result);
+        result
+    }
+}
+
+impl DomExpr {
+    /// Replace free, unparameterized references to `target` with `replacement`.
+    pub fn substitute_poly_ref(&self, target: PolyId, replacement: &PolyExpr) -> Self {
+        let mut result = self.clone();
+        PolySubstitution {
+            target,
+            replacement,
+        }
+        .dom(&mut result);
+        result
+    }
+}
+
+impl Ty {
+    /// Replace free, unparameterized references to `target` with `replacement`.
+    pub fn substitute_poly_ref(&self, target: PolyId, replacement: &PolyExpr) -> Self {
+        let mut result = self.clone();
+        PolySubstitution {
+            target,
+            replacement,
+        }
+        .ty(&mut result);
+        result
+    }
+}
+
+impl Expr {
+    /// Replace free, unparameterized references to `target` with `replacement`.
+    pub fn substitute_poly_ref(&self, target: PolyId, replacement: &PolyExpr) -> Self {
+        let mut result = self.clone();
+        PolySubstitution {
+            target,
+            replacement,
+        }
+        .expr(&mut result);
+        result
+    }
+}
+
+// Walk a single clone so spans and other metadata are preserved.
+struct PolySubstitution<'a> {
+    target: PolyId,
+    replacement: &'a PolyExpr,
+}
+
+impl PolySubstitution<'_> {
+    fn poly(&self, p: &mut PolyExpr) {
+        use PolyExpr as P;
+        match p {
+            P::Ref { id, param_args } if *id == self.target && param_args.is_empty() => {
+                p.clone_from(self.replacement);
+            }
+            P::Interior(x)
+            | P::RelInt(x)
+            | P::Closure(x)
+            | P::Boundary(x)
+            | P::ConvexHull(x)
+            | P::Polar(x)
+            | P::Complement(x)
+            | P::Translate { poly: x, .. }
+            | P::Scale { poly: x, .. }
+            | P::DilateParam { poly: x, .. } => self.poly(x),
+            P::Intersect(a, b)
+            | P::Union(a, b)
+            | P::Subtract(a, b)
+            | P::MinkowskiSum(a, b)
+            | P::MinkowskiDiff(a, b) => {
+                self.poly(a);
+                self.poly(b);
+            }
+            P::Ref { .. }
+            | P::Universe(_)
+            | P::Empty(_)
+            | P::HalfSpaces { .. }
+            | P::Vertices { .. }
+            | P::BoxClosed { .. }
+            | P::BoxHalfOpen { .. }
+            | P::ParamBox { .. }
+            | P::Voronoi(_) => {}
+        }
+    }
+
+    fn dom(&self, d: &mut DomExpr) {
+        use DomExpr as D;
+        match d {
+            D::PolyAtLattice { poly, .. } => self.poly(poly),
+            D::Intersect(a, b) | D::Union(a, b) | D::Subtract(a, b) => {
+                self.dom(a);
+                self.dom(b);
+            }
+            D::Translate { dom, .. } => self.dom(dom),
+            D::Ref { .. } | D::Empty(_) | D::Universe(_) => {}
+        }
+    }
+
+    fn ty(&self, ty: &mut Ty) {
+        match ty {
+            Ty::Index(dom) => self.dom(dom),
+            Ty::Table { dom, elem, .. } => {
+                self.dom(dom);
+                self.ty(elem);
+            }
+            Ty::Bandlimited { poly, window, .. } => {
+                self.poly(poly);
+                self.poly(window);
+            }
+            Ty::Tuple(items) => {
+                for item in items {
+                    self.ty(item);
+                }
+            }
+            Ty::Int | Ty::Float | Ty::Complex | Ty::Bool | Ty::VecR { .. } => {}
+        }
+    }
+
+    fn arms(&self, arms: &mut [(DomExpr, Expr)]) {
+        for (dom, body) in arms {
+            self.dom(dom);
+            self.expr(body);
+        }
+    }
+
+    fn expr(&self, e: &mut Expr) {
+        use ExprKind as E;
+        match &mut e.kind {
+            E::IntLit(_)
+            | E::FloatLit(_)
+            | E::ComplexLit(_)
+            | E::BoolLit(_)
+            | E::ParamRef(_)
+            | E::Var(_)
+            | E::LatticeCoord { .. }
+            | E::IndexToVecR(_)
+            | E::LatticeDet(_) => {}
+            E::VecLit { elements, .. } | E::Tuple(elements) | E::Call { args: elements, .. } => {
+                for element in elements {
+                    self.expr(element);
+                }
+            }
+            E::Unary(_, x)
+            | E::TupleField(x, _)
+            | E::Index { table: x, .. }
+            | E::BandlimitedSamples(x) => self.expr(x),
+            E::Binary(_, lhs, rhs)
+            | E::BandlimitedMulResample { lhs, rhs, .. }
+            | E::BandlimitedEval {
+                field: lhs,
+                point: rhs,
+            } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            E::Let {
+                ty, value, body, ..
+            } => {
+                if let Some(ty) = ty {
+                    self.ty(ty);
+                }
+                self.expr(value);
+                self.expr(body);
+            }
+            E::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                self.expr(cond);
+                self.expr(then_br);
+                self.expr(else_br);
+            }
+            E::TableFor { dom, body, .. }
+            | E::Sum { dom, body, .. }
+            | E::ClosedSum { dom, body, .. } => {
+                self.dom(dom);
+                self.expr(body);
+            }
+            E::TableMatch { dom, arms, .. } => {
+                self.dom(dom);
+                self.arms(arms);
+            }
+            E::RecTable {
+                elem_ty, dom, arms, ..
+            } => {
+                self.ty(elem_ty);
+                self.dom(dom);
+                self.arms(arms);
+            }
+            E::Card(dom) => self.dom(dom),
+            E::Vol(poly) | E::PolyDim(poly) | E::HausdorffVol(poly) => self.poly(poly),
+            E::FourierEval { poly, arg, .. } | E::HausdorffFourierEval { poly, arg, .. } => {
+                self.poly(poly);
+                self.expr(arg);
+            }
+            E::FacetSum {
+                poly,
+                facet_poly,
+                body,
+                ..
+            } => {
+                self.poly(poly);
+                if *facet_poly != self.target {
+                    self.expr(body);
+                }
+            }
+            E::BandlimitedMake {
+                poly,
+                window,
+                samples,
+                ..
+            } => {
+                self.poly(poly);
+                self.poly(window);
+                self.expr(samples);
+            }
+        }
+    }
 }
 
 /// Top-level function definition in a `Program`.
@@ -787,5 +1042,90 @@ impl Program {
 
     pub fn function(&self, name: &str) -> Option<&FuncDef> {
         self.functions.iter().find(|f| f.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ExprKind as E;
+
+    const TARGET: PolyId = PolyId(3);
+
+    fn placeholder() -> PolyExpr {
+        PolyExpr::Ref {
+            id: TARGET,
+            param_args: vec![],
+        }
+    }
+
+    #[test]
+    fn substitutes_table_annotations_domains_and_kernel_arguments() {
+        let build = |poly: PolyExpr| {
+            let dom = DomExpr::PolyAtLattice {
+                poly: PolyExpr::Boundary(Box::new(poly.clone())),
+                lattice: LatticeId(1),
+            };
+            let kernel = Expr::with_span(
+                E::HausdorffFourierEval {
+                    poly: poly.clone(),
+                    arg: Box::new(Expr::new(E::VecLit {
+                        space: SpaceId(0),
+                        elements: vec![Expr::new(E::HausdorffVol(poly))],
+                    })),
+                    inverse: true,
+                },
+                Span::new(7, 15),
+            );
+            Expr::new(E::Let {
+                name: "t".into(),
+                ty: Some(Ty::Table {
+                    dom: dom.clone(),
+                    elem: Box::new(Ty::Complex),
+                    layout: LayoutHint::Affine,
+                }),
+                value: Box::new(Expr::new(E::TableFor {
+                    var: "i".into(),
+                    dom: dom.clone(),
+                    body: Box::new(kernel),
+                    layout: LayoutHint::Affine,
+                })),
+                body: Box::new(Expr::new(E::Card(dom))),
+            })
+        };
+        let replacement = PolyExpr::Universe(SpaceId(0));
+        assert_eq!(
+            build(placeholder()).substitute_poly_ref(TARGET, &replacement),
+            build(replacement)
+        );
+    }
+
+    #[test]
+    fn facet_binding_shadows_only_in_body() {
+        let sum = |poly, facet_poly, inner| {
+            Expr::new(E::FacetSum {
+                poly,
+                facet_poly,
+                normal_var: "n".into(),
+                body: Box::new(Expr::new(E::HausdorffVol(inner))),
+            })
+        };
+        let replacement = PolyExpr::Empty(SpaceId(0));
+        for binder in [TARGET, PolyId(4)] {
+            let expected = if binder == TARGET {
+                placeholder()
+            } else {
+                replacement.clone()
+            };
+            assert_eq!(
+                sum(placeholder(), binder, placeholder()).substitute_poly_ref(TARGET, &replacement),
+                sum(replacement.clone(), binder, expected)
+            );
+        }
+        let applied = PolyExpr::Ref {
+            id: TARGET,
+            param_args: vec![ParamAff::constant(1)],
+        };
+        assert_eq!(applied.substitute_poly_ref(TARGET, &replacement), applied);
     }
 }
