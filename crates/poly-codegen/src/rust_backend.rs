@@ -5,8 +5,8 @@ use crate::{
 };
 use poly_geom::{DiscreteBrion, Dom, PolyFourier, RatMat};
 use poly_ir::{
-    BinaryOp, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, LayoutHint, ParamAff, PolyExpr,
-    Program, ScheduleHint, Ty, UnaryOp,
+    BinaryOp, CosetId, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, LayoutHint, ParamAff,
+    PolyExpr, Program, ScheduleHint, Ty, UnaryOp,
 };
 use poly_typeck::{AnalyticKind, CheckedProgram, resolve_dom_expr, resolve_poly_expr};
 use std::collections::HashMap;
@@ -20,7 +20,7 @@ impl Backend for RustBackend {
             result.push_str("#[doc(hidden)] pub mod __poly_rt {\n");
             result.push_str(include_str!("runtime.rs.txt"));
             result.push_str(include_str!("precision.rs.txt"));
-            result.push_str("\n}\npub use __poly_rt::{Complex, Table, Bandlimited};\n");
+            result.push_str("\n}\npub use __poly_rt::{Complex, Table, CosetTable, Bandlimited};\n");
         }
         for f in &module.functions {
             let mut args = f
@@ -76,6 +76,15 @@ fn param_bindings(params: &[String]) -> String {
     }
     out
 }
+fn rows_literal<T: std::fmt::Debug>(rows: &[Vec<T>]) -> String {
+    let rows = rows
+        .iter()
+        .map(|r| format!("&{r:?}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("&[{rows}]")
+}
+
 fn emit_layout(layout: &LoweredLayout) -> String {
     let params = layout
         .params
@@ -87,18 +96,41 @@ fn emit_layout(layout: &LoweredLayout) -> String {
         .collect::<Vec<_>>();
     let name = &layout.name;
     let bindings = param_bindings(&layout.params);
-    let size = layout.storage.alloc_size.rust(&params, &[]);
-    let index = layout.storage.flat_index.rust(&params, &coords);
+    let sizes = layout
+        .storage
+        .buffers
+        .iter()
+        .map(|(size, _)| {
+            let size = size.rust(&params, &[]);
+            format!("usize::try_from({size}).expect(\"allocation size overflow\")")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let size = indent_body(&format!("{bindings} vec![{sizes}]"));
+    let address = |expr: &crate::IntegerExpr| {
+        format!(
+            "usize::try_from({}).expect(\"index overflow\")",
+            expr.rust(&params, &coords)
+        )
+    };
+    let index = if let Some(plan) = &layout.storage.split {
+        let mut arms = String::new();
+        for (b, (_, expr)) in layout.storage.buffers.iter().enumerate() {
+            write!(arms, "{b}=>{},", address(expr)).unwrap();
+        }
+        format!(
+            "let (b,k)=__poly_rt::coset_decompose(k,{},{}); (b,match b {{{arms}_=>unreachable!()}})",
+            rows_literal(&plan.hnf),
+            rows_literal(&plan.u_inv)
+        )
+    } else {
+        format!("(0,{})", address(&layout.storage.buffers[0].1))
+    };
+    let index = indent_body(&format!("{bindings} {index}"));
     let guard = layout.contains.rust(&params, &coords);
-    let size = indent_body(&format!(
-        "{bindings} usize::try_from({size}).expect(\"allocation size overflow\")"
-    ));
-    let index = indent_body(&format!(
-        "{bindings} usize::try_from({index}).expect(\"index overflow\")"
-    ));
     let guard = indent_body(&format!("{bindings} k.len()=={} && {guard}", layout.dim));
     format!(
-        "fn {name}_size(params:&[i64])->usize {{\n{size}\n}}\nfn {name}_index(params:&[i64],k:&[i64])->usize {{\n{index}\n}}\nfn {name}_contains(params:&[i64],k:&[i64])->bool {{\n{guard}\n}}\n"
+        "fn {name}_sizes(params:&[i64])->Vec<usize> {{\n{size}\n}}\nfn {name}_index(params:&[i64],k:&[i64])->(usize,usize) {{\n{index}\n}}\nfn {name}_contains(params:&[i64],k:&[i64])->bool {{\n{guard}\n}}\n"
     )
 }
 fn emit_loop(schedule: &LoweredLoop) -> CodegenResult<String> {
@@ -211,7 +243,8 @@ fn rust_ty(ty: &Ty) -> String {
         Ty::Complex => "Complex".into(),
         Ty::Bool => "bool".into(),
         Ty::VecR { dim, .. } => format!("[f64; {dim}]"),
-        Ty::Index(_) => "Vec<i64>".into(),
+        Ty::CosetTable { elem, .. } => format!("CosetTable<{}>", rust_ty(elem)),
+        Ty::Index(_) | Ty::Coset(_) => "Vec<i64>".into(),
         Ty::Table { elem, .. } => format!("Table<{}>", rust_ty(elem)),
         Ty::Bandlimited { .. } => "Bandlimited".into(),
         Ty::Tuple(items) if items.is_empty() => "()".into(),
@@ -303,14 +336,38 @@ impl Compiler<'_> {
     fn lattice_id(&self, expr: &DomExpr) -> LatticeId {
         match expr {
             DomExpr::Ref { id, .. } => self.program.dom(*id).lattice,
-            DomExpr::PolyAtLattice { lattice, .. }
+            DomExpr::Presburger { lattice, .. }
+            | DomExpr::Sublattice {
+                sublattice: lattice,
+                ..
+            }
+            | DomExpr::PolyAtLattice { lattice, .. }
             | DomExpr::Empty(lattice)
             | DomExpr::Universe(lattice) => *lattice,
             DomExpr::Intersect(a, _)
             | DomExpr::Union(a, _)
             | DomExpr::Subtract(a, _)
+            | DomExpr::ShiftCoset { dom: a, .. }
             | DomExpr::Translate { dom: a, .. } => self.lattice_id(a),
         }
+    }
+    fn source_id(&self, ty: &Ty) -> CodegenResult<LatticeId> {
+        match ty {
+            Ty::Index(dom) => Ok(self.lattice_id(dom)),
+            Ty::Coset(id) => Ok(self.program.coset(*id).superlattice),
+            _ => Err(unsupported("index variable type")),
+        }
+    }
+    fn group(&self, id: CosetId) -> CodegenResult<poly_geom::CosetGroup> {
+        let c = self.program.coset(id);
+        Ok(self
+            .program
+            .lattice(c.sublattice)
+            .lattice
+            .cosets_in(&self.program.lattice(c.superlattice).lattice)?)
+    }
+    fn hnf(&self, id: CosetId) -> CodegenResult<String> {
+        Ok(rows_literal(&layout::integer_rows(self.group(id)?.hnf())?))
     }
     fn params(&self) -> Vec<String> {
         self.names.iter().map(|n| format!("p_{n}")).collect()
@@ -555,7 +612,12 @@ impl Compiler<'_> {
         Ok(Some(node))
     }
     fn table_init(&mut self, dom: &Dom, hint: &LayoutHint, elem: &Ty) -> CodegenResult<String> {
-        let storage = layout::plan_layout(dom, hint)?;
+        let sub = if let LayoutHint::Coset { sublattice } = hint {
+            Some(&self.program.lattice(*sublattice).lattice)
+        } else {
+            None
+        };
+        let storage = layout::plan_layout_with_sublattice(dom, hint, sub)?;
         let contains = math::predicate(dom.raw_coords(), dom.n_params(), dom.dim())?;
         let visitor = self.add_loop(dom, None, None)?;
         let mut name = format!("__poly_layout_{}", self.layouts.len());
@@ -574,7 +636,7 @@ impl Compiler<'_> {
             visitor: visitor.clone(),
         });
         Ok(format!(
-            "{{ let params=vec![{}]; let size={name}_size(&params); Table::<{}> {{data:vec![{};size],params,index:{name}_index,contains:{name}_contains,visit:|params,f|{visitor}(params,f)}} }}",
+            "{{ let params=vec![{}]; Table::<{}> {{buffers:{name}_sizes(&params).into_iter().map(|n|vec![{};n]).collect(),params,index:{name}_index,contains:{name}_contains,visit:|params,f|{visitor}(params,f)}} }}",
             self.params().join(", "),
             rust_ty(elem),
             default_value(elem)
@@ -625,12 +687,8 @@ impl Compiler<'_> {
         // Clear denominators for each output coordinate before the integer division.
         let mut coeffs = Vec::new();
         for (name, mat) in &index.var_terms {
-            let (value, Ty::Index(domain)) =
-                env.get(name).ok_or_else(|| unsupported("index variable"))?
-            else {
-                return Err(unsupported("index variable type"));
-            };
-            let src = &self.program.lattice(self.lattice_id(domain)).lattice;
+            let (value, ty) = env.get(name).ok_or_else(|| unsupported("index variable"))?;
+            let src = &self.program.lattice(self.source_id(ty)?).lattice;
             let m = inv.mul_mat(mat)?.mul_mat(src.basis())?;
             for i in 0..target.dim() {
                 for j in 0..src.dim() {
@@ -733,7 +791,12 @@ impl Compiler<'_> {
             (None, None)
         };
         let init = self.table_init(&dom, hint, &elem)?;
-        let statements = self.loops(&dom,schedule.as_ref(),schedule_hint,&format!("let v_{var} = k.to_vec(); let value = {value}; let pos = ({buffer}.index)(&{buffer}.params,&k); {buffer}.data[pos] = value;"))?;
+        let statements = self.loops(
+            &dom,
+            schedule.as_ref(),
+            schedule_hint,
+            &format!("let v_{var} = k.to_vec(); let value = {value}; {buffer}.set(&k,value);"),
+        )?;
         Ok((
             format!("{{ let mut {buffer} = {init}; {statements} {buffer} }}"),
             Ty::Table {
@@ -743,6 +806,29 @@ impl Compiler<'_> {
             },
         ))
     }
+    // Index table variables in place so nested transforms clone only the selected element.
+    fn table_operand(&mut self, table: &Expr, env: &Env) -> CodegenResult<Binding> {
+        if let ExprKind::Var(name) = &table.kind {
+            env.get(name)
+                .cloned()
+                .ok_or_else(|| unsupported("table variable"))
+        } else {
+            self.expr(table, env)
+        }
+    }
+
+    fn physical_vector(&self, value: &str, ty: &Ty) -> CodegenResult<Binding> {
+        let lattice = self.program.lattice(self.source_id(ty)?);
+        let vector = matrix_vector(lattice.lattice.basis(), "__coords");
+        Ok((
+            format!("{{let __coords=&({value}); {vector}}}"),
+            Ty::VecR {
+                space: lattice.space,
+                dim: lattice.lattice.dim(),
+            },
+        ))
+    }
+
     #[allow(
         clippy::too_many_lines,
         clippy::many_single_char_names,
@@ -786,23 +872,132 @@ impl Compiler<'_> {
                 ),
                 Ty::Int,
             ),
-            IndexToVecR(var) => {
-                let (v, Ty::Index(domain)) =
-                    env.get(var).ok_or_else(|| unsupported("unknown index"))?
-                else {
-                    return Err(unsupported("index type"));
-                };
-                let lattice = self.program.lattice(self.lattice_id(domain));
+            CosetLit { coset, coords } => (format!("vec!{coords:?}"), Ty::Coset(*coset)),
+            CosetOrder(id) => {
+                let order = i64::try_from(self.group(*id)?.order())
+                    .map_err(|_| unsupported("coset order exceeds i64"))?;
+                (format!("{order}i64"), Ty::Int)
+            }
+            CosetZero(id) => {
+                let dim = self.group(*id)?.hnf().rows();
+                (format!("vec![0i64;{dim}]"), Ty::Coset(*id))
+            }
+            CosetProject { coset, index } => {
+                let key = self.index_key(self.group(*coset)?.superlattice(), index, env)?;
                 (
-                    matrix_vector(lattice.lattice.basis(), v),
-                    Ty::VecR {
-                        space: lattice.space,
-                        dim: lattice.lattice.dim(),
-                    },
+                    format!("__poly_rt::coset_reduce(&{key},{})", self.hnf(*coset)?),
+                    Ty::Coset(*coset),
                 )
+            }
+            CosetCharacter {
+                primal,
+                dual,
+                inverse,
+            } => {
+                let (a, ta) = self.expr(primal, env)?;
+                let (b, tb) = self.expr(dual, env)?;
+                let fine = self.program.lattice(self.source_id(&ta)?);
+                let dual = self.program.lattice(self.source_id(&tb)?);
+                let matrix = fine
+                    .lattice
+                    .basis()
+                    .transpose()
+                    .mul_mat(self.program.space(fine.space).space.gram())?
+                    .mul_mat(dual.lattice.basis())?;
+                let (rows, den) = matrix.clear_denominators();
+                let den = i128::try_from(den)
+                    .map_err(|_| unsupported("character denominator exceeds i128"))?;
+                let rows = rows
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(i128::try_from)
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| unsupported("character numerator exceeds i128"))?;
+                (
+                    format!(
+                        "__poly_rt::coset_character({},{den}i128,&({a}),&({b}),{inverse})",
+                        rows_literal(&rows)
+                    ),
+                    Ty::Complex,
+                )
+            }
+            CosetIndex { table, index } => {
+                let (table, Ty::CosetTable { coset, elem }) = self.table_operand(table, env)?
+                else {
+                    return Err(unsupported("coset table"));
+                };
+                let (key, _) = self.expr(index, env)?;
+                let bases = self.group(coset)?.radices()?;
+                (
+                    format!("({table}).data[__poly_rt::coset_rank(&({key}),&{bases:?})].clone()"),
+                    *elem,
+                )
+            }
+            CosetStaticSum { .. } => return Err(unsupported("unelaborated static coset sum")),
+            CosetFor { var, coset, body } | CosetRuntimeSum { var, coset, body } => {
+                let group = self.group(*coset)?;
+                let count = group
+                    .len_usize()
+                    .ok_or_else(|| unsupported("coset order exceeds usize"))?;
+                let bases = group.radices()?;
+                let mut inner = env.clone();
+                inner.insert(var.clone(), (format!("v_{var}"), Ty::Coset(*coset)));
+                let (value, ty) = self.expr(body, &inner)?;
+                let start = format!(
+                    "for __r in 0..{count}usize {{let v_{var}=__poly_rt::coset_unrank(__r,&{bases:?});"
+                );
+                if matches!(expr.kind, CosetFor { .. }) {
+                    (
+                        format!(
+                            "{{let mut __data=Vec::with_capacity({count}); {start} __data.push({value}); }} CosetTable{{data:__data}} }}"
+                        ),
+                        Ty::CosetTable {
+                            coset: *coset,
+                            elem: Box::new(ty),
+                        },
+                    )
+                } else {
+                    let update = match ty {
+                        Ty::VecR { .. } => {
+                            format!("for (x,y) in __sum.iter_mut().zip({value}) {{*x+=y;}}")
+                        }
+                        Ty::Int => format!(
+                            "__sum=__sum.checked_add({value}).expect(\"integer overflow\");"
+                        ),
+                        _ => format!("__sum=__sum+({value});"),
+                    };
+                    (
+                        format!(
+                            "{{let mut __sum:{}={}; {start} {update} }} __sum }}",
+                            rust_ty(&ty),
+                            default_value(&ty)
+                        ),
+                        ty,
+                    )
+                }
+            }
+            IndexToVecR(var) => {
+                let (v, ty) = env.get(var).ok_or_else(|| unsupported("unknown index"))?;
+                self.physical_vector(v, ty)?
+            }
+            CosetToVecR(e) => {
+                let (v, ty) = self.expr(e, env)?;
+                self.physical_vector(&v, &ty)?
             }
             Unary(op, e) => {
                 let (v, t) = self.expr(e, env)?;
+                if let (UnaryOp::Neg, Ty::Coset(id)) = (op, &t) {
+                    return Ok((
+                        format!(
+                            "__poly_rt::coset_reduce(&({v}).into_iter().map(|x:i64|-x).collect::<Vec<_>>(),{})",
+                            self.hnf(*id)?
+                        ),
+                        t,
+                    ));
+                }
                 match op {
                     UnaryOp::Neg if matches!(t, Ty::VecR { .. }) => {
                         (format!("({v}).map(|x| -x)"), t)
@@ -905,6 +1100,15 @@ impl Compiler<'_> {
                         ));
                     }
                 };
+                if let (BinaryOp::Add | BinaryOp::Sub, Ty::Coset(id)) = (op, &ta) {
+                    return Ok((
+                        format!(
+                            "__poly_rt::coset_reduce(&({a}).into_iter().zip({b}).map(|(x,y)|x {symbol} y).collect::<Vec<i64>>(),{})",
+                            self.hnf(*id)?
+                        ),
+                        ta,
+                    ));
+                }
                 let ty = if matches!(
                     op,
                     BinaryOp::Eq
@@ -1010,13 +1214,7 @@ impl Compiler<'_> {
                 env,
             )?,
             Index { table, index } => {
-                let (value, ty) = if let Var(n) = &table.kind {
-                    env.get(n)
-                        .cloned()
-                        .ok_or_else(|| unsupported("table variable"))?
-                } else {
-                    self.expr(table, env)?
-                };
+                let (value, ty) = self.table_operand(table, env)?;
                 let Ty::Table { dom, elem, .. } = ty else {
                     return Err(unsupported("table index"));
                 };
@@ -1146,7 +1344,12 @@ impl Compiler<'_> {
                 let dom = self.dom(&domain)?;
                 let init = self.table_init(&dom, &LayoutHint::Affine, &Ty::Complex)?;
                 let x = matrix_vector(dom.lattice().basis(), "k");
-                let loops=self.loops(&dom,None,None,&format!("let x = {x}; let pos=(samples.index)(&samples.params,&k); samples.data[pos]=lhs.eval(&x)*rhs.eval(&x);"))?;
+                let loops = self.loops(
+                    &dom,
+                    None,
+                    None,
+                    &format!("let x = {x}; samples.set(&k,lhs.eval(&x)*rhs.eval(&x));"),
+                )?;
                 let (field, ty) = self.field(&poly, *out_lattice, &window, "samples")?;
                 (
                     format!(

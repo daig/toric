@@ -1,6 +1,6 @@
 //! Physical table layout planning in lattice coordinates.
 use crate::{CodegenError, CodegenResult, IntegerExpr as I, math};
-use poly_geom::{Dom, ehrhart_card, ehrhart_lex_rank};
+use poly_geom::{CosetGroup, Dom, Lattice, RatMat, ehrhart_card, ehrhart_lex_rank};
 use poly_ir::LayoutHint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,40 +8,149 @@ pub enum LayoutStrategy {
     AffineBox,
     PackedEhrhart,
     CustomAffine,
+    CosetSplit,
 }
 
 #[derive(Clone, Debug)]
 pub struct StorageLayout {
     pub strategy: LayoutStrategy,
-    /// Exact allocation expression over the domain's ordered parameters.
-    pub alloc_size: I,
-    /// Exact flat-address expression over ordered parameters and lattice coordinates.
-    pub flat_index: I,
+    pub(crate) buffers: Vec<(I, I)>,
+    pub(crate) split: Option<Box<CosetSplitPlan>>,
 }
+
+#[derive(Clone, Debug)]
+pub(crate) struct CosetSplitPlan {
+    pub hnf: Vec<Vec<i64>>,
+    pub u_inv: Vec<Vec<i64>>,
+    group: CosetGroup,
+}
+
 impl StorageLayout {
-    pub fn alloc_size(&self, params: &[i64]) -> CodegenResult<usize> {
-        usize::try_from(self.alloc_size.evaluate(params, &[])?)
-            .map_err(|_| CodegenError::Unsupported("allocation size exceeds usize".into()))
+    fn single(strategy: LayoutStrategy, size: I, index: I) -> Self {
+        Self {
+            strategy,
+            buffers: vec![(size, index)],
+            split: None,
+        }
     }
+    pub fn num_buffers(&self) -> usize {
+        self.buffers.len()
+    }
+    pub fn buffer_sizes(&self, params: &[i64]) -> CodegenResult<Vec<usize>> {
+        self.buffers
+            .iter()
+            .map(|(size, _)| {
+                usize::try_from(size.evaluate(params, &[])?)
+                    .map_err(|_| CodegenError::Unsupported("allocation size exceeds usize".into()))
+            })
+            .collect()
+    }
+    pub fn alloc_size(&self, params: &[i64]) -> CodegenResult<usize> {
+        self.buffer_sizes(params)?
+            .into_iter()
+            .try_fold(0usize, |n, m| {
+                n.checked_add(m).ok_or_else(|| {
+                    CodegenError::Unsupported("allocation size exceeds usize".into())
+                })
+            })
+    }
+    pub fn locate(&self, params: &[i64], coords: &[i64]) -> CodegenResult<(usize, usize)> {
+        let coarse;
+        let (b, key) = if let Some(plan) = &self.split {
+            let (rank, _, k) = plan.group.decompose_coords(coords)?;
+            coarse = k;
+            (rank, coarse.as_slice())
+        } else {
+            (0, coords)
+        };
+        let i = usize::try_from(self.buffers[b].1.evaluate(params, key)?)
+            .map_err(|_| CodegenError::Unsupported("flat index exceeds usize".into()))?;
+        Ok((b, i))
+    }
+    /// Offset within the selected buffer.
     pub fn flat_index(&self, params: &[i64], coords: &[i64]) -> CodegenResult<usize> {
-        usize::try_from(self.flat_index.evaluate(params, coords)?)
-            .map_err(|_| CodegenError::Unsupported("flat index exceeds usize".into()))
+        Ok(self.locate(params, coords)?.1)
     }
 }
 
+pub(crate) fn integer_rows(matrix: &RatMat) -> CodegenResult<Vec<Vec<i64>>> {
+    (0..matrix.rows())
+        .map(|i| {
+            (0..matrix.cols())
+                .map(|j| {
+                    i64::try_from(matrix.get(i, j).num())
+                        .map_err(|_| CodegenError::Unsupported("coset matrix exceeds i64".into()))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn split_layout(dom: &Dom, group: CosetGroup, count: usize) -> CodegenResult<StorageLayout> {
+    let buffers = (0..count)
+        .map(|rank| {
+            let slice = dom.coset_slice(&group, rank)?;
+            affine_box(slice.raw_coords(), slice.param_names())
+        })
+        .collect::<CodegenResult<_>>()?;
+    Ok(StorageLayout {
+        strategy: LayoutStrategy::CosetSplit,
+        buffers,
+        split: Some(Box::new(CosetSplitPlan {
+            hnf: integer_rows(group.hnf())?,
+            u_inv: integer_rows(&group.quotient_to_sublattice_matrix()?)?,
+            group,
+        })),
+    })
+}
+
 pub fn plan_layout(dom: &Dom, hint: &LayoutHint) -> CodegenResult<StorageLayout> {
+    plan_layout_with_sublattice(dom, hint, None)
+}
+
+pub fn plan_layout_with_sublattice(
+    dom: &Dom,
+    hint: &LayoutHint,
+    sub: Option<&Lattice>,
+) -> CodegenResult<StorageLayout> {
     match hint {
-        LayoutHint::Packed => Ok(StorageLayout {
-            strategy: LayoutStrategy::PackedEhrhart,
-            alloc_size: math::integer_polynomial(&ehrhart_card(dom)?, dom.n_params(), 0, None)?,
-            flat_index: math::integer_polynomial(
+        LayoutHint::Coset { .. } => {
+            let group = sub
+                .ok_or_else(|| CodegenError::Unsupported("missing layout sublattice".into()))?
+                .cosets_in(dom.lattice())?;
+            let count = group
+                .len_usize()
+                .filter(|m| (1..=256).contains(m))
+                .ok_or_else(|| {
+                    CodegenError::Unsupported("coset layout requires 1..=256 buffers".into())
+                })?;
+            split_layout(dom, group, count)
+        }
+        LayoutHint::Packed => Ok(StorageLayout::single(
+            LayoutStrategy::PackedEhrhart,
+            math::integer_polynomial(&ehrhart_card(dom)?, dom.n_params(), 0, None)?,
+            math::integer_polynomial(
                 &ehrhart_lex_rank(dom)?,
                 dom.n_params(),
                 dom.dim(),
                 Some(dom.raw_coords()),
             )?,
-        }),
-        LayoutHint::Affine => affine_box(dom.raw_coords(), dom.param_names()),
+        )),
+        LayoutHint::Affine => {
+            let lattice = dom.lattice();
+            if !lattice.basis().is_integer() && lattice.has_off_diagonal_basis() {
+                let group = lattice.maximal_integer_sublattice()?.cosets_in(lattice)?;
+                if let Some(count) = group.len_usize().filter(|m| (2..=16).contains(m)) {
+                    return split_layout(dom, group, count);
+                }
+            }
+            let (size, index) = affine_box(dom.raw_coords(), dom.param_names())?;
+            Ok(StorageLayout::single(
+                LayoutStrategy::AffineBox,
+                size,
+                index,
+            ))
+        }
         LayoutHint::Custom { matrix, offset } => {
             if matrix.cols() != dom.dim() || matrix.rows() != offset.len() {
                 return Err(CodegenError::Unsupported(
@@ -87,10 +196,12 @@ pub fn plan_layout(dom: &Dom, hint: &LayoutHint) -> CodegenResult<StorageLayout>
                 outputs.join(", ")
             ))?;
             let image = dom.raw_coords().clone().apply(map)?;
-            let mut layout = affine_box(&image, dom.param_names())?;
-            layout.flat_index = layout.flat_index.substitute_coordinates(&transformed);
-            layout.strategy = LayoutStrategy::CustomAffine;
-            Ok(layout)
+            let (size, index) = affine_box(&image, dom.param_names())?;
+            Ok(StorageLayout::single(
+                LayoutStrategy::CustomAffine,
+                size,
+                index.substitute_coordinates(&transformed),
+            ))
         }
     }
 }
@@ -101,13 +212,9 @@ pub(crate) fn prefix(names: &[String]) -> String {
         format!("[{}] -> ", names.join(", "))
     }
 }
-fn affine_box(set: &isl::Set, names: &[String]) -> CodegenResult<StorageLayout> {
+fn affine_box(set: &isl::Set, names: &[String]) -> CodegenResult<(I, I)> {
     if set.is_empty()? {
-        return Ok(StorageLayout {
-            strategy: LayoutStrategy::AffineBox,
-            alloc_size: I::Constant(0),
-            flat_index: I::Constant(0),
-        });
+        return Ok((I::Constant(0), I::Constant(0)));
     }
     let mut size = I::Constant(1);
     let mut index = I::Constant(0);
@@ -151,11 +258,7 @@ fn affine_box(set: &isl::Set, names: &[String]) -> CodegenResult<StorageLayout> 
         Box::new(size),
         Box::new(I::Constant(0)),
     );
-    Ok(StorageLayout {
-        strategy: LayoutStrategy::AffineBox,
-        alloc_size: size,
-        flat_index: index,
-    })
+    Ok((size, index))
 }
 pub(crate) fn fresh_names(prefix: &str, count: usize, reserved: &[String]) -> Vec<String> {
     (0..count)

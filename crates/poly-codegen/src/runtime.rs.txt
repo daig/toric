@@ -262,21 +262,29 @@ pub fn ceil_div(a: i64, b: i64) -> i64 {
 /// A flat physical buffer with its compiled logical addressing functions.
 #[derive(Clone, Debug)]
 pub struct Table<T> {
-    pub data: Vec<T>,
+    pub buffers: Vec<Vec<T>>,
     pub params: Vec<i64>,
-    pub index: fn(&[i64], &[i64]) -> usize,
+    pub index: fn(&[i64], &[i64]) -> (usize, usize),
     pub contains: fn(&[i64], &[i64]) -> bool,
     pub visit: fn(&[i64], &mut dyn FnMut(&[i64])),
 }
 impl<T> Table<T> {
     pub fn get(&self, k: &[i64]) -> &T {
-        &self.data[(self.index)(&self.params, k)]
+        let (b, i) = (self.index)(&self.params, k);
+        &self.buffers[b][i]
+    }
+    pub fn set(&mut self, k: &[i64], value: T) {
+        let (b, i) = (self.index)(&self.params, k);
+        self.buffers[b][i] = value;
+    }
+    pub fn num_buffers(&self) -> usize {
+        self.buffers.len()
     }
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.buffers.iter().map(Vec::len).sum()
     }
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.buffers.iter().all(Vec::is_empty)
     }
     pub fn for_each(&self, mut f: impl FnMut(&[i64], &T)) {
         (self.visit)(&self.params, &mut |k| f(k, self.get(k)));
@@ -285,9 +293,9 @@ impl<T> Table<T> {
 impl<T> Default for Table<T> {
     fn default() -> Self {
         Self {
-            data: Vec::new(),
+            buffers: Vec::new(),
             params: Vec::new(),
-            index: |_, _| 0,
+            index: |_, _| (0, 0),
             contains: |_, _| false,
             visit: |_, _| {},
         }
@@ -404,4 +412,107 @@ pub fn determinant(mut a: Vec<Vec<f64>>) -> f64 {
         }
     }
     result
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CosetTable<T> {
+    pub data: Vec<T>,
+}
+impl<T> CosetTable<T> {
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+}
+
+fn coset_divide(k: &[i64], hnf: &[&[i64]]) -> (Vec<i128>, Vec<i64>) {
+    let mut r: Vec<_> = k.iter().copied().map(i128::from).collect();
+    let mut quotient = Vec::with_capacity(k.len());
+    for i in 0..r.len() {
+        let q = r[i].div_euclid(i128::from(hnf[i][i]));
+        quotient.push(q);
+        for row in i..r.len() {
+            r[row] -= q * i128::from(hnf[row][i]);
+        }
+    }
+    (
+        quotient,
+        r.into_iter().map(|x| i64::try_from(x).unwrap()).collect(),
+    )
+}
+
+pub fn coset_reduce(k: &[i64], hnf: &[&[i64]]) -> Vec<i64> {
+    coset_divide(k, hnf).1
+}
+
+pub fn coset_rank(c: &[i64], radices: &[i64]) -> usize {
+    c.iter()
+        .zip(radices)
+        .rev()
+        .fold(0, |rank, (&x, &base)| rank * base as usize + x as usize)
+}
+
+pub fn coset_unrank(mut rank: usize, radices: &[i64]) -> Vec<i64> {
+    radices
+        .iter()
+        .map(|&base| {
+            let digit = rank % base as usize;
+            rank /= base as usize;
+            digit as i64
+        })
+        .collect()
+}
+
+pub fn coset_decompose(k: &[i64], hnf: &[&[i64]], u_inv: &[&[i64]]) -> (usize, Vec<i64>) {
+    let (q, r) = coset_divide(k, hnf);
+    let rank = (0..r.len())
+        .rev()
+        .fold(0, |rank, i| rank * hnf[i][i] as usize + r[i] as usize);
+    let coarse = u_inv
+        .iter()
+        .map(|row| {
+            let x = row
+                .iter()
+                .zip(&q)
+                .map(|(&a, b)| i128::from(a) * b)
+                .sum::<i128>();
+            i64::try_from(x).expect("coarse coordinate overflow")
+        })
+        .collect();
+    (rank, coarse)
+}
+
+pub fn coset_character(
+    num_mat: &[&[i128]],
+    den: i128,
+    a: &[i64],
+    b: &[i64],
+    inverse: bool,
+) -> Complex {
+    let mut num = 0i128;
+    for (&x, row) in a.iter().zip(num_mat) {
+        for (&y, m) in b.iter().zip(*row) {
+            num += i128::from(x) * m * i128::from(y);
+        }
+    }
+    let rem = num.rem_euclid(den);
+    if rem == 0 {
+        return Complex::ONE;
+    }
+    if den % 2 == 0 && rem == den / 2 {
+        return -Complex::ONE;
+    }
+    if den % 4 == 0 {
+        let quarter = if inverse { Complex::I } else { -Complex::I };
+        if rem == den / 4 {
+            return quarter;
+        }
+        if rem == den / 4 * 3 {
+            return -quarter;
+        }
+    }
+    let tau = std::f64::consts::TAU;
+    Complex::exp_i((if inverse { tau } else { -tau }) * (rem as f64 / den as f64))
 }

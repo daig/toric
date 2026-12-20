@@ -470,10 +470,11 @@ fn precise_cones_poly(
 ) -> Complex {
     let degree = powers.iter().sum::<usize>();
     let rays = || cones.iter().flat_map(|(_, _, rays)| rays);
+    let d = cones.iter().map(|(_, apex, _)| apex.len()).max().unwrap_or(eta.len());
     let mut direction = (1i128..)
         .map(|base| {
             let mut power = Wide::integer(1);
-            (0..eta.len())
+            (0..d)
                 .map(|_| {
                     let v = power.clone();
                     power = power.mul(&Wide::integer(base));
@@ -498,8 +499,8 @@ fn precise_cones_poly(
     }
     let max_dir = direction
         .iter()
-        .zip(powers)
-        .map(|(v, &p)| v.add(&Wide::integer(p as i128)))
+        .enumerate()
+        .map(|(i, v)| v.add(&Wide::integer(powers.get(i).copied().unwrap_or(0) as i128)))
         .collect::<Vec<_>>();
     let bound = |v: &[i128]| {
         v.iter()
