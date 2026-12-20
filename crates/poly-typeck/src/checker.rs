@@ -2,6 +2,7 @@ use crate::geometry::{Resolver, build_param_context, invalid, prefix, unknown};
 use crate::{AnalyticKind, AnalyticSumInfo, CheckedProgram, Result, TypeError, TypeErrorKind as K};
 use isl::{Context, Map, ScheduleConstraints, Set, SetDim, UnionMap, UnionSet};
 use poly_geom::{CoverageError, Dom, Rat, RatMat, RatVec};
+use poly_ir::analytic::{OscillatoryPlan, domain_lattice, normalize_oscillatory};
 use poly_ir::{
     BinaryOp, DomExpr, Expr, ExprKind, GeoPredicate, IndexExpr, LayoutHint, PolyExpr, Program,
     ScheduleHint, SpaceId, Span, Ty, UnaryOp,
@@ -1082,10 +1083,24 @@ impl Checker<'_, '_> {
                 if !d.is_bounded()? {
                     return Err(invalid("sum domain must be bounded"));
                 }
-                let t = self.bind(var, dom, d.clone(), body)?;
+                // Reserve before descending. Operand rotations move whole subtrees.
+                let sum_slot = self.out.closed_sums.len();
                 if closed {
-                    let info = self.analytic(var, &d, body, e.span)?;
-                    self.out.closed_sums.push(info);
+                    self.out.closed_sums.push(AnalyticSumInfo {
+                        span: e.span,
+                        ret_ty: Ty::Float,
+                        kind: AnalyticKind::Oscillatory(OscillatoryPlan {
+                            ret_ty: Ty::Float,
+                            hoisted: vec![],
+                            terms: vec![],
+                        }),
+                        scalar_parameters: vec![],
+                    });
+                }
+                let t = self.bind(var, dom, d.clone(), body)?;
+                if closed && numeric(&t) {
+                    let info = self.analytic(var, dom, &d, body, &t, e.span)?;
+                    self.out.closed_sums[sum_slot] = info;
                 }
                 if !numeric(&t) {
                     return Err(invalid("sum requires numeric body"));
@@ -1320,7 +1335,50 @@ impl Checker<'_, '_> {
         let relation = s.clone().reverse().apply_range(dep)?.apply_range(s)?;
         Ok(relation.is_subset(&lt)?)
     }
-    fn analytic(&self, var: &str, d: &Dom, e: &Expr, span: Span) -> Result<AnalyticSumInfo> {
+    fn analytic(
+        &self,
+        var: &str,
+        dom: &DomExpr,
+        d: &Dom,
+        e: &Expr,
+        ret_ty: &Ty,
+        span: Span,
+    ) -> Result<AnalyticSumInfo> {
+        if *ret_ty == Ty::Int || (*ret_ty == Ty::Float && !contains_oscillatory_ops(e)) {
+            if let Some(info) = self.polynomial_info(var, d, e, ret_ty, span)? {
+                return Ok(info);
+            }
+            if *ret_ty == Ty::Int {
+                return Err(K::NotAnalyticIntegrand {
+                    reason: "integer closed_sum requires a polynomial".into(),
+                }
+                .into());
+            }
+        }
+        let plan = normalize_oscillatory(
+            self.r.program,
+            var,
+            domain_lattice(self.r.program, dom),
+            e,
+            ret_ty.clone(),
+            &self.vars,
+        )
+        .map_err(|reason| K::NotAnalyticIntegrand { reason })?;
+        Ok(AnalyticSumInfo {
+            span,
+            ret_ty: ret_ty.clone(),
+            kind: AnalyticKind::Oscillatory(plan),
+            scalar_parameters: vec![],
+        })
+    }
+    fn polynomial_info(
+        &self,
+        var: &str,
+        d: &Dom,
+        e: &Expr,
+        ret_ty: &Ty,
+        span: Span,
+    ) -> Result<Option<AnalyticSumInfo>> {
         // Runtime scalar coefficients are formal polynomial parameters. Their
         // names are distinct from the integer parameters of the geometric domain.
         let mut coefficients = Vec::new();
@@ -1339,29 +1397,17 @@ impl Checker<'_, '_> {
         let model = build_param_context(self.r.ctx, &names, &[])?;
         let domain = d.raw_coords().clone().align_params(model.space());
         let symbolic = Dom::from_lattice_coords(d.lattice().clone(), names, domain)?;
-        if let Some(q) = self.polynomial(var, &symbolic, e, &coefficients)? {
-            return Ok(AnalyticSumInfo {
+        Ok(self
+            .polynomial(var, &symbolic, e, &coefficients)?
+            .map(|q| AnalyticSumInfo {
                 span,
+                ret_ty: ret_ty.clone(),
                 kind: AnalyticKind::Polynomial(isl::PwQPolynomial::from_piece(
                     symbolic.raw_coords().clone(),
                     q,
                 )),
                 scalar_parameters,
-            });
-        }
-        if exponential(var, e, &self.vars) {
-            return Ok(AnalyticSumInfo {
-                span,
-                kind: AnalyticKind::Exponential {
-                    freq_expr_kind: e.kind.clone(),
-                },
-                scalar_parameters: Vec::new(),
-            });
-        }
-        Err(K::NotAnalyticIntegrand {
-            reason: "expected polynomial or affine-phase exponential".into(),
-        }
-        .into())
+            }))
     }
     fn collect_coefficients(&self, expression: &Expr, coefficients: &mut Vec<String>) {
         match &expression.kind {
@@ -1452,55 +1498,20 @@ impl Checker<'_, '_> {
         Ok(Some(q))
     }
 }
-fn analytic_degree(var: &str, e: &Expr, vars: &HashMap<String, Ty>) -> Option<usize> {
+fn contains_oscillatory_ops(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::IntLit(_)
-        | ExprKind::FloatLit(_)
-        | ExprKind::ComplexLit(_)
-        | ExprKind::ParamRef(_) => Some(0),
-        ExprKind::Var(v)
-            if v == var
-                || matches!(
-                    vars.get(v),
-                    Some(Ty::Int | Ty::Float | Ty::Complex | Ty::VecR { .. })
-                ) =>
-        {
-            Some(usize::from(v == var))
-        }
-        ExprKind::IndexToVecR(v) | ExprKind::LatticeCoord { var: v, .. } => {
-            Some(usize::from(v == var))
-        }
-        ExprKind::VecLit { elements, .. } => elements
-            .iter()
-            .map(|e| analytic_degree(var, e, vars))
-            .try_fold(0, |a, b| Some(a.max(b?))),
-        ExprKind::Unary(UnaryOp::Neg | UnaryOp::IntToFloat | UnaryOp::FloatToComplex, e) => {
-            analytic_degree(var, e, vars)
-        }
-        ExprKind::Binary(
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::VecAdd | BinaryOp::VecSub,
-            a,
-            b,
-        ) => Some(analytic_degree(var, a, vars)?.max(analytic_degree(var, b, vars)?)),
-        ExprKind::Binary(BinaryOp::Mul | BinaryOp::Dot | BinaryOp::VecScale, a, b) => {
-            Some(analytic_degree(var, a, vars)?.saturating_add(analytic_degree(var, b, vars)?))
-        }
-        _ => None,
-    }
-}
-fn exponential(var: &str, e: &Expr, vars: &HashMap<String, Ty>) -> bool {
-    match &e.kind {
-        ExprKind::Unary(UnaryOp::Neg | UnaryOp::FloatToComplex, x) => exponential(var, x, vars),
-        ExprKind::Unary(UnaryOp::ExpI, theta) => {
-            analytic_degree(var, theta, vars).is_some_and(|d| d <= 1)
-        }
-        ExprKind::Binary(BinaryOp::Add | BinaryOp::Sub, a, b) => {
-            exponential(var, a, vars) && exponential(var, b, vars)
-        }
-        ExprKind::Binary(BinaryOp::Mul, a, b) => {
-            (analytic_degree(var, a, vars) == Some(0) && exponential(var, b, vars))
-                || (analytic_degree(var, b, vars) == Some(0) && exponential(var, a, vars))
-        }
+        ExprKind::Unary(
+            UnaryOp::ExpI
+            | UnaryOp::Exp
+            | UnaryOp::Cos
+            | UnaryOp::Sin
+            | UnaryOp::Re
+            | UnaryOp::Im
+            | UnaryOp::Conj,
+            _,
+        ) => true,
+        ExprKind::Unary(_, x) => contains_oscillatory_ops(x),
+        ExprKind::Binary(_, a, b) => contains_oscillatory_ops(a) || contains_oscillatory_ops(b),
         _ => false,
     }
 }

@@ -1,0 +1,731 @@
+//! Canonical polynomial and affine-phase weights for closed sums.
+use crate::{BinaryOp as B, DomExpr, Expr, ExprKind as E, LatticeId, Program, Ty, UnaryOp as U};
+use poly_geom::Complex;
+use std::collections::HashMap;
+
+pub const MAX_OSCILLATORY_DEGREE: usize = 12;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OscillatoryTerm {
+    /// Loop-invariant complex coefficient.
+    pub coeff: Expr,
+    /// Exponents in lattice coordinate order.
+    pub powers: Vec<usize>,
+    /// Real affine phase in radians, with None denoting zero.
+    pub phase: Option<Expr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OscillatoryPlan {
+    pub ret_ty: Ty,
+    /// Evaluate once in order before evaluating any terms.
+    pub hoisted: Vec<(String, Expr, Ty)>,
+    /// Sum of coeff * k^powers * exp(i * phase).
+    pub terms: Vec<OscillatoryTerm>,
+}
+
+pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
+    let free = |x: &Expr| contains_free_var(x, target);
+    match &expr.kind {
+        E::Var(v) | E::IndexToVecR(v) | E::LatticeCoord { var: v, .. } => v == target,
+        E::Unary(_, x)
+        | E::TupleField(x, _)
+        | E::FourierEval { arg: x, .. }
+        | E::BandlimitedMake { samples: x, .. }
+        | E::BandlimitedSamples(x) => free(x),
+        E::Binary(_, a, b)
+        | E::BandlimitedEval { field: a, point: b }
+        | E::BandlimitedMulResample { lhs: a, rhs: b, .. } => free(a) || free(b),
+        E::If {
+            cond,
+            then_br,
+            else_br,
+        } => free(cond) || free(then_br) || free(else_br),
+        E::VecLit { elements, .. } | E::Tuple(elements) | E::Call { args: elements, .. } => {
+            elements.iter().any(free)
+        }
+        E::Index { table, index } => {
+            free(table) || index.var_terms.iter().any(|(v, _)| v == target)
+        }
+        E::Let {
+            name, value, body, ..
+        } => free(value) || (name != target && free(body)),
+        E::TableFor { var, body, .. }
+        | E::Sum { var, body, .. }
+        | E::ClosedSum { var, body, .. } => var != target && free(body),
+        E::RecTable { name, .. } if name == target => false,
+        E::RecTable { var, arms, .. } | E::TableMatch { var, arms, .. } => {
+            var != target && arms.iter().any(|(_, x)| free(x))
+        }
+        E::IntLit(_)
+        | E::FloatLit(_)
+        | E::ComplexLit(_)
+        | E::BoolLit(_)
+        | E::ParamRef(_)
+        | E::Card(_)
+        | E::Vol(_)
+        | E::LatticeDet(_) => false,
+    }
+}
+
+pub fn domain_lattice(program: &Program, dom: &DomExpr) -> LatticeId {
+    match dom {
+        DomExpr::Ref { id, .. } => program.dom(*id).lattice,
+        DomExpr::PolyAtLattice { lattice, .. }
+        | DomExpr::Empty(lattice)
+        | DomExpr::Universe(lattice) => *lattice,
+        DomExpr::Intersect(d, _)
+        | DomExpr::Union(d, _)
+        | DomExpr::Subtract(d, _)
+        | DomExpr::Translate { dom: d, .. } => domain_lattice(program, d),
+    }
+}
+
+type Result<T> = std::result::Result<T, String>;
+type Terms = Vec<OscillatoryTerm>;
+struct Normalizer<'a> {
+    program: &'a Program,
+    var: &'a str,
+    lattice: LatticeId,
+    dim: usize,
+    vars: HashMap<String, Ty>,
+    hoisted: Vec<(String, Expr, Ty)>,
+    next: usize,
+}
+
+/// Normalize an elaborated Float or Complex body. Hoist maximal invariant
+/// subtrees before distribution so each source occurrence retains its slot.
+#[allow(clippy::implicit_hasher)]
+pub fn normalize_oscillatory(
+    program: &Program,
+    var: &str,
+    lattice_id: LatticeId,
+    body: &Expr,
+    ret_ty: Ty,
+    var_types: &HashMap<String, Ty>,
+) -> Result<OscillatoryPlan> {
+    if !matches!(ret_ty, Ty::Float | Ty::Complex) {
+        return Err("expected Float or Complex closed_sum".into());
+    }
+    let mut n = Normalizer {
+        program,
+        var,
+        lattice: lattice_id,
+        dim: program.lattice(lattice_id).lattice.dim(),
+        vars: var_types.clone(),
+        hoisted: vec![],
+        next: 0,
+    };
+    let mut clean = body.clone();
+    n.hoist(&mut clean)?;
+    let terms = n.scalar(&clean)?;
+    Ok(OscillatoryPlan {
+        ret_ty,
+        hoisted: n.hoisted,
+        terms,
+    })
+}
+
+impl Normalizer<'_> {
+    // Recover only the result type of already checked expressions. Arithmetic
+    // operands have been promoted to their common type by elaboration.
+    #[allow(clippy::too_many_lines)]
+    fn ty(&self, e: &Expr, vars: &HashMap<String, Ty>) -> Result<Ty> {
+        let ty = |x: &Expr| self.ty(x, vars);
+        Ok(match &e.kind {
+            E::Var(v) => vars
+                .get(v)
+                .cloned()
+                .ok_or_else(|| format!("unknown variable {v}"))?,
+            E::IntLit(_) | E::ParamRef(_) | E::LatticeCoord { .. } | E::Card(_) => Ty::Int,
+            E::FloatLit(_) | E::Vol(_) | E::LatticeDet(_) | E::Binary(B::Dot, ..) => Ty::Float,
+            E::ComplexLit(_)
+            | E::FourierEval { .. }
+            | E::BandlimitedEval { .. }
+            | E::Unary(U::ExpI | U::Conj | U::FloatToComplex, _) => Ty::Complex,
+            E::BoolLit(_)
+            | E::Unary(U::Not, _)
+            | E::Binary(B::Eq | B::Ne | B::Lt | B::Le | B::Gt | B::Ge | B::And | B::Or, ..) => {
+                Ty::Bool
+            }
+
+            E::Unary(U::Neg | U::Exp, x) | E::If { then_br: x, .. } => ty(x)?,
+            E::Binary(B::VecScale, _, x) => ty(x)?,
+            E::Binary(_, a, b) => match (ty(a)?, ty(b)?) {
+                (v @ Ty::VecR { .. }, _) | (_, v @ Ty::VecR { .. }) => v,
+                (Ty::Complex, _) | (_, Ty::Complex) => Ty::Complex,
+                (Ty::Float, _) | (_, Ty::Float) => Ty::Float,
+                (x, _) => x,
+            },
+            E::Unary(..) => Ty::Float,
+            E::VecLit { space, elements } => Ty::VecR {
+                space: *space,
+                dim: elements.len(),
+            },
+            E::IndexToVecR(v) => {
+                let id = if v == self.var {
+                    self.lattice
+                } else if let Some(Ty::Index(dom)) = vars.get(v) {
+                    domain_lattice(self.program, dom)
+                } else {
+                    return Err(format!("unknown index {v}"));
+                };
+                let l = self.program.lattice(id);
+                Ty::VecR {
+                    space: l.space,
+                    dim: l.lattice.dim(),
+                }
+            }
+            E::Let {
+                name, value, body, ..
+            } => {
+                let mut local = vars.clone();
+                local.insert(name.clone(), ty(value)?);
+                self.ty(body, &local)?
+            }
+            E::Sum { var, dom, body } | E::ClosedSum { var, dom, body } => {
+                let mut local = vars.clone();
+                local.insert(var.clone(), Ty::Index(dom.clone()));
+                self.ty(body, &local)?
+            }
+            E::Call { func, .. } => self
+                .program
+                .functions
+                .iter()
+                .find(|f| f.name == *func)
+                .ok_or_else(|| format!("unknown function {func}"))?
+                .ret_ty
+                .clone(),
+            E::Tuple(xs) => Ty::Tuple(xs.iter().map(ty).collect::<Result<_>>()?),
+            E::TupleField(x, i) => {
+                let Ty::Tuple(xs) = ty(x)? else {
+                    return Err("expected tuple".into());
+                };
+                xs[*i].clone()
+            }
+            E::Index { table, .. } => {
+                let Ty::Table { elem, .. } = ty(table)? else {
+                    return Err("expected table".into());
+                };
+                *elem
+            }
+            E::TableFor {
+                var,
+                dom,
+                body,
+                layout,
+            } => {
+                let mut local = vars.clone();
+                local.insert(var.clone(), Ty::Index(dom.clone()));
+                Ty::Table {
+                    dom: dom.clone(),
+                    elem: Box::new(self.ty(body, &local)?),
+                    layout: layout.clone(),
+                }
+            }
+            E::TableMatch {
+                var,
+                dom,
+                arms,
+                layout,
+            } => {
+                let mut local = vars.clone();
+                local.insert(var.clone(), Ty::Index(dom.clone()));
+                Ty::Table {
+                    dom: dom.clone(),
+                    elem: Box::new(self.ty(&arms[0].1, &local)?),
+                    layout: layout.clone(),
+                }
+            }
+            E::RecTable {
+                dom,
+                elem_ty,
+                layout,
+                ..
+            } => Ty::Table {
+                dom: *dom.clone(),
+                elem: elem_ty.clone(),
+                layout: layout.clone(),
+            },
+            E::BandlimitedSamples(field) => {
+                let Ty::Bandlimited {
+                    window, lattice, ..
+                } = ty(field)?
+                else {
+                    return Err("expected field".into());
+                };
+                Ty::Table {
+                    dom: DomExpr::PolyAtLattice {
+                        poly: window,
+                        lattice,
+                    },
+                    elem: Box::new(Ty::Complex),
+                    layout: crate::LayoutHint::Affine,
+                }
+            }
+            E::BandlimitedMake {
+                poly,
+                lattice,
+                window,
+                ..
+            } => Ty::Bandlimited {
+                poly: poly.clone(),
+                lattice: *lattice,
+                window: window.clone(),
+            },
+            E::BandlimitedMulResample {
+                lhs,
+                rhs,
+                out_lattice,
+            } => {
+                let Ty::Bandlimited { poly, window, .. } = ty(lhs)? else {
+                    return Err("expected field".into());
+                };
+                let Ty::Bandlimited {
+                    poly: q, window: v, ..
+                } = ty(rhs)?
+                else {
+                    return Err("expected field".into());
+                };
+                Ty::Bandlimited {
+                    poly: crate::PolyExpr::MinkowskiSum(Box::new(poly), Box::new(q)),
+                    lattice: *out_lattice,
+                    window: crate::PolyExpr::Intersect(Box::new(window), Box::new(v)),
+                }
+            }
+        })
+    }
+
+    fn hoist(&mut self, e: &mut Expr) -> Result<()> {
+        if !contains_free_var(e, self.var) {
+            if matches!(
+                e.kind,
+                E::IntLit(_) | E::FloatLit(_) | E::ComplexLit(_) | E::ParamRef(_) | E::Var(_)
+            ) {
+                e.span = crate::Span::default();
+                return Ok(());
+            }
+            let ty = self.ty(e, &self.vars)?;
+            let name = loop {
+                let name = format!("__poly_hoist_{}", self.next);
+                self.next += 1;
+                if name != self.var && !self.vars.contains_key(&name) {
+                    break name;
+                }
+            };
+            self.vars.insert(name.clone(), ty.clone());
+            let original = std::mem::replace(e, Expr::var(&name));
+            self.hoisted.push((name, original, ty));
+            return Ok(());
+        }
+        // Source positions do not distinguish otherwise equal phases.
+        e.span = crate::Span::default();
+        match &mut e.kind {
+            E::Unary(_, x) => self.hoist(x)?,
+            E::Binary(_, a, b) => {
+                self.hoist(a)?;
+                self.hoist(b)?;
+            }
+            E::VecLit { elements, .. } => {
+                for x in elements {
+                    self.hoist(x)?;
+                }
+            }
+            E::LatticeCoord { .. } | E::IndexToVecR(_) => {}
+            other => {
+                return Err(format!(
+                    "unsupported expression depending on summation variable: {other:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn complex(re: f64, im: f64) -> Expr {
+    Expr::complex(Complex::new(re, im))
+}
+fn neg(x: Expr) -> Expr {
+    if let E::ComplexLit(z) = x.kind {
+        Expr::complex(-z)
+    } else if let E::Unary(U::Neg, y) = x.kind {
+        *y
+    } else {
+        Expr::unary(U::Neg, x)
+    }
+}
+fn mul(a: Expr, b: Expr) -> Expr {
+    match (&a.kind, &b.kind) {
+        (E::ComplexLit(x), E::ComplexLit(y)) => Expr::complex(*x * *y),
+        (E::FloatLit(x), E::FloatLit(y)) => Expr::float(x * y),
+        _ => Expr::binary(B::Mul, a, b),
+    }
+}
+fn product(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+    let powers: Vec<_> = a.iter().zip(b).map(|(x, y)| x + y).collect();
+    let degree = powers.iter().sum::<usize>();
+    if degree > MAX_OSCILLATORY_DEGREE {
+        return Err(format!(
+            "polynomial degree {degree} in oscillatory closed_sum exceeds maximum ({MAX_OSCILLATORY_DEGREE})"
+        ));
+    }
+    Ok(powers)
+}
+fn insert(out: &mut Terms, t: OscillatoryTerm) {
+    if let Some(old) = out
+        .iter_mut()
+        .find(|x| x.powers == t.powers && x.phase == t.phase)
+    {
+        old.coeff = match (&old.coeff.kind, &t.coeff.kind) {
+            (E::ComplexLit(x), E::ComplexLit(y)) => Expr::complex(*x + *y),
+            _ => Expr::binary(B::Add, old.coeff.clone(), t.coeff),
+        };
+    } else {
+        out.push(t);
+    }
+}
+fn conjugate(t: &mut OscillatoryTerm) {
+    t.coeff = Expr::unary(U::Conj, t.coeff.clone());
+    t.phase = t.phase.take().map(neg);
+}
+fn affine(ts: &Terms) -> Result<()> {
+    if ts
+        .iter()
+        .any(|t| t.phase.is_some() || t.powers.iter().sum::<usize>() > 1)
+    {
+        return Err("exponential phase must be affine (degree <= 1) in summation variable".into());
+    }
+    Ok(())
+}
+fn combine(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
+    match (a, b) {
+        (Some(x), Some(y)) if neg(x.clone()) == y => None,
+        (Some(x), Some(y)) => Some(Expr::binary(B::Add, x, y)),
+        (x, y) => x.or(y),
+    }
+}
+
+impl Normalizer<'_> {
+    fn unit(&self, axis: usize) -> Vec<usize> {
+        let mut p = vec![0; self.dim];
+        p[axis] = 1;
+        p
+    }
+    fn term(&self, coeff: Expr, phase: Option<Expr>) -> OscillatoryTerm {
+        OscillatoryTerm {
+            coeff,
+            powers: vec![0; self.dim],
+            phase,
+        }
+    }
+    fn scalar(&self, e: &Expr) -> Result<Terms> {
+        match &e.kind {
+            E::LatticeCoord { axis, .. } => Ok(vec![OscillatoryTerm {
+                coeff: complex(1., 0.),
+                powers: self.unit(*axis),
+                phase: None,
+            }]),
+            E::Unary(op, x) => self.unary(*op, x),
+            E::Binary(B::Dot, a, b) => self.dot(a, b),
+            E::Binary(op @ (B::Add | B::Sub | B::Mul | B::Div), a, b) => {
+                if *op == B::Div && contains_free_var(b, self.var) {
+                    return Err("division by expression depending on summation variable".into());
+                }
+                let mut left = self.scalar(a)?;
+                let right = self.scalar(b)?;
+                if *op == B::Mul {
+                    let mut out = vec![];
+                    for x in left {
+                        for y in &right {
+                            insert(
+                                &mut out,
+                                OscillatoryTerm {
+                                    coeff: mul(x.coeff.clone(), y.coeff.clone()),
+                                    powers: product(&x.powers, &y.powers)?,
+                                    phase: combine(x.phase.clone(), y.phase.clone()),
+                                },
+                            );
+                        }
+                    }
+                    return Ok(out);
+                }
+                if *op == B::Div {
+                    for t in &mut left {
+                        t.coeff = Expr::binary(B::Div, t.coeff.clone(), right[0].coeff.clone());
+                    }
+                } else {
+                    for mut t in right {
+                        if *op == B::Sub {
+                            t.coeff = neg(t.coeff);
+                        }
+                        insert(&mut left, t);
+                    }
+                }
+                Ok(left)
+            }
+            E::Var(_) | E::IntLit(_) | E::FloatLit(_) | E::ComplexLit(_) | E::ParamRef(_) => {
+                let c = match self.ty(e, &self.vars)? {
+                    Ty::Int => {
+                        Expr::unary(U::FloatToComplex, Expr::unary(U::IntToFloat, e.clone()))
+                    }
+                    Ty::Float => Expr::unary(U::FloatToComplex, e.clone()),
+                    Ty::Complex => e.clone(),
+                    _ => return Err("expected numeric coefficient".into()),
+                };
+                Ok(vec![self.term(c, None)])
+            }
+            _ => Err(format!("unsupported polynomial operand {:?}", e.kind)),
+        }
+    }
+    fn unary(&self, op: U, x: &Expr) -> Result<Terms> {
+        let mut ts = self.scalar(x)?;
+        match op {
+            U::IntToFloat | U::FloatToComplex => {}
+            U::Neg => {
+                for t in &mut ts {
+                    t.coeff = neg(t.coeff.clone());
+                }
+            }
+            U::Conj => ts.iter_mut().for_each(conjugate),
+            U::Re | U::Im => {
+                let mut out = vec![];
+                for mut t in ts {
+                    let mut other = t.clone();
+                    conjugate(&mut other);
+                    let (a, b) = if op == U::Re {
+                        (complex(0.5, 0.), complex(0.5, 0.))
+                    } else {
+                        (complex(0., -0.5), complex(0., 0.5))
+                    };
+                    t.coeff = mul(a, t.coeff);
+                    other.coeff = mul(b, other.coeff);
+                    insert(&mut out, t);
+                    insert(&mut out, other);
+                }
+                return Ok(out);
+            }
+            U::ExpI | U::Cos | U::Sin => {
+                affine(&ts)?;
+                let (a, b) = match op {
+                    U::ExpI => return Ok(vec![self.term(complex(1., 0.), Some(x.clone()))]),
+                    U::Cos => (complex(0.5, 0.), complex(0.5, 0.)),
+                    _ => (complex(0., -0.5), complex(0., 0.5)),
+                };
+                return Ok(vec![
+                    self.term(a, Some(x.clone())),
+                    self.term(b, Some(neg(x.clone()))),
+                ]);
+            }
+            U::Exp => {
+                if self.ty(x, &self.vars)? != Ty::Complex {
+                    return Err("real exponential in summation variable is unbounded; use exp(i * phase), cos(phase), or sin(phase)".into());
+                }
+                affine(&ts)?;
+                let mut coeff = complex(1., 0.);
+                let mut phase = None;
+                for t in ts {
+                    if let Some(axis) = t.powers.iter().position(|p| *p == 1) {
+                        if self.components(&t.coeff).0 {
+                            return Err(
+                                "exponential real part must not depend on summation variable"
+                                    .into(),
+                            );
+                        }
+                        let k = Expr::new(E::LatticeCoord {
+                            var: self.var.into(),
+                            axis,
+                        });
+                        phase = combine(
+                            phase,
+                            Some(mul(
+                                Expr::unary(U::Im, t.coeff),
+                                Expr::unary(U::IntToFloat, k),
+                            )),
+                        );
+                    } else {
+                        coeff = Expr::unary(U::Exp, t.coeff);
+                    }
+                }
+                return Ok(vec![self.term(coeff, phase)]);
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported {op:?} depending on summation variable"
+                ));
+            }
+        }
+        Ok(ts)
+    }
+
+    // Which components can be nonzero? Inspect hoisted definitions only for
+    // this proof, never substitute them into the runtime expression.
+    fn components(&self, x: &Expr) -> (bool, bool) {
+        match &x.kind {
+            E::ComplexLit(z) => (z.re != 0., z.im != 0.),
+            E::Unary(U::FloatToComplex, _) => (true, false),
+            E::Unary(U::Neg | U::Conj, a) => self.components(a),
+            E::Var(v) => self
+                .hoisted
+                .iter()
+                .find(|(n, ..)| n == v)
+                .map_or((true, true), |(_, e, _)| self.components(e)),
+            E::Binary(op, a, b) => {
+                // Both subtraction in a hoisted definition and the normalized
+                // sum a + (-b) can cancel the real part of a - conj(a).
+                let subtrahend = match (op, &b.kind) {
+                    (B::Sub, _) => Some(b),
+                    (B::Add, E::Unary(U::Neg, inner)) => Some(inner),
+                    _ => None,
+                };
+                if let Some(rhs) = subtrahend {
+                    if a == rhs {
+                        return (false, false);
+                    }
+                    if matches!(&rhs.kind, E::Unary(U::Conj, inner) if inner == a)
+                        || matches!(&a.kind, E::Unary(U::Conj, inner) if inner == rhs)
+                    {
+                        return (false, true);
+                    }
+                }
+                let (ar, ai) = self.components(a);
+                let (br, bi) = self.components(b);
+                match op {
+                    B::Add | B::Sub => (ar || br, ai || bi),
+                    B::Mul | B::Div => (ar && br || ai && bi, ar && bi || ai && br),
+                    _ => (true, true),
+                }
+            }
+            _ => (true, true),
+        }
+    }
+}
+
+// Keep invariant vectors intact so no coordinate projection is needed.
+struct VectorTerm {
+    scale: Expr,
+    powers: Vec<usize>,
+    vector: Expr,
+}
+fn real_terms(ts: Terms) -> Result<Vec<(Expr, Vec<usize>)>> {
+    ts.into_iter()
+        .map(|t| {
+            if t.phase.is_some() {
+                return Err("vector elements and scales must be real polynomials".into());
+            }
+            Ok((Expr::unary(U::Re, t.coeff), t.powers))
+        })
+        .collect()
+}
+impl Normalizer<'_> {
+    fn vector(&self, e: &Expr) -> Result<Vec<VectorTerm>> {
+        match &e.kind {
+            E::Var(_) => Ok(vec![VectorTerm {
+                scale: Expr::float(1.),
+                powers: vec![0; self.dim],
+                vector: e.clone(),
+            }]),
+            E::IndexToVecR(_) => {
+                let l = self.program.lattice(self.lattice);
+                Ok((0..self.dim)
+                    .map(|j| VectorTerm {
+                        scale: Expr::float(1.),
+                        powers: self.unit(j),
+                        vector: Expr::new(E::VecLit {
+                            space: l.space,
+                            elements: (0..self.dim)
+                                .map(|i| Expr::float(l.lattice.basis().get(i, j).to_f64()))
+                                .collect(),
+                        }),
+                    })
+                    .collect())
+            }
+            E::VecLit { space, elements } => {
+                let mut out = vec![];
+                for (i, x) in elements.iter().enumerate() {
+                    let mut unit = vec![Expr::float(0.); elements.len()];
+                    unit[i] = Expr::float(1.);
+                    let vector = Expr::new(E::VecLit {
+                        space: *space,
+                        elements: unit,
+                    });
+                    for (scale, powers) in real_terms(self.scalar(x)?)? {
+                        out.push(VectorTerm {
+                            scale,
+                            powers,
+                            vector: vector.clone(),
+                        });
+                    }
+                }
+                Ok(out)
+            }
+            E::Unary(U::Neg, x) => {
+                let mut ts = self.vector(x)?;
+                for t in &mut ts {
+                    t.scale = neg(t.scale.clone());
+                }
+                Ok(ts)
+            }
+            E::Binary(op @ (B::VecAdd | B::VecSub), a, b) => {
+                let mut out = self.vector(a)?;
+                for mut t in self.vector(b)? {
+                    if *op == B::VecSub {
+                        t.scale = neg(t.scale);
+                    }
+                    out.push(t);
+                }
+                Ok(out)
+            }
+            E::Binary(B::VecScale, a, b) => {
+                let scalars = real_terms(self.scalar(a)?)?;
+                let mut out = vec![];
+                for t in self.vector(b)? {
+                    for (scale, powers) in &scalars {
+                        out.push(VectorTerm {
+                            scale: mul(scale.clone(), t.scale.clone()),
+                            powers: product(powers, &t.powers)?,
+                            vector: t.vector.clone(),
+                        });
+                    }
+                }
+                Ok(out)
+            }
+            _ => Err("expected polynomial vector in summation variable".into()),
+        }
+    }
+    fn dot(&self, a: &Expr, b: &Expr) -> Result<Terms> {
+        let left = self.vector(a)?;
+        let right = self.vector(b)?;
+        let mut out = vec![];
+        for x in left {
+            for y in &right {
+                let dot = if let (E::VecLit { space, elements: u }, E::VecLit { elements: v, .. }) =
+                    (&x.vector.kind, &y.vector.kind)
+                {
+                    let gram = self.program.space(*space).space.gram();
+                    let mut value = 0.;
+                    for (i, r) in u.iter().enumerate() {
+                        for (j, s) in v.iter().enumerate() {
+                            // Only basis columns and unit vectors are constructed above.
+                            if let (E::FloatLit(r), E::FloatLit(s)) = (&r.kind, &s.kind) {
+                                value += r * gram.get(i, j).to_f64() * s;
+                            }
+                        }
+                    }
+                    Expr::float(value)
+                } else {
+                    Expr::binary(B::Dot, x.vector.clone(), y.vector.clone())
+                };
+                let c = mul(mul(x.scale.clone(), y.scale.clone()), dot);
+                insert(
+                    &mut out,
+                    OscillatoryTerm {
+                        coeff: Expr::unary(U::FloatToComplex, c),
+                        powers: product(&x.powers, &y.powers)?,
+                        phase: None,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+}

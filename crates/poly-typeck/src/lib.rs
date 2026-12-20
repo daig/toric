@@ -146,13 +146,14 @@ type Result<T> = std::result::Result<T, TypeError>;
 pub enum AnalyticKind {
     /// Polynomial weight on the exact Presburger summation domain.
     Polynomial(isl::PwQPolynomial),
-    /// Validated exponential expression, including coefficients and affine phases.
-    Exponential { freq_expr_kind: poly_ir::ExprKind },
+    /// Canonical polynomial-exponential or trigonometric plan.
+    Oscillatory(poly_ir::analytic::OscillatoryPlan),
 }
 #[derive(Clone, Debug)]
 pub struct AnalyticSumInfo {
     pub span: Span,
     pub kind: AnalyticKind,
+    pub ret_ty: Ty,
     /// Runtime scalar name and corresponding formal polynomial parameter name.
     pub scalar_parameters: Vec<(String, String)>,
 }

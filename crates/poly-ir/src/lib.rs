@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod analytic;
+
 use std::fmt;
 
 use poly_geom::{
