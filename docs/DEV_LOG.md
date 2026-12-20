@@ -51,16 +51,24 @@ Stress-testing `poly` across all 15 chapters of Sinai Robins' *Fourier Analysis 
 
 ---
 
-## 3. High-Leverage v2 Candidates
+## 3. v2 Pass 1 — Unified Polynomial-Exponential & Trigonometric `closed_sum` (Completed)
 
-1. **Unified Polynomial-Exponential `closed_sum` Algebra ($\sum_j P_j(n)\,e^{2\pi i \langle \alpha_j, n \rangle}$ + `sin`/`cos`):**
-   Generalize `DiscreteBrion`'s polarized directional-moment operator from $\xi = 0$ to $\xi \neq 0$ rational-exponential cone derivatives and desugar `sin`/`cos`, unlocking $O(1)$ spectral derivatives (Robins Ch. 8.9) and character-weighted moments.
+1. **Canonical `OscillatoryPlan` Normalization (`poly-ir::analytic`, `poly-typeck`):**
+   - Preserves exact symbolic `isl::PwQPolynomial` evaluation for `Int` (and non-oscillatory rational `Float`) polynomials while normalizing general `Float`/`Complex` integrands in the polynomial-trigonometric ring (`dot(n, dir)`, `dot(n, n)`, `exp(i * θ)`, `cos(θ)`, `sin(θ)`, `re`/`im`/`conj`, and division by loop-invariant scalars, up to degree 12) into canonical `coeff * k^powers * exp(i * phase)` terms.
+   - Hoists maximal loop-invariant subexpressions in left-to-right source order before distribution so inner `FourierEval` kernels and nested `ClosedSum`s evaluate once and maintain exact backend index alignment.
 
-2. **Intrinsic Lower-Dimensional Hausdorff Geometry (`vol_k`, `fourier_k`), Face-Poset Queries, & Polar Duality (`polar(P)`):**
+2. **Direction-Independent Ray Series & Arbitrary-Precision Polarization (`poly-geom::barvinok`, `poly-eval`, `poly-codegen`):**
+   - Extended `DiscreteBrion` (`eval_monomial_exp_sum` / `eval_monomial_exp_sum_eta`) and standalone `__poly_rt::eval_unimodular_cone_poly_exp` to expand 1D ray Taylor/Laurent series to order `poles + degree` once per ray outside the polarization loop, accumulating mixed finite differences inside arbitrary-precision fixed-point `FixedComplex`/`WideComplex` (with round-to-nearest-even conversion) before converting to `f64`.
+
+---
+
+## 4. Remaining High-Leverage v2 Candidates
+
+1. **Intrinsic Lower-Dimensional Hausdorff Geometry (`vol_k`, `fourier_k`), Face-Poset Queries, & Polar Duality (`polar(P)`):**
    Expose $k$-dimensional Gram-restricted Hausdorff volume and Fourier kernels on codimension-$\ge 1$ polytopes (e.g., Permutohedron $\wp_3$) and boundary facets $G \subset \partial \mathcal{P}$ (Robins Ch. 12 Stokes vector identities, Ch. 9 surface bounds, and Ch. 8 reflexive polar duality).
 
-3. **First-Class Finite Coset Quotient Index Sets (`L_fine / L_coarse : Ix`), Congruence `Dom`s, & Coset-Split Multi-Buffer Layouts:**
+2. **First-Class Finite Coset Quotient Index Sets (`L_fine / L_coarse : Ix`), Congruence `Dom`s, & Coset-Split Multi-Buffer Layouts:**
    Expose `CosetGroup` (`type Coset = Z^2 / L2;`, `g.offset()`, `g.dual_freq()`) in surface syntax alongside discrete congruence domains and automatic coset-split SIMD buffers.
 
-4. **Parametric `fourier(t * P + v)` (Robins Lemmas 3.3–3.4), Stage-2 $\to$ Stage-1 Existential Unpacking, & Full `Bandlimited` Hilbert Space:**
+3. **Parametric `fourier(t * P + v)` (Robins Lemmas 3.3–3.4), Stage-2 $\to$ Stage-1 Existential Unpacking, & Full `Bandlimited` Hilbert Space:**
    Compile dilated/translated continuous Fourier transforms via analytic stretch/modulation, unpack runtime integers into Stage-1 proof contexts, and extend `Bandlimited<P, L, W>` with field addition over NNC spectral unions `P | Q`, Parseval inner products `f.inner(g)` (Robins Thm. 15.2), and exact lattice $\lambda_1(\mathcal{L}), \rho(\mathcal{L})$ invariants.

@@ -18,3 +18,11 @@ dom Line[N: Int] = { [i]: R^1 | 0 <= i < N } @ Z^1;
 fn moment[N: Int | N >= 1]() -> Int {
     closed_sum [i] in Line[N] => i * i
 }
+
+// Spectral derivative & real trigonometric moment in O(1) via polarized Brion cones.
+fn spectral_derivative[t: Int | t >= 1](dir: R^2, xi: R^2) -> Complex {
+    closed_sum n in Tri[t] => dot(n, dir) * exp(2.0 * pi * i * dot(n, xi))
+}
+fn trig_moment[N: Int | N >= 1](alpha: Float) -> Float {
+    closed_sum [k] in Line[N] => float(k) * cos(2.0 * pi * alpha * float(k))
+}

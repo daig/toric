@@ -148,6 +148,31 @@ fn run_discrete_examples() {
         125_000_750_001.0,
     );
     assert_eq!(run(2, &["--fn", "moment", "--params", "10"]), "285");
+    real_complex(
+        &run(
+            2,
+            &[
+                "--fn",
+                "spectral_derivative",
+                "--params",
+                "100000",
+                "--arg",
+                "[1, 0]",
+                "--arg",
+                "[0, 0]",
+            ],
+        ),
+        20_834_583_350_000.0,
+    );
+    near(
+        run(
+            2,
+            &["--fn", "trig_moment", "--params", "1000000", "--arg", "0.5"],
+        )
+        .parse()
+        .unwrap(),
+        -500_000.0,
+    );
     assert_eq!(run(3, &["--fn", "corner", "--params", "5"]), "70");
     assert_eq!(run(3, &["--fn", "packed_sum", "--params", "5"]), "60");
     assert!(run(3, &["--fn", "packed", "--params", "5"]).contains("15 entries"));

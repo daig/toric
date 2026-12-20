@@ -149,8 +149,9 @@ impl Normalizer<'_> {
                 Ty::Bool
             }
 
-            E::Unary(U::Neg | U::Exp, x) | E::If { then_br: x, .. } => ty(x)?,
-            E::Binary(B::VecScale, _, x) => ty(x)?,
+            E::Unary(U::Neg | U::Exp, x)
+            | E::If { then_br: x, .. }
+            | E::Binary(B::VecScale, _, x) => ty(x)?,
             E::Binary(_, a, b) => match (ty(a)?, ty(b)?) {
                 (v @ Ty::VecR { .. }, _) | (_, v @ Ty::VecR { .. }) => v,
                 (Ty::Complex, _) | (_, Ty::Complex) => Ty::Complex,
