@@ -1,8 +1,8 @@
 use crate::{Result, TypeErrorKind};
 use poly_geom::{AmbientSpace, ConstraintRel, Dom, Lattice, NncPoly, ParamHalfSpace, Rat, RatVec};
 use poly_ir::{
-    DomExpr, DomId, GeoPredicate, LatticeId, ParamAff, ParamConstraint, ParamDecl, PolyExpr,
-    PolyId, Program, SpaceId,
+    BinaryOp, DomExpr, DomId, Expr, GeoPredicate, LatticeId, ParamAff, ParamConstraint, ParamDecl,
+    PolyExpr, PolyId, Program, SpaceId, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -357,6 +357,19 @@ impl<'a> Resolver<'a> {
             PolyExpr::Interior(p) => sub(p)?.interior()?,
             PolyExpr::RelInt(p) => sub(p)?.rel_int()?,
             PolyExpr::Closure(p) => sub(p)?.closure()?,
+            PolyExpr::Boundary(p) => sub(p)?.boundary()?,
+            PolyExpr::ConvexHull(p) => sub(p)?.convex_hull()?,
+            PolyExpr::Polar(p) => {
+                let base = self.static_poly_in(p, env, depth + 1, enforce).map_err(|err| {
+                    if let TypeErrorKind::UnknownIdentifier(name) = &err.kind
+                        && (self.names.contains(name) || env.contains_key(name))
+                    {
+                        return invalid(format!("polar requires a non-parametric (Stage-0) polytope, but depends on parameter `{name}`"));
+                    }
+                    err
+                })?;
+                self.lift(&base.polar()?, None)?
+            }
             PolyExpr::Complement(p) => sub(p)?.complement()?,
             PolyExpr::Intersect(a, b) => sub(a)?.intersect(&sub(b)?)?,
             PolyExpr::Union(a, b) => sub(a)?.union(&sub(b)?)?,
@@ -373,20 +386,121 @@ impl<'a> Resolver<'a> {
                 {
                     return Err(invalid("dilation parameter must be positive"));
                 }
-                let empty = build_param_context(self.ctx, &[], &[])?;
-                let r = Resolver::new(self.ctx, self.program, &[], &empty, self.primitives);
-                let constants = env
-                    .iter()
-                    .filter(|(_, (v, _))| v.is_zero())
-                    .map(|(n, (_, c))| (n.clone(), (RatVec::zeros(0), c.clone())))
-                    .collect();
                 self.lift(
-                    &r.poly_in(poly, &constants, depth + 1, enforce)?,
+                    &self.static_poly_in(poly, env, depth + 1, enforce)?,
                     Some(factor),
                 )?
             }
         })
     }
+    fn static_poly_in(
+        &self,
+        poly: &PolyExpr,
+        env: &Env,
+        depth: usize,
+        enforce: bool,
+    ) -> Result<NncPoly> {
+        let empty = build_param_context(self.ctx, &[], &[])?;
+        let resolver = Resolver::new(self.ctx, self.program, &[], &empty, self.primitives);
+        let constants = env
+            .iter()
+            .filter(|(_, (v, _))| v.is_zero())
+            .map(|(n, (_, c))| (n.clone(), (RatVec::zeros(0), c.clone())))
+            .collect();
+        resolver.poly_in(poly, &constants, depth, enforce)
+    }
+
+    pub fn similarity(&self, op: &str, poly: &PolyExpr) -> Result<(NncPoly, Vec<Expr>)> {
+        // Validate the entire expression, including contracts and positivity,
+        // before discarding translations or replacing any dilation.
+        let resolved = self.poly(poly)?;
+        let mut factors = Vec::new();
+        let base = if self.names.is_empty() {
+            resolved
+        } else {
+            self.peel(op, poly, &self.env(), &mut factors)?
+        };
+        Ok((base, factors))
+    }
+
+    fn peel(
+        &self,
+        op: &str,
+        poly: &PolyExpr,
+        env: &Env,
+        factors: &mut Vec<Expr>,
+    ) -> Result<NncPoly> {
+        use PolyExpr as P;
+        match self.static_poly_in(poly, env, 0, true) {
+            Err(err) if matches!(&err.kind, TypeErrorKind::UnknownIdentifier(n) if env.contains_key(n)) =>
+                {}
+            result => return result,
+        }
+        let mut sub = |p| self.peel(op, p, env, factors);
+        Ok(match poly {
+            P::Ref { id, param_args } => {
+                let def = &self.program.polys[id.0];
+                let args = self.args(&def.params, param_args, env)?;
+                self.peel(op, &def.expr, &args, factors)?
+            }
+            P::Translate { poly, .. } => sub(poly)?,
+            P::Scale { poly, factor } => {
+                let base = sub(poly)?;
+                if factor.is_zero() {
+                    factors.clear();
+                    base.scale(factor)?
+                } else {
+                    factors.push(Expr::float(factor.abs().to_f64()));
+                    base
+                }
+            }
+            P::DilateParam { poly, param } => {
+                let base = sub(poly)?;
+                let (coeffs, constant) = &env[param];
+                factors.push(self.affine_factor(coeffs, constant)?);
+                base
+            }
+            P::Boundary(p) => sub(p)?.boundary()?,
+            P::ConvexHull(p) => sub(p)?.convex_hull()?,
+            P::Closure(p) => sub(p)?.closure()?,
+            P::Interior(p) => sub(p)?.interior()?,
+            P::RelInt(p) => sub(p)?.rel_int()?,
+            _ => {
+                return Err(invalid(format!(
+                    "{op} only supports Stage-0 polytopes or positive Stage-1 dilations/translations (t * P + v)"
+                )));
+            }
+        })
+    }
+
+    fn affine_factor(&self, coeffs: &RatVec, constant: &Rat) -> Result<Expr> {
+        let literal = |v: &Rat| {
+            i64::try_from(v.num())
+                .map(Expr::int)
+                .map_err(|_| invalid("dilation coefficient exceeds Int range"))
+        };
+        let mut sum = None;
+        for (name, k) in self.names.iter().zip(coeffs.as_slice()) {
+            if k.is_zero() {
+                continue;
+            }
+            let mut term = Expr::param(name);
+            if !k.is_one() {
+                term = Expr::binary(BinaryOp::Mul, literal(k)?, term);
+            }
+            sum = Some(match sum {
+                Some(lhs) => Expr::binary(BinaryOp::Add, lhs, term),
+                None => term,
+            });
+        }
+        let value = match sum {
+            Some(lhs) if constant.is_zero() => lhs,
+            Some(lhs) => Expr::binary(BinaryOp::Add, lhs, literal(constant)?),
+            None => literal(constant)?,
+        };
+        Ok(Expr::unary(UnaryOp::IntToFloat, value))
+    }
+
     pub fn dom(&self, e: &DomExpr) -> Result<Dom> {
         let d = self.dom_in(e, &self.env(), 0, self.enforce_unconstrained_dilation)?;
         Ok(Dom::from_lattice_coords(
@@ -620,6 +734,9 @@ impl Resolver<'_> {
                 P::Interior(a)
                 | P::RelInt(a)
                 | P::Closure(a)
+                | P::Boundary(a)
+                | P::ConvexHull(a)
+                | P::Polar(a)
                 | P::Complement(a)
                 | P::Translate { poly: a, .. }
                 | P::Scale { poly: a, .. }
@@ -722,6 +839,40 @@ impl Resolver<'_> {
             _ => expr.clone(),
         })
     }
+}
+
+pub(crate) fn facet_expr(poly: &NncPoly, space: SpaceId) -> Result<PolyExpr> {
+    let closed = poly.closure_rational_set()?;
+    Ok(closed
+        .basic_sets()
+        .map(|basic| {
+            let halfspaces = basic
+                .constraints()
+                .into_iter()
+                .map(|constraint| {
+                    let row = constraint.coefficients();
+                    let coeff = |i| Rat::from_isl_val(&row.element(i)).expect("finite coefficient");
+                    let rel = if constraint.is_equality() {
+                        ConstraintRel::Eq
+                    } else {
+                        ConstraintRel::Ge
+                    };
+                    ParamHalfSpace::new(
+                        RatVec::new((1..row.len()).map(coeff).collect()),
+                        RatVec::zeros(0),
+                        rel,
+                        -coeff(0),
+                    )
+                })
+                .collect();
+            PolyExpr::HalfSpaces {
+                space,
+                param_names: vec![],
+                halfspaces,
+            }
+        })
+        .reduce(|a, b| PolyExpr::Union(Box::new(a), Box::new(b)))
+        .unwrap_or(PolyExpr::Empty(space)))
 }
 
 /// Eliminate the positive rational slack of each disjunct. Upper bounds must

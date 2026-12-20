@@ -1240,3 +1240,262 @@ fn basis_columns_and_real_part_cancellation() {
     let checked = check(&weight_program(Ty::Complex, Expr::unary(UnaryOp::Exp, arg))).unwrap();
     assert!(plan_of(&checked.closed_sums[0]).terms[0].phase.is_some());
 }
+
+fn geometry_program(dim: usize, ty: Ty, kind: ExprKind) -> Program {
+    let mut p = Program::new();
+    p.add_space("E", AmbientSpace::euclidean(dim));
+    let mut f = function(ty, Expr::new(kind));
+    f.params = vec![ParamDecl::new("t")];
+    f.param_constraints = vec![ParamConstraint::ge("t", 1)];
+    p.add_function(f);
+    p
+}
+
+fn perm3() -> PolyExpr {
+    PolyExpr::Vertices {
+        space: SpaceId(0),
+        vertices: [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ]
+        .iter()
+        .map(|v| RatVec::from_ints(v))
+        .collect(),
+    }
+}
+
+fn cube(dim: usize, lo: i64) -> PolyExpr {
+    PolyExpr::BoxClosed {
+        space: SpaceId(0),
+        bounds: vec![(Rat::from(lo), Rat::one()); dim],
+    }
+}
+
+fn dilated(poly: PolyExpr) -> PolyExpr {
+    PolyExpr::DilateParam {
+        poly: Box::new(poly),
+        param: "t".into(),
+    }
+}
+
+fn measure(dim: usize, poly: PolyExpr) -> Expr {
+    check(&geometry_program(
+        dim,
+        Ty::Float,
+        ExprKind::HausdorffVol(poly),
+    ))
+    .unwrap()
+    .elaborated
+    .functions
+    .remove(0)
+    .body
+}
+
+fn assert_dim(poly: PolyExpr, expected: i64) {
+    let checked = check(&geometry_program(3, Ty::Int, ExprKind::PolyDim(poly))).unwrap();
+    assert_eq!(checked.elaborated.functions[0].body, Expr::int(expected));
+}
+
+#[test]
+fn hull_boundary_and_static_polar() {
+    let boundary = PolyExpr::Boundary(Box::new(cube(2, -1)));
+    let hull = PolyExpr::ConvexHull(Box::new(boundary));
+    let polar = PolyExpr::Polar(Box::new(hull));
+    let ExprKind::FloatLit(area) = measure(2, polar).kind else {
+        panic!()
+    };
+    assert!((area - 2.0).abs() < 1e-10);
+    for (p, msg) in [
+        (cube(2, 0), "origin"),
+        (dilated(cube(2, -1)), "depends on parameter `t`"),
+    ] {
+        let err = check(&geometry_program(
+            2,
+            Ty::Int,
+            ExprKind::PolyDim(PolyExpr::Polar(Box::new(p))),
+        ))
+        .unwrap_err();
+        assert!(err[0].to_string().contains(msg), "{err:?}");
+    }
+}
+
+fn assert_scaled(mut expr: &Expr, base: f64, factor: &Expr, power: usize) {
+    for _ in 0..power {
+        let ExprKind::Binary(BinaryOp::Mul, lhs, rhs) = &expr.kind else {
+            panic!("{expr:?}")
+        };
+        assert_eq!(rhs.as_ref(), factor);
+        expr = lhs;
+    }
+    let ExprKind::FloatLit(v) = expr.kind else {
+        panic!()
+    };
+    assert!((v - base).abs() < 1e-10, "{v} != {base}");
+}
+
+#[test]
+fn intrinsic_measures_peel_similarities() {
+    let area = 3.0 * 3.0_f64.sqrt();
+    let empty = PolyExpr::Empty(SpaceId(0));
+    let shifted = PolyExpr::Translate {
+        poly: Box::new(dilated(perm3())),
+        shift: RatVec::from_ints(&[1, 0, 0]),
+    };
+    let boundary = PolyExpr::Boundary(Box::new(dilated(cube(3, 0))));
+    let t = Expr::unary(UnaryOp::IntToFloat, Expr::param("t"));
+    for (poly, k, volume, power) in [
+        (perm3(), 2, area, 0),
+        (empty, -1, 0.0, 0),
+        (shifted, 2, area, 2),
+        (boundary, 2, 6.0, 2),
+    ] {
+        assert_dim(poly.clone(), k);
+        assert_scaled(&measure(3, poly), volume, &t, power);
+    }
+    assert_dim(PolyExpr::Universe(SpaceId(0)), 3);
+    let zero = PolyExpr::Scale {
+        poly: Box::new(dilated(perm3())),
+        factor: Rat::zero(),
+    };
+    assert_dim(zero.clone(), 0);
+    assert_eq!(measure(3, zero), Expr::float(1.0));
+    let param = PolyExpr::ParamBox {
+        space: SpaceId(0),
+        bounds: vec![(ParamAff::constant(0), ParamAff::var("t")); 3],
+        half_open: false,
+    };
+    for (ty, kind) in [
+        (Ty::Int, ExprKind::PolyDim(param.clone())),
+        (Ty::Float, ExprKind::HausdorffVol(param)),
+    ] {
+        let err = check(&geometry_program(3, ty, kind)).unwrap_err();
+        assert!(err[0].to_string().contains("only supports Stage-0"));
+    }
+}
+
+#[test]
+fn similarity_substitutes_affine_arguments_and_checks_guards() {
+    let mut p = geometry_program(3, Ty::Float, ExprKind::HausdorffVol(dilated(perm3())));
+    p.functions[0].param_constraints.clear();
+    assert!(check(&p).unwrap_err()[0].to_string().contains("positive"));
+    let id = p.add_poly_constrained(
+        "scaled",
+        SpaceId(0),
+        vec![ParamDecl::new("u")],
+        vec![ParamConstraint::ge("u", 1)],
+        PolyExpr::DilateParam {
+            poly: Box::new(perm3()),
+            param: "u".into(),
+        },
+    );
+    p.functions[0]
+        .param_constraints
+        .push(ParamConstraint::ge("t", 1));
+    p.functions[0].body = Expr::new(ExprKind::HausdorffVol(PolyExpr::Ref {
+        id,
+        param_args: vec![ParamAff::new(vec![("t".into(), 2)], 1)],
+    }));
+    let arg = Expr::binary(
+        BinaryOp::Add,
+        Expr::binary(BinaryOp::Mul, Expr::int(2), Expr::param("t")),
+        Expr::int(1),
+    );
+    assert_scaled(
+        &check(&p).unwrap().elaborated.functions[0].body,
+        3.0 * 3.0_f64.sqrt(),
+        &Expr::unary(UnaryOp::IntToFloat, arg),
+        2,
+    );
+}
+
+fn hfourier(poly: PolyExpr, arg: Expr) -> ExprKind {
+    ExprKind::HausdorffFourierEval {
+        poly,
+        arg: Box::new(arg),
+        inverse: false,
+    }
+}
+
+#[test]
+fn intrinsic_fourier_requires_static_geometry() {
+    let arg = Expr::new(ExprKind::VecLit {
+        space: SpaceId(0),
+        elements: vec![Expr::float(0.0); 3],
+    });
+    let out = check(&geometry_program(
+        3,
+        Ty::Complex,
+        hfourier(perm3(), arg.clone()),
+    ))
+    .unwrap();
+    assert_eq!(out.fourier_kernels, 1);
+    assert_eq!(out.compiled_fourier[0].intrinsic_dim(), 2);
+    assert!((out.compiled_fourier[0].volume() - 3.0 * 3.0_f64.sqrt()).abs() < 1e-10);
+    let err = check(&geometry_program(
+        3,
+        Ty::Complex,
+        hfourier(dilated(perm3()), arg),
+    ))
+    .unwrap_err();
+    assert!(err[0].to_string().contains("hausdorff_fourier requires a non-parametric (Stage-0) polytope, found Stage-1 parameter `t`"));
+}
+
+#[test]
+fn pyramid_unrolls_numeric_and_vector_facet_bodies() {
+    let pyramid = PolyExpr::Vertices {
+        space: SpaceId(0),
+        vertices: [[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [1, 1, 1]]
+            .iter()
+            .map(|v| RatVec::from_ints(v))
+            .collect(),
+    };
+    let facet_poly = PolyId(99);
+    let facet = PolyExpr::Ref {
+        id: facet_poly,
+        param_args: vec![],
+    };
+    let kernel = Expr::new(hfourier(facet, Expr::var("n")));
+    let vector = Expr::new(ExprKind::Let {
+        name: "z".into(),
+        ty: Some(Ty::Complex),
+        value: Box::new(kernel.clone()),
+        body: Box::new(Expr::var("n")),
+    });
+    for (ty, body, add) in [
+        (Ty::Complex, kernel, BinaryOp::Add),
+        (
+            Ty::VecR {
+                space: SpaceId(0),
+                dim: 3,
+            },
+            vector,
+            BinaryOp::VecAdd,
+        ),
+    ] {
+        let sum = ExprKind::FacetSum {
+            poly: pyramid.clone(),
+            facet_poly,
+            normal_var: "n".into(),
+            body: Box::new(body),
+        };
+        let out = check(&geometry_program(3, ty, sum)).unwrap();
+        assert_eq!(out.compiled_fourier.len(), 5);
+        assert_eq!(out.fourier_kernels, 5);
+        assert!(out.compiled_fourier.iter().all(|k| k.intrinsic_dim() == 2));
+        let mut e = &out.elaborated.functions[0].body;
+        for _ in 1..5 {
+            let ExprKind::Binary(op, lhs, rhs) = &e.kind else {
+                panic!()
+            };
+            assert_eq!(*op, add);
+            assert!(matches!(rhs.kind, ExprKind::Let { .. }));
+            e = lhs;
+        }
+        assert!(matches!(e.kind, ExprKind::Let { .. }));
+        assert_eq!(check(&out.elaborated).unwrap().elaborated, out.elaborated);
+    }
+}

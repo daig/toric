@@ -414,6 +414,70 @@ impl Checker<'_, '_> {
         }
         result
     }
+    fn static_poly_for(&self, op: &str, expr: &PolyExpr) -> Result<poly_geom::NncPoly> {
+        self.r.constant_poly(expr).map_err(|err| {
+            if let K::UnknownIdentifier(name) = &err.kind && self.r.names.contains(name) {
+                return invalid(format!("{op} requires a non-parametric (Stage-0) polytope, found Stage-1 parameter `{name}`"));
+            }
+            err
+        })
+    }
+
+    fn facet_sum(
+        &mut self,
+        poly: &PolyExpr,
+        facet_poly: poly_ir::PolyId,
+        normal_var: &str,
+        body: &Expr,
+        span: Span,
+    ) -> Result<(Expr, Ty)> {
+        let p = self.static_poly_for("facet_sum", poly)?;
+        let facets = p.oriented_facets()?;
+        let space = SpaceId(
+            self.r
+                .program
+                .spaces
+                .iter()
+                .position(|s| &s.space == p.space())
+                .ok_or_else(|| invalid("unknown ambient space"))?,
+        );
+        let vec_ty = Ty::VecR {
+            space,
+            dim: p.dim(),
+        };
+        let mut sum = None;
+        for (facet, normal) in facets {
+            let replacement = crate::geometry::facet_expr(&facet, space)?;
+            let elements = normal
+                .into_iter()
+                .map(|v| Expr::with_span(ExprKind::FloatLit(v), span))
+                .collect();
+            let mut arm = Expr::with_span(
+                ExprKind::Let {
+                    name: normal_var.to_owned(),
+                    ty: Some(vec_ty.clone()),
+                    value: Box::new(Expr::with_span(ExprKind::VecLit { space, elements }, span)),
+                    body: Box::new(body.substitute_poly_ref(facet_poly, &replacement)),
+                },
+                span,
+            );
+            let ty = self.expr(&mut arm)?;
+            let add = if matches!(ty, Ty::VecR { .. }) {
+                BinaryOp::VecAdd
+            } else if numeric(&ty) {
+                BinaryOp::Add
+            } else {
+                return Err(invalid("facet_sum requires a numeric or vector body"));
+            };
+            if let Some((lhs, expected)) = sum {
+                self.equal(&expected, &ty)?;
+                arm = Expr::with_span(ExprKind::Binary(add, Box::new(lhs), Box::new(arm)), span);
+            }
+            sum = Some((arm, ty));
+        }
+        sum.ok_or_else(|| invalid("facet_sum requires at least one facet"))
+    }
+
     fn prove_packing(&self, expression: &PolyExpr, lattice: &poly_geom::Lattice) -> Result<()> {
         match self.static_poly(expression) {
             Ok(poly) => return packed(&poly, lattice),
@@ -752,6 +816,8 @@ impl Checker<'_, '_> {
     }
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
     fn infer(&mut self, e: &mut Expr) -> Result<Ty> {
+        let span = e.span;
+        let hausdorff = matches!(e.kind, ExprKind::HausdorffFourierEval { .. });
         let closed = matches!(e.kind, ExprKind::ClosedSum { .. });
         Ok(match &mut e.kind {
             ExprKind::IntLit(_) => Ty::Int,
@@ -1123,13 +1189,61 @@ impl Checker<'_, '_> {
                 self.r.lattice(*l)?;
                 Ty::Float
             }
-            ExprKind::FourierEval { poly, arg, .. } => {
-                let p = self.static_poly(poly)?;
+            ExprKind::PolyDim(poly) => {
+                let (base, _) = self.r.similarity("dim", poly)?;
+                *e = Expr::with_span(ExprKind::IntLit(base.intrinsic_dim()? as i64), span);
+                Ty::Int
+            }
+            ExprKind::HausdorffVol(poly) => {
+                let (base, factors) = self.r.similarity("hausdorff_vol", poly)?;
+                if !base.is_bounded()? {
+                    return Err(poly_geom::GeomError::UnboundedPolytope.into());
+                }
+                let k = base.intrinsic_dim()?;
+                let volume = base.hausdorff_volume()?;
+                let mut out = Expr::with_span(ExprKind::FloatLit(volume), span);
+                if k >= 0 && volume != 0.0 {
+                    for factor in factors {
+                        for _ in 0..k {
+                            out = Expr::with_span(
+                                ExprKind::Binary(
+                                    BinaryOp::Mul,
+                                    Box::new(out),
+                                    Box::new(factor.clone()),
+                                ),
+                                span,
+                            );
+                        }
+                    }
+                }
+                *e = out;
+                Ty::Float
+            }
+            ExprKind::FacetSum {
+                poly,
+                facet_poly,
+                normal_var,
+                body,
+            } => {
+                let (sum, ty) = self.facet_sum(poly, *facet_poly, normal_var, body, span)?;
+                *e = sum;
+                ty
+            }
+            ExprKind::FourierEval { poly, arg, .. }
+            | ExprKind::HausdorffFourierEval { poly, arg, .. } => {
+                let op = if hausdorff {
+                    "hausdorff_fourier"
+                } else {
+                    "fourier"
+                };
+                let p = self.static_poly_for(op, poly)?;
                 let t = self.expr(arg)?;
                 self.vector(&t, p.space())?;
-                self.out
-                    .compiled_fourier
-                    .push(poly_geom::PolyFourier::compile(&p)?);
+                self.out.compiled_fourier.push(if hausdorff {
+                    poly_geom::PolyFourier::compile_hausdorff(&p)?
+                } else {
+                    poly_geom::PolyFourier::compile(&p)?
+                });
                 self.out.fourier_kernels += 1;
                 Ty::Complex
             }
