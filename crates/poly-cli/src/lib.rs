@@ -154,6 +154,18 @@ fn format_value(value: &Value) -> String {
         Value::Bool(v) => v.to_string(),
         Value::VecR { coords, .. } => format!("{coords:?}"),
         Value::Index { lattice_coords, .. } => format!("{lattice_coords:?}"),
+        Value::Coset { coords, .. } => format!("Coset({coords:?})"),
+        Value::CosetTable { entries, .. } => {
+            let mut preview = entries.iter().take(8).map(format_value).collect::<Vec<_>>();
+            if entries.len() > 8 {
+                preview.push(format!("… {} more", entries.len() - 8));
+            }
+            format!(
+                "CosetTable ({} entries) [{}]",
+                entries.len(),
+                preview.join(", ")
+            )
+        }
         Value::Table(table) => format_table(table),
         Value::Bandlimited(field) => format!(
             "Bandlimited (lattice {}) {}",
