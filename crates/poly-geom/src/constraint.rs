@@ -114,3 +114,35 @@ impl ParamHalfSpace {
         Ok(())
     }
 }
+
+/// Quasi-affine expression over ambient lattice coordinates `x_0..x_{d-1}` and integer parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PresburgerExpr {
+    Const(Rat),
+    Coord(usize),
+    Param(String),
+    Neg(Box<Self>),
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+    Scale(Rat, Box<Self>),
+    /// Euclidean integer division `div_euclid(lhs, divisor)` (`divisor != 0`).
+    Div(Box<Self>, i64),
+    /// Euclidean integer remainder `rem_euclid(lhs, modulus)` (`modulus != 0`).
+    Mod(Box<Self>, i64),
+}
+
+/// Presburger predicate over ambient lattice coordinates and integer parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PresburgerPred {
+    True,
+    False,
+    Compare {
+        lhs: PresburgerExpr,
+        rel: ConstraintRel,
+        rhs: PresburgerExpr,
+    },
+    NotEqual(PresburgerExpr, PresburgerExpr),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Not(Box<Self>),
+}

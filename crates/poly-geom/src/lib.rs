@@ -18,7 +18,7 @@ pub use barvinok::{
     ehrhart_lex_rank,
 };
 pub use complex::Complex;
-pub use constraint::{ConstraintRel, HalfSpace, ParamHalfSpace};
+pub use constraint::{ConstraintRel, HalfSpace, ParamHalfSpace, PresburgerExpr, PresburgerPred};
 pub use dom::{CoverageError, Dom};
 pub use error::{GeomError, GeomResult};
 pub use fourier::{BrionVertexCone, FaceNode, FacePoset, FourierSimplex, PolyFourier};
