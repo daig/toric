@@ -329,3 +329,166 @@ fn scalar_forms_and_local_bindings() {
     let phase = complex(&eval_function(&ctx, &p, "phasor", &[], &[Value::Float(0.3)]).unwrap());
     assert!((phase - Complex::exp_i(0.3)).norm() < 1e-12);
 }
+
+#[test]
+fn component_and_ambient_indices() {
+    checked(
+        r"
+        lattice L2 = Lattice::from_cols([[1,1],[1,4]]);
+        dom D = { [x,y]: R^2 | -4 <= x <= 4 and -4 <= y <= 4 } @ L2;
+        dom Next = D + [1,1];
+        fn copy(tbl: D => Int) -> D => Int { for [i,j] in D => tbl[i,j] }
+        fn fields(tbl: D => Int) -> D => Int { for n in D => tbl[n.0,n[1]] }
+        fn prev(tbl: D => Int) -> Next => Int { for [i,j] in Next => tbl[i-1,j] }
+        fn ambient(tbl: D => Int) -> Next => Int { for p in Next => tbl[p - [1,1]] }
+        fn constant(tbl: D => Int) -> Int { tbl[[1,4]] }
+        fn param[t: Int | t == 1](tbl: D => Int) -> Int { tbl[t,0] }
+
+        lattice Fine = (Z^1).scale(1/2);
+        dom Line = { [x]: R^1 | -3 <= x <= -1 } @ Fine;
+        dom Shift = Line + [1/2];
+        fn fine(tbl: Line => Int) -> Line => Int { for [i] in Line => tbl[i] }
+        fn back(tbl: Line => Int) -> Shift => Int { for [i] in Shift => tbl[i-1] }
+        fn field(tbl: Line => Int) -> Line => Int { for p in Line => tbl[p.0] }
+        fn point(tbl: Line => Int) -> Line => Int { for p in Line => tbl[p] }
+        fn left(tbl: Line => Int) -> Int { tbl[-3] }
+    ",
+    );
+}
+
+#[test]
+fn congruence_uses_base_lattice() {
+    let p = checked("lattice TwoZ = (Z^1).scale(2); lattice Sub = { [x] in TwoZ | x % 3 == 0 };");
+    assert_eq!(
+        p.lattices.last().unwrap().lattice.basis().det().unwrap(),
+        poly_geom::Rat::from(6)
+    );
+}
+
+#[test]
+fn declaration_and_assertion_constraints() {
+    for binder in ["!", "[t: Int | t >= 1]!", "![t: Int | t >= 1]"] {
+        let p = checked(&format!(
+            r"
+            poly P = {{ [x,y]: R^2 | x >= 0 and y >= 0 and x+y <= 1 }};
+            poly Scaled[t: Int | t >= 1] = t * P;
+            dom Tri[t: Int | t >= 1] = (t * P) @ Z^2;
+            dom OpenTri[t: Int | t >= 1] = interior(t * P) @ Z^2;
+            static_assert{binder}(subset(OpenTri[t], Tri[t]));
+        "
+        ));
+        assert_eq!(p.functions, [] as [poly_ir::FuncDef; 0]);
+        assert_eq!(p.total_static_asserts(), 1);
+        assert_eq!(
+            p.param_static_asserts[0].param_constraints.len(),
+            usize::from(binder != "!")
+        );
+        assert_eq!(p.polys[1].param_constraints.len(), 1);
+        assert_eq!(p.doms[0].param_constraints.len(), 1);
+    }
+    for src in [
+        "space S[t: Int] = Space<1>::euclidean();",
+        "lattice L[t: Int] = Z^1;",
+    ] {
+        assert!(
+            parse_program(src).unwrap_err()[0]
+                .message
+                .contains("cannot take parameters")
+        );
+    }
+}
+
+#[test]
+fn nested_expressions_and_numeric_types() {
+    let p = checked(
+        r"
+        dom D = { [x]: R^1 | 0 <= x <= 2 } @ Z^1;
+        fn add() -> Complex { 1.0 + 2.0i }
+        fn pair() -> Complex { complex(1.0, 2.0) }
+        fn real() -> Complex { complex(1) }
+        fn exponential() -> Complex { exp(1.0 + 2.0i) }
+        fn negate(v: R^2) -> R^2 { -v }
+        fn scalar() -> Float { let x = { let y = 1; y }; x + 2.0 }
+        fn table() -> Int { let t = { let a = for i in D => 7; a }; t[0] }
+        fn branch() -> Int { 1 + (if true { 2 } else { 3 }) }
+        fn total() -> Float { 0.5 * (sum n in D => { let v = 2.0; v }) }
+        fn arm() -> Int { 1 + (match n in D { | D => { let x = 3; x }, })[0] }
+        fn block() -> Int { { let x: Int = 2; x } + 3 }
+        fn vector() -> R^2 { { [1,2] } }
+    ",
+    );
+    let ctx = isl::Context::new();
+    assert!(matches!(
+        p.function("exponential").unwrap().body.kind,
+        poly_ir::ExprKind::Unary(poly_ir::UnaryOp::Exp, _)
+    ));
+    let run = |name| eval_function(&ctx, &p, name, &[], &[]).unwrap();
+    assert_eq!(run("pair"), Value::Complex(Complex::new(1., 2.)));
+    assert_eq!(run("scalar"), Value::Float(3.));
+    assert_eq!(run("table"), Value::Int(7));
+    assert_eq!(run("branch"), Value::Int(3));
+    assert_eq!(run("total"), Value::Float(3.));
+    assert_eq!(run("arm"), Value::Int(4));
+    assert_eq!(run("block"), Value::Int(5));
+}
+
+#[test]
+fn translations_and_window_operators() {
+    checked(
+        r"
+        lattice Fine = (Z^2).scale(1/2);
+        poly Hex = voronoi(Z^2);
+        poly W1 = { [x,y]: R^2 | -2 <= x <= 2 and -2 <= y <= 2 };
+        poly W2 = W1 - [1,2];
+        dom D = W1 @ Fine;
+        dom E = D - [1,2];
+        static_assert!(subset(E, W2 @ Fine));
+        fn product(a: Bandlimited<Hex,Z^2,W1>, b: Bandlimited<Hex,Z^2,W2>)
+            -> Bandlimited<Hex + Hex, Fine, W1 & W2> { a.mul_onto(b,Fine) }
+        fn pass(a: Bandlimited<Hex | Hex,Fine,W1 \ W2>) -> Bandlimited<Hex | Hex,Fine,W1 \ W2> { a }
+    ",
+    );
+}
+
+#[test]
+fn rational_witnesses() {
+    use poly_geom::{CoverageError, OverlapWitness, Rat, RatVec, TilingFailure};
+    let point = RatVec::new(vec![Rat::new(1, 2); 2]);
+    for kind in [
+        TypeErrorKind::TilingFailed {
+            failure: TilingFailure::WrongMultiplicity {
+                point: point.clone(),
+                expected: 1,
+                actual: 2,
+            },
+        },
+        TypeErrorKind::TilingFailed {
+            failure: TilingFailure::Overlap(OverlapWitness {
+                shift: point.clone(),
+                overlap_point: point.clone(),
+            }),
+        },
+        TypeErrorKind::PartitionInvalid {
+            coverage: Some(CoverageError::Uncovered {
+                point: point.clone(),
+            }),
+            message: "invalid partition".into(),
+        },
+        TypeErrorKind::PartitionInvalid {
+            coverage: Some(CoverageError::Overlap {
+                first_piece: 0,
+                second_piece: 1,
+                point,
+            }),
+            message: "invalid partition".into(),
+        },
+    ] {
+        let err = poly_typeck::TypeError {
+            span: poly_ir::Span::new(0, 1),
+            kind,
+        };
+        let rendered = render_type_error("x", "test.poly", &err);
+        assert!(rendered.contains("[1/2, 1/2]"), "{rendered}");
+        assert!(!rendered.contains("RatVec") && !rendered.contains("Some("));
+    }
+}

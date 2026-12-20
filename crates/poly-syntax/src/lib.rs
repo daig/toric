@@ -68,32 +68,80 @@ pub fn render_syntax_error(source: &str, filename: &str, err: &SyntaxError) -> S
 }
 
 pub fn render_type_error(source: &str, filename: &str, err: &poly_typeck::TypeError) -> String {
+    use poly_geom::{CoverageError, TilingFailure};
     use poly_typeck::TypeErrorKind;
+    fn coordinates<T: fmt::Display>(values: &[T]) -> String {
+        format!(
+            "[{}]",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+    let point_text = |point: &poly_geom::RatVec| coordinates(point.as_slice());
     let message = match &err.kind {
-        TypeErrorKind::PackingFailed { witness } => {
-            let format_point = |point: &poly_geom::RatVec| {
-                format!(
-                    "[{}]",
-                    point
-                        .as_slice()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
+        TypeErrorKind::PackingFailed { witness }
+        | TypeErrorKind::TilingFailed {
+            failure: TilingFailure::Overlap(witness),
+        } => {
+            let check = if matches!(err.kind, TypeErrorKind::PackingFailed { .. }) {
+                "packing"
+            } else {
+                "tiling"
             };
             format!(
-                "packing failed\n  witness lattice shift: {}\n  witness overlap point: {}",
-                format_point(&witness.shift),
-                format_point(&witness.overlap_point)
+                "{check} failed\n  witness lattice shift: {}\n  witness overlap point: {}",
+                point_text(&witness.shift),
+                point_text(&witness.overlap_point)
             )
+        }
+        TypeErrorKind::TilingFailed {
+            failure: failure @ TilingFailure::VolumeMismatch { .. },
+        } => format!("tiling failed: {failure}"),
+        TypeErrorKind::TilingFailed {
+            failure:
+                TilingFailure::WrongMultiplicity {
+                    point,
+                    expected,
+                    actual,
+                },
+        } => format!(
+            "tiling failed: multiplicity {actual} at {}, expected {expected}",
+            point_text(point)
+        ),
+        TypeErrorKind::PartitionInvalid { coverage, message } => {
+            let detail = match coverage {
+                Some(CoverageError::Uncovered { point }) => {
+                    format!("uncovered point {}", point_text(point))
+                }
+                Some(CoverageError::OutOfDomain { piece_index, point }) => format!(
+                    "piece {piece_index} contains out-of-domain point {}",
+                    point_text(point)
+                ),
+                Some(CoverageError::Overlap {
+                    first_piece,
+                    second_piece,
+                    point,
+                }) => format!(
+                    "pieces {first_piece} and {second_piece} overlap at {}",
+                    point_text(point)
+                ),
+                None => String::new(),
+            };
+            if detail.is_empty() {
+                message.clone()
+            } else {
+                format!("{message}\n  {detail}")
+            }
         }
         TypeErrorKind::IndexOutOfBounds {
             witness_coords,
             message,
         } => {
             if let Some(coords) = witness_coords {
-                format!("{message}\n  witness coordinates: {coords:?}")
+                format!("{message}\n  witness coordinates: {}", coordinates(coords))
             } else {
                 message.clone()
             }

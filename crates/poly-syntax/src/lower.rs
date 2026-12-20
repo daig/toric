@@ -5,8 +5,8 @@ use poly_geom::{
 };
 use poly_ir::{
     ArgDecl, BinaryOp, DomDef, DomExpr, DomId, Expr, ExprKind, FuncDef, GeoPredicate, IndexExpr,
-    LatticeDef, LatticeId, LayoutHint, ParamAff, ParamConstraint, ParamDecl, PolyDef, PolyExpr,
-    PolyId, Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
+    LatticeDef, LatticeId, LayoutHint, ParamAff, ParamConstraint, ParamDecl, ParamStaticAssert,
+    PolyDef, PolyExpr, PolyId, Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
 };
 use std::collections::BTreeMap;
 
@@ -299,7 +299,7 @@ impl Lower {
             let src = format!("{{ [{}] : {} }}", names.join(", "), constraint_text(pred)?);
             let set =
                 isl::BasicSet::read_from_str(&ctx, &src).map_err(|e| n.error(e.to_string()))?;
-            return Lattice::from_congruence_set(lattice.space().clone(), &set).map_err(geom);
+            return lattice.sublattice_from_congruence_set(&set).map_err(geom);
         }
         Err(n.error("expected lattice"))
     }
@@ -460,12 +460,16 @@ impl Lower {
                 }
                 let (s, p) = self.poly(a)?;
                 let p = Box::new(p);
-                if op == "+" && matches!(b.kind, Kind::List(_)) {
+                if matches!(op.as_str(), "+" | "-") && matches!(b.kind, Kind::List(_)) {
                     return Ok((
                         s,
                         PolyExpr::Translate {
                             poly: p,
-                            shift: vector(b)?,
+                            shift: if op == "-" {
+                                vector(b)?.neg()
+                            } else {
+                                vector(b)?
+                            },
                         },
                     ));
                 }
@@ -507,12 +511,16 @@ impl Lower {
             }
             let (l, d) = self.dom(a)?;
             let d = Box::new(d);
-            if op == "+" {
+            if matches!(op.as_str(), "+" | "-") {
                 return Ok((
                     l,
                     DomExpr::Translate {
                         dom: d,
-                        shift: vector(b)?,
+                        shift: if op == "-" {
+                            vector(b)?.neg()
+                        } else {
+                            vector(b)?
+                        },
                     },
                 ));
             }
@@ -647,32 +655,31 @@ impl Lower {
         Ok(())
     }
     fn static_assertion(&mut self, start: usize) -> Result<()> {
-        self.params.clear();
-        self.parser.expect("!")?;
+        let bang_first = self.parser.eat("!");
+        let constraints = self.parameters()?;
+        if !bang_first {
+            self.parser.expect("!")?;
+        }
         self.parser.expect("(")?;
         let n = self.parser.expr(0)?;
         self.parser.expect(")")?;
         self.parser.expect(";")?;
-        let mut names = BTreeMap::new();
-        self.assertion_params(&n, &mut names)?;
-        self.params = names
-            .into_iter()
-            .map(|(name, span)| ParamDecl { name, span })
-            .collect();
+        if self.params.is_empty() {
+            let mut names = BTreeMap::new();
+            self.assertion_params(&n, &mut names)?;
+            self.params = names
+                .into_iter()
+                .map(|(name, span)| ParamDecl { name, span })
+                .collect();
+        }
         let pred = self.predicate(&n)?;
         if self.params.is_empty() {
             self.program.add_static_assert(pred);
         } else {
-            // Core static assertions have no parameter binder. A function
-            // obligation expresses the same universally quantified proof.
-            self.program.add_function(FuncDef {
-                name: format!("__poly_static_assert_{start}"),
+            self.program.add_param_static_assert(ParamStaticAssert {
                 params: self.params.clone(),
-                param_constraints: Vec::new(),
-                geo_obligations: vec![pred],
-                args: Vec::new(),
-                ret_ty: Ty::Bool,
-                body: Expr::with_span(ExprKind::BoolLit(true), n.span),
+                param_constraints: constraints,
+                predicate: pred,
                 span: self.parser.since(start),
             });
         }
@@ -686,6 +693,14 @@ impl Lower {
         }
         let name = self.parser.name()?;
         let constraints = self.parameters()?;
+        if matches!(kind.as_str(), "space" | "lattice")
+            && (!self.params.is_empty() || !constraints.is_empty())
+        {
+            return Err(SyntaxError {
+                span: self.parser.since(start),
+                message: "space and lattice declarations cannot take parameters".into(),
+            });
+        }
         if kind == "fn" {
             return self.function(name, constraints, start);
         }
@@ -741,6 +756,7 @@ impl Lower {
                     name,
                     space,
                     params: self.params.clone(),
+                    param_constraints: constraints,
                     expr,
                     span,
                 });
@@ -751,6 +767,7 @@ impl Lower {
                     name,
                     lattice,
                     params: self.params.clone(),
+                    param_constraints: constraints,
                     expr,
                     span,
                 });
@@ -817,11 +834,11 @@ impl Lower {
             "Bandlimited" => {
                 self.parser.take()?;
                 self.parser.expect("<")?;
-                let p = self.parser.expr(6)?;
+                let p = self.parser.type_arg()?;
                 self.parser.expect(",")?;
-                let l = self.parser.expr(6)?;
+                let l = self.parser.type_arg()?;
                 self.parser.expect(",")?;
-                let w = self.parser.expr(6)?;
+                let w = self.parser.type_arg()?;
                 self.parser.expect(">")?;
                 return Ok(Ty::Bandlimited {
                     poly: self.poly(&p)?.1,
@@ -973,7 +990,10 @@ impl Lower {
             self.parser.expect("=")?;
             let (match_layout, match_schedule) = self.attributes()?;
             self.parser.expect("match")?;
-            let (var, match_dom, arms) = self.match_arms(Some(elem))?;
+            let (var, names, domain) = self.parser.pattern()?;
+            let match_dom = self.pattern_dom(&names, &domain)?;
+            self.parser.expect("{")?;
+            let arms = self.match_arms(&var, &names, &match_dom, Some(elem))?;
             self.locals.remove(&name);
             if let Some(t) = outer {
                 self.locals.insert(name.clone(), t);
@@ -1037,25 +1057,12 @@ impl Lower {
             self.parser.since(start),
         ))
     }
-    fn pattern(&mut self) -> Result<(String, Vec<String>, LatticeId, DomExpr)> {
-        let destructure = self.parser.peek() == "[";
-        let names = if destructure {
-            self.parser.names()?
-        } else {
-            vec![self.parser.name()?]
-        };
-        self.parser.expect("in")?;
-        let n = self.parser.expr(0)?;
-        let (l, dom) = self.dom(&n)?;
-        let var = if destructure {
-            format!("__idx_{}", n.span.start)
-        } else {
-            names[0].clone()
-        };
-        if destructure && names.len() != self.program.lattice(l).lattice.dim() {
+    fn pattern_dom(&mut self, names: &[String], n: &Node) -> Result<DomExpr> {
+        let (l, dom) = self.dom(n)?;
+        if !names.is_empty() && names.len() != self.program.lattice(l).lattice.dim() {
             return Err(n.error("pattern dimension mismatch"));
         }
-        Ok((var, if destructure { names } else { Vec::new() }, l, dom))
+        Ok(dom)
     }
     fn bind(&mut self, var: &str, names: &[String], dom: &DomExpr) {
         self.locals.insert(var.into(), Ty::Index(dom.clone()));
@@ -1066,15 +1073,15 @@ impl Lower {
             }
         }
     }
-    #[allow(clippy::type_complexity)]
     fn match_arms(
         &mut self,
+        var: &str,
+        names: &[String],
+        dom: &DomExpr,
         expected: Option<&Ty>,
-    ) -> Result<(String, DomExpr, Vec<(DomExpr, Expr)>)> {
-        let (var, names, _, dom) = self.pattern()?;
+    ) -> Result<Vec<(DomExpr, Expr)>> {
         let saved = (self.locals.clone(), self.coords.clone());
-        self.bind(&var, &names, &dom);
-        self.parser.expect("{")?;
+        self.bind(var, names, dom);
         let mut arms = Vec::new();
         while !self.parser.eat("}") {
             self.parser.expect("|")?;
@@ -1089,7 +1096,7 @@ impl Lower {
             }
         }
         (self.locals, self.coords) = saved;
-        Ok((var, dom, arms))
+        Ok(arms)
     }
     fn value(&mut self, expected: Option<&Ty>) -> Result<Expr> {
         let (layout, _) = self.attributes()?;
@@ -1104,7 +1111,8 @@ impl Lower {
         let kind = match self.parser.peek() {
             "for" | "sum" | "closed_sum" => {
                 let op = self.parser.take()?;
-                let (var, names, _, dom) = self.pattern()?;
+                let (var, names, domain) = self.parser.pattern()?;
+                let dom = self.pattern_dom(&names, &domain)?;
                 self.parser.expect("=>")?;
                 let saved = (self.locals.clone(), self.coords.clone());
                 self.bind(&var, &names, &dom);
@@ -1121,45 +1129,19 @@ impl Lower {
                     _ => ExprKind::ClosedSum { var, dom, body },
                 }
             }
-            "match" => {
-                self.parser.take()?;
-                let (var, dom, arms) = self.match_arms(elem)?;
-                ExprKind::TableMatch {
-                    var,
-                    dom,
-                    arms,
-                    layout,
-                }
-            }
-            "if" => {
-                self.parser.take()?;
-                let n = self.parser.expr(0)?;
-                let cond = Box::new(self.runtime(&n, Some(&Ty::Bool))?);
-                self.parser.expect("{")?;
-                let then_br = Box::new(self.block(expected)?);
-                self.parser.expect("}")?;
-                self.parser.expect("else")?;
-                self.parser.expect("{")?;
-                let else_br = Box::new(self.block(expected)?);
-                self.parser.expect("}")?;
-                ExprKind::If {
-                    cond,
-                    then_br,
-                    else_br,
-                }
-            }
-            "{" => {
-                self.parser.take()?;
-                let e = self.block(expected)?;
-                self.parser.expect("}")?;
-                return Ok(e);
-            }
             _ => {
                 let n = self.parser.expr(0)?;
-                return self.runtime(&n, expected);
+                return self.runtime_with_layout(&n, expected, layout);
             }
         };
         Ok(Expr::with_span(kind, self.parser.since(start)))
+    }
+    fn nested_block(&mut self, pos: usize, expected: Option<&Ty>) -> Result<Expr> {
+        let saved = self.parser.seek(pos);
+        let body = self.block(expected)?;
+        self.parser.expect("}")?;
+        self.parser.seek(saved);
+        Ok(body)
     }
     fn dom_lattice(&self, d: &DomExpr) -> LatticeId {
         match d {
@@ -1174,8 +1156,34 @@ impl Lower {
         }
     }
     #[allow(clippy::too_many_lines)]
-    fn expr_ty(&self, e: &Expr) -> Option<Ty> {
+    fn expr_ty(&mut self, e: &Expr) -> Option<Ty> {
         match &e.kind {
+            ExprKind::Let {
+                name,
+                ty,
+                value,
+                body,
+            } => {
+                let ty = ty.clone().or_else(|| self.expr_ty(value))?;
+                let old = self.locals.insert(name.clone(), ty);
+                let result = self.expr_ty(body);
+                if let Some(old) = old {
+                    self.locals.insert(name.clone(), old);
+                } else {
+                    self.locals.remove(name);
+                }
+                result
+            }
+            ExprKind::RecTable {
+                dom,
+                elem_ty,
+                layout,
+                ..
+            } => Some(Ty::Table {
+                dom: (**dom).clone(),
+                elem: elem_ty.clone(),
+                layout: layout.clone(),
+            }),
             ExprKind::Var(n) => self.locals.get(n).cloned(),
             ExprKind::IntLit(_)
             | ExprKind::ParamRef(_)
@@ -1259,13 +1267,22 @@ impl Lower {
                 else {
                     return None;
                 };
-                let Ty::Bandlimited { poly: rhs, .. } = self.expr_ty(rhs)? else {
+                let Ty::Bandlimited {
+                    poly: rhs,
+                    window: other,
+                    ..
+                } = self.expr_ty(rhs)?
+                else {
                     return None;
                 };
                 Some(Ty::Bandlimited {
                     poly: PolyExpr::MinkowskiSum(Box::new(lhs), Box::new(rhs)),
                     lattice: *out_lattice,
-                    window,
+                    window: if window == other {
+                        window
+                    } else {
+                        PolyExpr::Intersect(Box::new(window), Box::new(other))
+                    },
                 })
             }
             ExprKind::TableFor {
@@ -1309,7 +1326,6 @@ impl Lower {
                 lattice: *lattice,
                 window: window.clone(),
             }),
-            _ => None,
         }
     }
     fn promote(&self, e: Expr) -> Expr {
@@ -1368,7 +1384,9 @@ impl Lower {
             span: node.span,
         })
     }
-    fn index(&self, args: &[Node], dim: usize, span: Span) -> Result<IndexExpr> {
+    fn index(&self, args: &[Node], target_lattice: &Lattice, span: Span) -> Result<IndexExpr> {
+        let dim = target_lattice.dim();
+        let mut component_mode = args.len() > 1;
         let mut index = IndexExpr::constant(RatVec::zeros(dim));
         index.span = span;
         let components = if let [arg] = args {
@@ -1426,7 +1444,7 @@ impl Lower {
                     if ambient {
                         m.set(row, axis, m.get(row, axis) + &coef);
                     } else {
-                        // IndexExpr uses ambient coordinates; scalar pattern variables use lattice coordinates.
+                        component_mode |= dim == 1;
                         for col in 0..lattice.dim() {
                             m.set(
                                 row,
@@ -1448,10 +1466,33 @@ impl Lower {
             .into_iter()
             .map(|(n, v)| (n, RatVec::new(v)))
             .collect();
+        // Component expressions produce target lattice coordinates. The IR stores ambient points.
+        if component_mode {
+            let basis = target_lattice.basis();
+            let error = |e: poly_geom::GeomError| SyntaxError {
+                span,
+                message: e.to_string(),
+            };
+            for (_, m) in &mut index.var_terms {
+                *m = basis.mul_mat(m).map_err(error)?;
+            }
+            for (_, v) in &mut index.param_terms {
+                *v = basis.mul_vec(v).map_err(error)?;
+            }
+            index.offset = basis.mul_vec(&index.offset).map_err(error)?;
+        }
         Ok(index)
     }
-    #[allow(clippy::too_many_lines)]
     fn runtime(&mut self, n: &Node, expected: Option<&Ty>) -> Result<Expr> {
+        self.runtime_with_layout(n, expected, LayoutHint::Affine)
+    }
+    #[allow(clippy::too_many_lines)]
+    fn runtime_with_layout(
+        &mut self,
+        n: &Node,
+        expected: Option<&Ty>,
+        layout: LayoutHint,
+    ) -> Result<Expr> {
         let kind = match &n.kind {
             Kind::Atom(s) => {
                 if let Some((var, axis)) = self.coords.get(s) {
@@ -1599,26 +1640,19 @@ impl Lower {
                     let Some(Ty::Table { dom, .. }) = self.expr_ty(&table) else {
                         return Err(n.error("expected table"));
                     };
-                    let dim = self.program.lattice(self.dom_lattice(&dom)).lattice.dim();
+                    let target_lattice = &self.program.lattice(self.dom_lattice(&dom)).lattice;
                     ExprKind::Index {
                         table: Box::new(table),
-                        index: self.index(args, dim, n.span)?,
+                        index: self.index(args, target_lattice, n.span)?,
                     }
                 }
             }
             Kind::Call(base, args) => return self.runtime_call(n, base, args),
-            Kind::Comprehension(op, names, destructure, domain, body) => {
-                let (lattice, dom) = self.dom(domain)?;
-                if *destructure && names.len() != self.program.lattice(lattice).lattice.dim() {
-                    return Err(n.error("pattern dimension mismatch"));
-                }
-                let var = if *destructure {
-                    format!("__idx_{}", n.span.start)
-                } else {
-                    names[0].clone()
-                };
+            Kind::Comprehension(op, var, names, domain, body) => {
+                let dom = self.pattern_dom(names, domain)?;
+                let var = var.clone();
                 let saved = (self.locals.clone(), self.coords.clone());
-                self.bind(&var, if *destructure { names } else { &[] }, &dom);
+                self.bind(&var, names, &dom);
                 let body = Box::new(self.runtime(
                     body,
                     match expected {
@@ -1632,10 +1666,32 @@ impl Lower {
                         var,
                         dom,
                         body,
-                        layout: LayoutHint::Affine,
+                        layout,
                     },
                     "sum" => ExprKind::Sum { var, dom, body },
                     _ => ExprKind::ClosedSum { var, dom, body },
+                }
+            }
+            Kind::Block(pos) => return self.nested_block(*pos, expected),
+            Kind::If(cond, yes, no) => ExprKind::If {
+                cond: Box::new(self.runtime(cond, Some(&Ty::Bool))?),
+                then_br: Box::new(self.nested_block(*yes, expected)?),
+                else_br: Box::new(self.nested_block(*no, expected)?),
+            },
+            Kind::Match(var, names, domain, pos) => {
+                let dom = self.pattern_dom(names, domain)?;
+                let elem = match expected {
+                    Some(Ty::Table { elem, .. }) => Some(elem.as_ref()),
+                    _ => None,
+                };
+                let saved = self.parser.seek(*pos);
+                let arms = self.match_arms(var, names, &dom, elem)?;
+                self.parser.seek(saved);
+                ExprKind::TableMatch {
+                    var: var.clone(),
+                    dom,
+                    arms,
+                    layout,
                 }
             }
             Kind::Set(..) => return Err(n.error("unexpected set in scalar expression")),
@@ -1742,11 +1798,11 @@ impl Lower {
                 let im = self.runtime(b, Some(&Ty::Float))?;
                 ExprKind::Binary(
                     BinaryOp::Add,
-                    Box::new(re),
+                    Box::new(Expr::unary(UnaryOp::FloatToComplex, re)),
                     Box::new(Expr::binary(
                         BinaryOp::Mul,
                         Expr::complex(Complex::new(0., 1.)),
-                        im,
+                        Expr::unary(UnaryOp::FloatToComplex, im),
                     )),
                 )
             }
@@ -1789,8 +1845,13 @@ impl Lower {
                     None
                 };
                 let a = if let Some(phase) = phase {
-                    op = UnaryOp::ExpI;
-                    self.runtime(&phase, Some(&Ty::Float))?
+                    let angle = self.runtime(&phase, Some(&Ty::Float))?;
+                    if self.expr_ty(&angle) == Some(Ty::Float) {
+                        op = UnaryOp::ExpI;
+                        angle
+                    } else {
+                        self.runtime(a, None)?
+                    }
                 } else {
                     self.runtime(
                         a,
@@ -1801,18 +1862,7 @@ impl Lower {
                         },
                     )?
                 };
-                if op == UnaryOp::Exp && self.expr_ty(&a) == Some(Ty::Complex) {
-                    ExprKind::Binary(
-                        BinaryOp::Mul,
-                        Box::new(Expr::unary(
-                            UnaryOp::Exp,
-                            Expr::unary(UnaryOp::Re, a.clone()),
-                        )),
-                        Box::new(Expr::unary(UnaryOp::ExpI, Expr::unary(UnaryOp::Im, a))),
-                    )
-                } else {
-                    ExprKind::Unary(op, Box::new(a))
-                }
+                ExprKind::Unary(op, Box::new(a))
             }
             (name, [arg]) if self.kernels.contains_key(name) => {
                 let (space, poly, inverse) = self.kernels[name].clone();

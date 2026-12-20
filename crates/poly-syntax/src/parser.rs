@@ -11,6 +11,9 @@ pub(crate) struct Node {
 #[derive(Clone, Debug)]
 pub(crate) enum Kind {
     Atom(String),
+    Block(usize),
+    If(Box<Node>, usize, usize),
+    Match(String, Vec<String>, Box<Node>, usize),
     Unary(String, Box<Node>),
     Binary(String, Box<Node>, Box<Node>),
     Call(Box<Node>, Vec<Node>),
@@ -19,7 +22,7 @@ pub(crate) enum Kind {
     List(Vec<Node>),
     Tuple(Vec<Node>),
     Set(Vec<String>, Box<Node>, Box<Node>),
-    Comprehension(String, Vec<String>, bool, Box<Node>, Box<Node>),
+    Comprehension(String, String, Vec<String>, Box<Node>, Box<Node>),
 }
 impl Node {
     pub fn error(&self, message: impl Into<String>) -> SyntaxError {
@@ -222,7 +225,50 @@ impl Parser {
         }
         Ok(v)
     }
+    // Block statements include type annotations and recursive tables. Keep their
+    // token position so Lower can parse them in the enclosing lexical scope.
+    fn braced_body(&mut self) -> Result<usize> {
+        self.expect("{")?;
+        let start = self.pos;
+        let mut depth = 1;
+        while depth > 0 {
+            match self.peek() {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                "" => return Err(self.error("expected closing brace")),
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        Ok(start)
+    }
+    pub fn seek(&mut self, pos: usize) -> usize {
+        std::mem::replace(&mut self.pos, pos)
+    }
+    fn starts_set(&mut self) -> bool {
+        let saved = self.pos;
+        let set = self.peek() == "[" && self.names().is_ok() && matches!(self.peek(), ":" | "in");
+        self.pos = saved;
+        set
+    }
+    pub fn pattern(&mut self) -> Result<(String, Vec<String>, Node)> {
+        let destructure = self.peek() == "[";
+        let names = if destructure { self.names()? } else { vec![] };
+        let var = if destructure {
+            format!("__idx_{}", self.span().start)
+        } else {
+            self.name()?
+        };
+        self.expect("in")?;
+        Ok((var, names, self.expr(0)?))
+    }
+    pub fn type_arg(&mut self) -> Result<Node> {
+        self.expression(0, true)
+    }
     pub fn expr(&mut self, min: u8) -> Result<Node> {
+        self.expression(min, false)
+    }
+    fn expression(&mut self, min: u8, type_arg: bool) -> Result<Node> {
         let start = self.span().start;
         let mut token = self.take()?;
         if token == "poly" && self.peek() == "{" {
@@ -230,28 +276,35 @@ impl Parser {
         }
         let kind = match token.as_str() {
             "for" | "sum" | "closed_sum" => {
-                let destructure = self.peek() == "[";
-                let names = if destructure {
-                    self.names()?
-                } else {
-                    vec![self.name()?]
-                };
-                self.expect("in")?;
-                let domain = self.expr(0)?;
+                let (var, names, domain) = self.pattern()?;
                 self.expect("=>")?;
                 let body = self.expr(0)?;
-                Kind::Comprehension(token, names, destructure, Box::new(domain), Box::new(body))
+                Kind::Comprehension(token, var, names, Box::new(domain), Box::new(body))
             }
             "-" => Kind::Unary(token, Box::new(self.expr(10)?)),
             "not" | "!" => Kind::Unary(token, Box::new(self.expr(3)?)),
             "(" => {
                 let mut v = self.list(")")?;
                 if v.len() == 1 {
-                    return self.postfix_and_binary(v.remove(0), min);
+                    return self.postfix_and_binary(v.remove(0), min, type_arg);
                 }
                 Kind::Tuple(v)
             }
             "[" => Kind::List(self.list("]")?),
+            "if" => {
+                let cond = self.expr(0)?;
+                let yes = self.braced_body()?;
+                self.expect("else")?;
+                Kind::If(Box::new(cond), yes, self.braced_body()?)
+            }
+            "match" => {
+                let (var, names, dom) = self.pattern()?;
+                Kind::Match(var, names, Box::new(dom), self.braced_body()?)
+            }
+            "{" if !self.starts_set() => {
+                self.pos -= 1;
+                Kind::Block(self.braced_body()?)
+            }
             "{" => {
                 let names = self.names()?;
                 if !self.eat(":") {
@@ -292,9 +345,9 @@ impl Parser {
             kind,
             span: self.since(start),
         };
-        self.postfix_and_binary(node, min)
+        self.postfix_and_binary(node, min, type_arg)
     }
-    fn postfix_and_binary(&mut self, mut node: Node, min: u8) -> Result<Node> {
+    fn postfix_and_binary(&mut self, mut node: Node, min: u8, type_arg: bool) -> Result<Node> {
         let start = node.span.start;
         loop {
             let kind = if self.eat("(") {
@@ -305,6 +358,7 @@ impl Parser {
                 Kind::Field(Box::new(node), self.take()?)
             } else {
                 let prec = match self.peek() {
+                    ">" if type_arg => break,
                     "or" => 1,
                     "and" => 2,
                     "|" => 3,
@@ -319,7 +373,11 @@ impl Parser {
                     break;
                 }
                 let op = self.take()?;
-                Kind::Binary(op, Box::new(node), Box::new(self.expr(prec + 1)?))
+                Kind::Binary(
+                    op,
+                    Box::new(node),
+                    Box::new(self.expression(prec + 1, type_arg)?),
+                )
             };
             node = Node {
                 span: self.since(start),
