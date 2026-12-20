@@ -9,7 +9,7 @@ use std::fmt;
 
 mod checker;
 mod geometry;
-pub use geometry::{resolve_dom_expr, resolve_poly_expr};
+pub use geometry::{build_param_context, resolve_dom_expr, resolve_poly_expr};
 
 #[derive(Clone, Copy, Debug)]
 pub struct TypeckOptions {
@@ -161,6 +161,8 @@ pub struct CheckedProgram {
     pub func_types: Vec<(String, Ty)>,
     pub rec_schedules: Vec<(String, isl::Schedule)>,
     pub closed_sums: Vec<AnalyticSumInfo>,
+    pub elaborated: Program,
+    pub compiled_fourier: Vec<poly_geom::PolyFourier>,
     pub fourier_kernels: usize,
 }
 /// Verify a program under a scoped isl operation quota.

@@ -1,6 +1,10 @@
 use crate::{Result, TypeErrorKind};
 use poly_geom::{AmbientSpace, ConstraintRel, Dom, Lattice, NncPoly, ParamHalfSpace, Rat, RatVec};
-use poly_ir::{DomExpr, LatticeId, ParamAff, PolyExpr, Program, SpaceId};
+use poly_ir::{
+    DomExpr, DomId, GeoPredicate, LatticeId, ParamAff, ParamConstraint, ParamDecl, PolyExpr,
+    PolyId, Program, SpaceId,
+};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -17,19 +21,77 @@ pub(crate) fn prefix(names: &[String]) -> String {
         format!("[{}] -> ", names.join(", "))
     }
 }
-pub(crate) fn affine_text(a: &ParamAff) -> String {
-    let mut s = a.constant.to_string();
-    for (name, c) in &a.terms {
-        write!(s, " + {c} * {name}").unwrap();
+/// Construct a parameter context with an explicit zero-dimensional set tuple.
+pub fn build_param_context(
+    ctx: &isl::Context,
+    names: &[String],
+    constraints: &[ParamConstraint],
+) -> Result<isl::Set> {
+    for (i, name) in names.iter().enumerate() {
+        if name.is_empty() || names[..i].contains(name) {
+            return Err(invalid("duplicate or empty parameter name"));
+        }
     }
-    s
+    param_context_with(ctx, names, constraints, |a| {
+        let mut expr = a.constant.to_string();
+        for (name, coefficient) in &a.terms {
+            if !names.contains(name) {
+                return Err(unknown(name));
+            }
+            write!(expr, " + {coefficient} * {name}").unwrap();
+        }
+        Ok(expr)
+    })
+}
+
+// Substituted coefficients are arbitrary precision, so render them without
+// narrowing them back to the i64 coefficients of ParamAff.
+fn param_context_with(
+    ctx: &isl::Context,
+    names: &[String],
+    constraints: &[ParamConstraint],
+    render: impl Fn(&ParamAff) -> Result<String>,
+) -> Result<isl::Set> {
+    let mut predicates = Vec::new();
+    for c in constraints {
+        let rel = match c.rel {
+            ConstraintRel::Ge => ">=",
+            ConstraintRel::Gt => ">",
+            ConstraintRel::Le => "<=",
+            ConstraintRel::Lt => "<",
+            ConstraintRel::Eq => "=",
+        };
+        predicates.push(format!("{} {rel} 0", render(&c.lhs)?));
+    }
+    let guard = if predicates.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", predicates.join(" and "))
+    };
+    Ok(ctx.read_set(&format!("{}{{ [] {guard} }}", prefix(names)))?)
 }
 type Env = HashMap<String, (RatVec, Rat)>;
+// Raw geometry is independent of the parameter space. Instantiated references
+// are cached separately for each proof context.
+#[derive(Default)]
+pub(crate) struct Primitives {
+    vertices: HashMap<(SpaceId, Vec<RatVec>), NncPoly>,
+    voronoi: HashMap<LatticeId, NncPoly>,
+}
+type RefKey<I> = (I, Vec<(RatVec, Rat)>, bool);
+#[derive(Default)]
+struct References {
+    polys: HashMap<RefKey<PolyId>, NncPoly>,
+    doms: HashMap<RefKey<DomId>, Dom>,
+}
 pub(crate) struct Resolver<'a> {
     pub ctx: &'a isl::Context,
     pub program: &'a Program,
     pub names: &'a [String],
     pub context: &'a isl::Set,
+    primitives: &'a RefCell<Primitives>,
+    references: RefCell<References>,
+    pub enforce_unconstrained_dilation: bool,
 }
 /// Resolve a continuous polyhedron in the supplied named parameter context.
 pub fn resolve_poly_expr(
@@ -39,12 +101,13 @@ pub fn resolve_poly_expr(
     param_names: &[String],
     param_context: &isl::Set,
 ) -> Result<NncPoly> {
-    Resolver {
+    Resolver::new(
         ctx,
         program,
-        names: param_names,
-        context: param_context,
-    }
+        param_names,
+        param_context,
+        &RefCell::default(),
+    )
     .poly(expr)
 }
 /// Resolve integer lattice coordinates and restrict their parameters to the context.
@@ -55,15 +118,42 @@ pub fn resolve_dom_expr(
     param_names: &[String],
     param_context: &isl::Set,
 ) -> Result<Dom> {
-    Resolver {
+    Resolver::new(
         ctx,
         program,
-        names: param_names,
-        context: param_context,
-    }
+        param_names,
+        param_context,
+        &RefCell::default(),
+    )
     .dom(expr)
 }
-impl Resolver<'_> {
+impl<'a> Resolver<'a> {
+    pub fn new(
+        ctx: &'a isl::Context,
+        program: &'a Program,
+        names: &'a [String],
+        context: &'a isl::Set,
+        primitives: &'a RefCell<Primitives>,
+    ) -> Self {
+        Self {
+            ctx,
+            program,
+            names,
+            context,
+            primitives,
+            references: RefCell::default(),
+            enforce_unconstrained_dilation: true,
+        }
+    }
+
+    pub fn constant_poly(&self, expr: &PolyExpr) -> Result<NncPoly> {
+        if self.names.is_empty() {
+            return self.poly(expr);
+        }
+        let empty = build_param_context(self.ctx, &[], &[])?;
+        Resolver::new(self.ctx, self.program, &[], &empty, self.primitives).poly(expr)
+    }
+
     fn env(&self) -> Env {
         self.names
             .iter()
@@ -145,14 +235,14 @@ impl Resolver<'_> {
         Ok(result)
     }
     pub fn poly(&self, e: &PolyExpr) -> Result<NncPoly> {
-        self.poly_in(e, &self.env(), 0)
+        self.poly_in(e, &self.env(), 0, self.enforce_unconstrained_dilation)
     }
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-    fn poly_in(&self, e: &PolyExpr, env: &Env, depth: usize) -> Result<NncPoly> {
+    fn poly_in(&self, e: &PolyExpr, env: &Env, depth: usize, enforce: bool) -> Result<NncPoly> {
         if depth > 256 {
             return Err(invalid("recursive geometry definition"));
         }
-        let sub = |e| self.poly_in(e, env, depth + 1);
+        let sub = |e| self.poly_in(e, env, depth + 1, enforce);
         Ok(match e {
             PolyExpr::Ref { id, param_args } => {
                 let d = self
@@ -160,11 +250,25 @@ impl Resolver<'_> {
                     .polys
                     .get(id.0)
                     .ok_or_else(|| unknown(format!("poly {}", id.0)))?;
-                let resolved =
-                    self.poly_in(&d.expr, &self.args(&d.params, param_args, env)?, depth + 1)?;
+                let args = self.args(&d.params, param_args, env)?;
+                // References always enter strict mode, even inside a template.
+                let key = (
+                    *id,
+                    d.params.iter().map(|p| args[&p.name].clone()).collect(),
+                    enforce,
+                );
+                if let Some(value) = self.references.borrow().polys.get(&key) {
+                    return Ok(value.clone());
+                }
+                self.require(&d.name, &d.param_constraints, &args)?;
+                let resolved = self.poly_in(&d.expr, &args, depth + 1, true)?;
                 if resolved.space() != &self.space(d.space)? {
                     return Err(invalid("polytope definition ambient space mismatch"));
                 }
+                self.references
+                    .borrow_mut()
+                    .polys
+                    .insert(key, resolved.clone());
                 resolved
             }
             PolyExpr::Universe(s) => self.hs(self.space(*s)?, &[])?,
@@ -193,10 +297,17 @@ impl Resolver<'_> {
                 }
                 self.hs(self.space(*space)?, &hs)?
             }
-            PolyExpr::Vertices { space, vertices } => self.lift(
-                &NncPoly::from_vertices(self.ctx, self.space(*space)?, vertices)?,
-                None,
-            )?,
+            PolyExpr::Vertices { space, vertices } => {
+                let mut cache = self.primitives.borrow_mut();
+                let key = (*space, vertices.clone());
+                let p = match cache.vertices.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                        NncPoly::from_vertices(self.ctx, self.space(*space)?, vertices)?,
+                    ),
+                };
+                self.lift(p, None)?
+            }
             PolyExpr::BoxClosed { space, bounds } => self.lift(
                 &NncPoly::box_closed(self.ctx, self.space(*space)?, bounds)?,
                 None,
@@ -233,7 +344,16 @@ impl Resolver<'_> {
                 }
                 self.hs(s, &hs)?
             }
-            PolyExpr::Voronoi(l) => self.lift(&self.lattice(*l)?.voronoi_cell(self.ctx)?, None)?,
+            PolyExpr::Voronoi(l) => {
+                let mut cache = self.primitives.borrow_mut();
+                let p = match cache.voronoi.entry(*l) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(self.lattice(*l)?.voronoi_cell(self.ctx)?)
+                    }
+                };
+                self.lift(p, None)?
+            }
             PolyExpr::Interior(p) => sub(p)?.interior()?,
             PolyExpr::RelInt(p) => sub(p)?.rel_int()?,
             PolyExpr::Closure(p) => sub(p)?.closure()?,
@@ -247,45 +367,39 @@ impl Resolver<'_> {
             PolyExpr::MinkowskiDiff(a, b) => sub(a)?.minkowski_diff(&sub(b)?)?,
             PolyExpr::DilateParam { poly, param } => {
                 let factor = env.get(param).ok_or_else(|| unknown(param))?;
-                let mut expr = factor.1.to_string();
-                for (n, c) in self.names.iter().zip(factor.0.as_slice()) {
-                    write!(expr, " + {c} * {n}").unwrap();
-                }
-                let positive = self
-                    .ctx
-                    .read_set(&format!("{}{{ [] : {expr} >= 1 }}", prefix(self.names)))?;
-                if !self.context.is_subset(&positive)? {
+                if enforce
+                    && let Some(positive) = self.required(&[ParamConstraint::ge(param, 1)], env)?
+                    && !self.context.is_subset(&positive)?
+                {
                     return Err(invalid("dilation parameter must be positive"));
                 }
-                let empty = self.ctx.read_set("{ [] }")?;
-                let r = Resolver {
-                    ctx: self.ctx,
-                    program: self.program,
-                    names: &[],
-                    context: &empty,
-                };
+                let empty = build_param_context(self.ctx, &[], &[])?;
+                let r = Resolver::new(self.ctx, self.program, &[], &empty, self.primitives);
                 let constants = env
                     .iter()
                     .filter(|(_, (v, _))| v.is_zero())
                     .map(|(n, (_, c))| (n.clone(), (RatVec::zeros(0), c.clone())))
                     .collect();
-                self.lift(&r.poly_in(poly, &constants, depth + 1)?, Some(factor))?
+                self.lift(
+                    &r.poly_in(poly, &constants, depth + 1, enforce)?,
+                    Some(factor),
+                )?
             }
         })
     }
     pub fn dom(&self, e: &DomExpr) -> Result<Dom> {
-        let d = self.dom_in(e, &self.env(), 0)?;
+        let d = self.dom_in(e, &self.env(), 0, self.enforce_unconstrained_dilation)?;
         Ok(Dom::from_lattice_coords(
             d.lattice().clone(),
             self.names.to_vec(),
             d.raw_coords().clone().intersect_params(self.context)?,
         )?)
     }
-    fn dom_in(&self, e: &DomExpr, env: &Env, depth: usize) -> Result<Dom> {
+    fn dom_in(&self, e: &DomExpr, env: &Env, depth: usize, enforce: bool) -> Result<Dom> {
         if depth > 256 {
             return Err(invalid("recursive domain definition"));
         }
-        let sub = |e| self.dom_in(e, env, depth + 1);
+        let sub = |e| self.dom_in(e, env, depth + 1, enforce);
         Ok(match e {
             DomExpr::Ref { id, param_args } => {
                 let d = self
@@ -293,15 +407,29 @@ impl Resolver<'_> {
                     .doms
                     .get(id.0)
                     .ok_or_else(|| unknown(format!("domain {}", id.0)))?;
-                let resolved =
-                    self.dom_in(&d.expr, &self.args(&d.params, param_args, env)?, depth + 1)?;
+                let args = self.args(&d.params, param_args, env)?;
+                // References always enter strict mode, even inside a template.
+                let key = (
+                    *id,
+                    d.params.iter().map(|p| args[&p.name].clone()).collect(),
+                    enforce,
+                );
+                if let Some(value) = self.references.borrow().doms.get(&key) {
+                    return Ok(value.clone());
+                }
+                self.require(&d.name, &d.param_constraints, &args)?;
+                let resolved = self.dom_in(&d.expr, &args, depth + 1, true)?;
                 if resolved.lattice() != self.lattice(d.lattice)? {
                     return Err(invalid("domain definition lattice mismatch"));
                 }
+                self.references
+                    .borrow_mut()
+                    .doms
+                    .insert(key, resolved.clone());
                 resolved
             }
             DomExpr::PolyAtLattice { poly, lattice } => self
-                .poly_in(poly, env, depth + 1)?
+                .poly_in(poly, env, depth + 1, enforce)?
                 .at(self.lattice(*lattice)?)?,
             DomExpr::Empty(l) | DomExpr::Universe(l) => {
                 let lat = self.lattice(*l)?;
@@ -397,30 +525,114 @@ impl Resolver<'_> {
 
     pub fn prove_call_context(&self, func: &poly_ir::FuncDef, args: &[ParamAff]) -> Result<()> {
         let env = self.args(&func.params, args, &self.env())?;
-        for constraint in &func.param_constraints {
-            let (coefficients, constant) = self.aff(&constraint.lhs, &env)?;
+        if let Some(required) = self.required(&func.param_constraints, &env)?
+            && !self.context.is_subset(&required)?
+        {
+            return Err(TypeErrorKind::PredicateFailed {
+                message: format!("call to {} requires {required}", func.name),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn require(&self, name: &str, constraints: &[ParamConstraint], env: &Env) -> Result<()> {
+        if let Some(required) = self.required(constraints, env)?
+            && !self.context.is_subset(&required)?
+        {
+            return Err(invalid(format!("reference to {name} requires {required}")));
+        }
+        Ok(())
+    }
+
+    fn required(&self, constraints: &[ParamConstraint], env: &Env) -> Result<Option<isl::Set>> {
+        if constraints.is_empty() {
+            return Ok(None);
+        }
+        param_context_with(self.ctx, self.names, constraints, |lhs| {
+            let (coefficients, constant) = self.aff(lhs, env)?;
             let mut expr = constant.to_string();
             for (name, coefficient) in self.names.iter().zip(coefficients.as_slice()) {
                 write!(expr, " + {coefficient} * {name}").unwrap();
             }
-            let rel = match constraint.rel {
-                ConstraintRel::Ge => ">=",
-                ConstraintRel::Gt => ">",
-                ConstraintRel::Le => "<=",
-                ConstraintRel::Lt => "<",
-                ConstraintRel::Eq => "=",
-            };
-            let required = self
-                .ctx
-                .read_set(&format!("{}{{ [] : {expr} {rel} 0 }}", prefix(self.names)))?;
-            if !self.context.is_subset(&required)? {
-                return Err(TypeErrorKind::PredicateFailed {
-                    message: format!("call to {} requires {expr} {rel} 0", func.name),
-                }
-                .into());
+            Ok(expr)
+        })
+        .map(Some)
+    }
+
+    // Gather only the contracts visible at the assertion site. Each referenced
+    // definition must independently justify references within its own body.
+    pub fn inferred_context(&self, predicate: &GeoPredicate) -> Result<isl::Set> {
+        use DomExpr as D;
+        use GeoPredicate as G;
+        use PolyExpr as P;
+        let mut polys = Vec::new();
+        let mut doms = Vec::new();
+        match predicate {
+            G::Packs { poly, .. } | G::Tiles { poly, .. } => polys.push(poly),
+            G::DomSubset { sub, sup, .. } => doms.extend([sub, sup]),
+            G::DomDisjoint { lhs, rhs, .. } => doms.extend([lhs, rhs]),
+            G::DomPartition { target, pieces, .. } => {
+                doms.push(target);
+                doms.extend(pieces);
             }
         }
-        Ok(())
+        let env = self.env();
+        let mut context = self.context.clone();
+        let mut assume = |params: &[ParamDecl],
+                          args: &[ParamAff],
+                          constraints: &[ParamConstraint]|
+         -> Result<()> {
+            let args = self.args(params, args, &env)?;
+            if let Some(required) = self.required(constraints, &args)? {
+                context = context.clone().intersect(required)?;
+            }
+            Ok(())
+        };
+        while let Some(dom) = doms.pop() {
+            match dom {
+                D::Ref { id, param_args } => {
+                    let d = self
+                        .program
+                        .doms
+                        .get(id.0)
+                        .ok_or_else(|| unknown(format!("domain {}", id.0)))?;
+                    assume(&d.params, param_args, &d.param_constraints)?;
+                }
+                D::PolyAtLattice { poly, .. } => polys.push(poly),
+                D::Intersect(a, b) | D::Union(a, b) | D::Subtract(a, b) => {
+                    doms.extend([a.as_ref(), b.as_ref()]);
+                }
+                D::Translate { dom, .. } => doms.push(dom),
+                D::Universe(_) | D::Empty(_) => {}
+            }
+        }
+        while let Some(poly) = polys.pop() {
+            match poly {
+                P::Ref { id, param_args } => {
+                    let d = self
+                        .program
+                        .polys
+                        .get(id.0)
+                        .ok_or_else(|| unknown(format!("poly {}", id.0)))?;
+                    assume(&d.params, param_args, &d.param_constraints)?;
+                }
+                P::Interior(a)
+                | P::RelInt(a)
+                | P::Closure(a)
+                | P::Complement(a)
+                | P::Translate { poly: a, .. }
+                | P::Scale { poly: a, .. }
+                | P::DilateParam { poly: a, .. } => polys.push(a),
+                P::Intersect(a, b)
+                | P::Union(a, b)
+                | P::Subtract(a, b)
+                | P::MinkowskiSum(a, b)
+                | P::MinkowskiDiff(a, b) => polys.extend([a.as_ref(), b.as_ref()]),
+                _ => {}
+            }
+        }
+        Ok(context)
     }
 
     fn type_in(&self, ty: &poly_ir::Ty, env: &Env) -> Result<poly_ir::Ty> {
@@ -454,7 +666,7 @@ impl Resolver<'_> {
     // Re-express the resolved NNC constraints in the caller's named parameter
     // space. The positive epsilon witness is equivalent to strict facets.
     fn poly_ir(&self, expr: &PolyExpr, env: &Env) -> Result<PolyExpr> {
-        let poly = self.poly_in(expr, env, 0)?;
+        let poly = self.poly_in(expr, env, 0, true)?;
         let space = SpaceId(
             self.program
                 .spaces
@@ -489,6 +701,7 @@ impl Resolver<'_> {
                     .get(id.0)
                     .ok_or_else(|| unknown(format!("domain {}", id.0)))?;
                 let env = self.args(&definition.params, param_args, env)?;
+                self.require(&definition.name, &definition.param_constraints, &env)?;
                 self.dom_ir(&definition.expr, &env, depth + 1)?
             }
             DomExpr::PolyAtLattice { poly, lattice } => DomExpr::PolyAtLattice {

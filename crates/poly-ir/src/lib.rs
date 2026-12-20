@@ -8,6 +8,8 @@
 //!   exact affine indexing (`Index`), reductions (`Sum`, `ClosedSum`), spectral kernels
 //!   (`FourierEval`), and Nyquist-checked continuous fields (`Bandlimited`).
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 
 use poly_geom::{
@@ -193,6 +195,7 @@ pub struct PolyDef {
     pub name: String,
     pub space: SpaceId,
     pub params: Vec<ParamDecl>,
+    pub param_constraints: Vec<ParamConstraint>,
     pub expr: PolyExpr,
     pub span: Span,
 }
@@ -225,6 +228,7 @@ pub struct DomDef {
     pub name: String,
     pub lattice: LatticeId,
     pub params: Vec<ParamDecl>,
+    pub param_constraints: Vec<ParamConstraint>,
     pub expr: DomExpr,
     pub span: Span,
 }
@@ -258,6 +262,27 @@ pub enum GeoPredicate {
         pieces: Vec<DomExpr>,
         span: Span,
     },
+}
+
+impl GeoPredicate {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Packs { span, .. }
+            | Self::Tiles { span, .. }
+            | Self::DomSubset { span, .. }
+            | Self::DomDisjoint { span, .. }
+            | Self::DomPartition { span, .. } => *span,
+        }
+    }
+}
+
+/// A proof obligation quantified over integer parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamStaticAssert {
+    pub params: Vec<ParamDecl>,
+    pub param_constraints: Vec<ParamConstraint>,
+    pub predicate: GeoPredicate,
+    pub span: Span,
 }
 
 /// Decoupled physical storage layout strategy (Decision 4 in `LANGUAGE_DESIGN.md`).
@@ -631,6 +656,7 @@ pub struct Program {
     pub polys: Vec<PolyDef>,
     pub doms: Vec<DomDef>,
     pub static_asserts: Vec<GeoPredicate>,
+    pub param_static_asserts: Vec<ParamStaticAssert>,
     pub functions: Vec<FuncDef>,
 }
 
@@ -672,11 +698,23 @@ impl Program {
         params: Vec<ParamDecl>,
         expr: PolyExpr,
     ) -> PolyId {
+        self.add_poly_constrained(name, space, params, Vec::new(), expr)
+    }
+
+    pub fn add_poly_constrained(
+        &mut self,
+        name: impl Into<String>,
+        space: SpaceId,
+        params: Vec<ParamDecl>,
+        param_constraints: Vec<ParamConstraint>,
+        expr: PolyExpr,
+    ) -> PolyId {
         let id = PolyId(self.polys.len());
         self.polys.push(PolyDef {
             name: name.into(),
             space,
             params,
+            param_constraints,
             expr,
             span: Span::default(),
         });
@@ -690,11 +728,23 @@ impl Program {
         params: Vec<ParamDecl>,
         expr: DomExpr,
     ) -> DomId {
+        self.add_dom_constrained(name, lattice, params, Vec::new(), expr)
+    }
+
+    pub fn add_dom_constrained(
+        &mut self,
+        name: impl Into<String>,
+        lattice: LatticeId,
+        params: Vec<ParamDecl>,
+        param_constraints: Vec<ParamConstraint>,
+        expr: DomExpr,
+    ) -> DomId {
         let id = DomId(self.doms.len());
         self.doms.push(DomDef {
             name: name.into(),
             lattice,
             params,
+            param_constraints,
             expr,
             span: Span::default(),
         });
@@ -703,6 +753,14 @@ impl Program {
 
     pub fn add_static_assert(&mut self, pred: GeoPredicate) {
         self.static_asserts.push(pred);
+    }
+
+    pub fn add_param_static_assert(&mut self, assertion: ParamStaticAssert) {
+        self.param_static_asserts.push(assertion);
+    }
+
+    pub fn total_static_asserts(&self) -> usize {
+        self.static_asserts.len() + self.param_static_asserts.len()
     }
 
     pub fn add_function(&mut self, func: FuncDef) {

@@ -1,10 +1,10 @@
-use crate::geometry::{Resolver, affine_text, invalid, prefix, unknown};
+use crate::geometry::{Resolver, build_param_context, invalid, prefix, unknown};
 use crate::{AnalyticKind, AnalyticSumInfo, CheckedProgram, Result, TypeError, TypeErrorKind as K};
 use isl::{Context, Map, ScheduleConstraints, Set, SetDim, UnionMap, UnionSet};
-use poly_geom::{ConstraintRel, CoverageError, Dom, Rat, RatMat, RatVec};
+use poly_geom::{CoverageError, Dom, Rat, RatMat, RatVec};
 use poly_ir::{
-    BinaryOp, DomExpr, Expr, ExprKind, GeoPredicate, IndexExpr, LayoutHint, ParamConstraint,
-    PolyExpr, Program, ScheduleHint, SpaceId, Span, Ty, UnaryOp,
+    BinaryOp, DomExpr, Expr, ExprKind, GeoPredicate, IndexExpr, LayoutHint, PolyExpr, Program,
+    ScheduleHint, SpaceId, Span, Ty, UnaryOp,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -20,57 +20,87 @@ fn math_names(prefix: &str, n: usize, reserved: &[String]) -> Vec<String> {
         })
         .collect()
 }
-fn context(ctx: &Context, names: &[String], constraints: &[ParamConstraint]) -> Result<Set> {
-    let mut predicates = Vec::new();
-    for (i, name) in names.iter().enumerate() {
-        if name.is_empty() || names[..i].contains(name) {
-            return Err(invalid("duplicate or empty parameter name"));
+fn duplicates<'a>(
+    errors: &mut Vec<TypeError>,
+    kind: &str,
+    items: impl Iterator<Item = (&'a String, Span)>,
+) {
+    let mut seen = std::collections::HashSet::new();
+    for (name, span) in items {
+        if !seen.insert(name) {
+            errors.push(TypeError {
+                span,
+                kind: K::InvalidOperation(format!("duplicate {kind} name `{name}`")),
+            });
         }
     }
-    for c in constraints {
-        for (n, _) in &c.lhs.terms {
-            if !names.contains(n) {
-                return Err(unknown(n));
-            }
-        }
-        let rel = match c.rel {
-            ConstraintRel::Ge => ">=",
-            ConstraintRel::Gt => ">",
-            ConstraintRel::Le => "<=",
-            ConstraintRel::Lt => "<",
-            ConstraintRel::Eq => "=",
-        };
-        predicates.push(format!("{} {rel} 0", affine_text(&c.lhs)));
-    }
-    let guard = if predicates.is_empty() {
-        String::new()
-    } else {
-        format!(": {}", predicates.join(" and "))
-    };
-    Ok(ctx.read_set(&format!("{}{{ [] {guard} }}", prefix(names)))?)
 }
+
+fn validate_names(p: &Program) -> Vec<TypeError> {
+    let mut errors = Vec::new();
+    duplicates(
+        &mut errors,
+        "space",
+        p.spaces.iter().map(|d| (&d.name, d.span)),
+    );
+    duplicates(
+        &mut errors,
+        "lattice",
+        p.lattices.iter().map(|d| (&d.name, d.span)),
+    );
+    duplicates(
+        &mut errors,
+        "poly",
+        p.polys.iter().map(|d| (&d.name, d.span)),
+    );
+    duplicates(&mut errors, "dom", p.doms.iter().map(|d| (&d.name, d.span)));
+    duplicates(
+        &mut errors,
+        "function",
+        p.functions.iter().map(|d| (&d.name, d.span)),
+    );
+    for params in p
+        .polys
+        .iter()
+        .map(|d| &d.params)
+        .chain(p.doms.iter().map(|d| &d.params))
+        .chain(p.param_static_asserts.iter().map(|a| &a.params))
+        .chain(p.functions.iter().map(|f| &f.params))
+    {
+        duplicates(
+            &mut errors,
+            "parameter",
+            params.iter().map(|d| (&d.name, d.span)),
+        );
+    }
+    for f in &p.functions {
+        duplicates(
+            &mut errors,
+            "argument",
+            f.args.iter().map(|d| (&d.name, d.span)),
+        );
+    }
+    errors
+}
+
+fn param_names(params: &[poly_ir::ParamDecl]) -> Vec<String> {
+    params.iter().map(|p| p.name.clone()).collect()
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn check(
     ctx: &Context,
     p: &Program,
 ) -> std::result::Result<CheckedProgram, Vec<TypeError>> {
+    let mut errors = validate_names(p);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     let mut out = CheckedProgram::default();
-    let mut errors = Vec::new();
-    let empty = context(ctx, &[], &[]).map_err(|e| vec![e])?;
-    let checker = Checker {
-        r: Resolver {
-            ctx,
-            program: p,
-            names: &[],
-            context: &empty,
-        },
-        vars: HashMap::new(),
-        indices: Vec::new(),
-        rec: Vec::new(),
-        rec_bindings: HashMap::new(),
-        index_bindings: HashMap::new(),
-        out: &mut out,
-    };
+    let mut elaborated = p.clone();
+    let primitives = std::cell::RefCell::default();
+    let empty = build_param_context(ctx, &[], &[]).map_err(|e| vec![e])?;
+    let checker = Checker::new(Resolver::new(ctx, p, &[], &empty, &primitives), &mut out);
     for lattice in &p.lattices {
         match checker.r.space(lattice.space) {
             Ok(space) if &space == lattice.lattice.space() => {}
@@ -85,33 +115,37 @@ pub(crate) fn check(
         }
     }
     for definition in &p.polys {
-        if definition.params.is_empty() {
-            let result = checker.r.poly(&definition.expr).and_then(|poly| {
-                if *poly.space() == checker.r.space(definition.space)? {
-                    Ok(())
-                } else {
-                    Err(invalid("polytope definition ambient space mismatch"))
-                }
-            });
-            if let Err(mut error) = result {
-                error.span = definition.span;
-                errors.push(error);
+        let result: Result<()> = (|| {
+            let names = param_names(&definition.params);
+            let context = build_param_context(ctx, &names, &definition.param_constraints)?;
+            let mut r = Resolver::new(ctx, p, &names, &context, &primitives);
+            r.enforce_unconstrained_dilation =
+                names.is_empty() || !definition.param_constraints.is_empty();
+            if r.poly(&definition.expr)?.space() != &r.space(definition.space)? {
+                return Err(invalid("polytope definition ambient space mismatch"));
             }
+            Ok(())
+        })();
+        if let Err(mut error) = result {
+            error.span = definition.span;
+            errors.push(error);
         }
     }
     for definition in &p.doms {
-        if definition.params.is_empty() {
-            let result = checker.r.dom(&definition.expr).and_then(|dom| {
-                if dom.lattice() == checker.r.lattice(definition.lattice)? {
-                    Ok(())
-                } else {
-                    Err(invalid("domain definition lattice mismatch"))
-                }
-            });
-            if let Err(mut error) = result {
-                error.span = definition.span;
-                errors.push(error);
+        let result: Result<()> = (|| {
+            let names = param_names(&definition.params);
+            let context = build_param_context(ctx, &names, &definition.param_constraints)?;
+            let mut r = Resolver::new(ctx, p, &names, &context, &primitives);
+            r.enforce_unconstrained_dilation =
+                names.is_empty() || !definition.param_constraints.is_empty();
+            if r.dom(&definition.expr)?.lattice() != r.lattice(definition.lattice)? {
+                return Err(invalid("domain definition lattice mismatch"));
             }
+            Ok(())
+        })();
+        if let Err(mut error) = result {
+            error.span = definition.span;
+            errors.push(error);
         }
     }
     for pred in &p.static_asserts {
@@ -119,29 +153,38 @@ pub(crate) fn check(
             errors.push(e);
         }
     }
-    for f in &p.functions {
-        let names = f.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    for assertion in &p.param_static_asserts {
         let result: Result<()> = (|| {
-            let params = context(ctx, &names, &f.param_constraints)?;
-            let mut c = Checker {
-                r: Resolver {
-                    ctx,
-                    program: p,
-                    names: &names,
-                    context: &params,
-                },
-                vars: HashMap::new(),
-                indices: Vec::new(),
-                rec: Vec::new(),
-                rec_bindings: HashMap::new(),
-                index_bindings: HashMap::new(),
-                out: &mut out,
-            };
+            let names = param_names(&assertion.params);
+            let mut context = build_param_context(ctx, &names, &assertion.param_constraints)?;
+            if assertion.param_constraints.is_empty() {
+                context = Resolver::new(ctx, p, &names, &context, &primitives)
+                    .inferred_context(&assertion.predicate)?;
+            }
+            Checker::new(
+                Resolver::new(ctx, p, &names, &context, &primitives),
+                &mut out,
+            )
+            .predicate(&assertion.predicate)
+        })();
+        if let Err(mut error) = result {
+            if error.span == Span::default() {
+                error.span = assertion.span;
+            }
+            errors.push(error);
+        }
+    }
+    for f in &mut elaborated.functions {
+        let names = param_names(&f.params);
+        let result: Result<()> = (|| {
+            let params = build_param_context(ctx, &names, &f.param_constraints)?;
+            let mut c = Checker::new(
+                Resolver::new(ctx, p, &names, &params, &primitives),
+                &mut out,
+            );
             for arg in &f.args {
                 c.validate_type(&arg.ty)?;
-                if c.vars.insert(arg.name.clone(), arg.ty.clone()).is_some() {
-                    return Err(invalid("duplicate function argument"));
-                }
+                c.vars.insert(arg.name.clone(), arg.ty.clone());
                 if let Ty::Index(dom) = &arg.ty {
                     c.index_bindings.insert(arg.name.clone(), c.indices.len());
                     c.indices.push((arg.name.clone(), c.r.dom(dom)?));
@@ -151,7 +194,7 @@ pub(crate) fn check(
                 c.predicate(pred)?;
             }
             c.validate_type(&f.ret_ty)?;
-            let body = c.expr(&f.body)?;
+            let body = c.expr(&mut f.body)?;
             c.equal(&f.ret_ty, &body)?;
             c.out.func_types.push((f.name.clone(), f.ret_ty.clone()));
             Ok(())
@@ -164,6 +207,7 @@ pub(crate) fn check(
         }
     }
     if errors.is_empty() {
+        out.elaborated = elaborated;
         Ok(out)
     } else {
         Err(errors)
@@ -184,6 +228,34 @@ struct Checker<'a, 'b> {
     index_bindings: HashMap<String, usize>,
     out: &'b mut CheckedProgram,
 }
+impl<'a, 'b> Checker<'a, 'b> {
+    fn new(r: Resolver<'a>, out: &'b mut CheckedProgram) -> Self {
+        Self {
+            r,
+            vars: HashMap::new(),
+            indices: Vec::new(),
+            rec: Vec::new(),
+            rec_bindings: HashMap::new(),
+            index_bindings: HashMap::new(),
+            out,
+        }
+    }
+}
+
+fn promote(expr: &mut Expr, from: &Ty, target: &Ty) {
+    let span = expr.span;
+    let mut wrap = |op| {
+        let inner = std::mem::replace(expr, Expr::int(0));
+        *expr = Expr::with_span(ExprKind::Unary(op, Box::new(inner)), span);
+    };
+    if *from == Ty::Int && *target != Ty::Int {
+        wrap(UnaryOp::IntToFloat);
+    }
+    if *target == Ty::Complex && *from != Ty::Complex {
+        wrap(UnaryOp::FloatToComplex);
+    }
+}
+
 fn restore_binding(bindings: &mut HashMap<String, usize>, name: &str, old: Option<usize>) {
     if let Some(index) = old {
         bindings.insert(name.into(), index);
@@ -322,14 +394,7 @@ impl Checker<'_, '_> {
         Ok(true)
     }
     fn static_poly(&self, p: &PolyExpr) -> Result<poly_geom::NncPoly> {
-        let c = self.r.ctx.read_set("{ [] }")?;
-        let result = Resolver {
-            ctx: self.r.ctx,
-            program: self.r.program,
-            names: &[],
-            context: &c,
-        }
-        .poly(p);
+        let result = self.r.constant_poly(p);
         // Some stage-1 expressions become stage-0 constants under a
         // singleton parameter context. In that case use the exact fiber.
         if matches!(&result, Err(error) if matches!(error.kind, K::UnknownIdentifier(_)))
@@ -415,13 +480,7 @@ impl Checker<'_, '_> {
         Ok(())
     }
     fn predicate(&self, p: &GeoPredicate) -> Result<()> {
-        let span = match p {
-            GeoPredicate::Packs { span, .. }
-            | GeoPredicate::Tiles { span, .. }
-            | GeoPredicate::DomSubset { span, .. }
-            | GeoPredicate::DomDisjoint { span, .. }
-            | GeoPredicate::DomPartition { span, .. } => *span,
-        };
+        let span = p.span();
         self.prove_predicate(p).map_err(|mut error| {
             error.span = span;
             error
@@ -666,7 +725,7 @@ impl Checker<'_, '_> {
         }
         Ok((map, blocks))
     }
-    fn bind(&mut self, var: &str, dom: &DomExpr, d: Dom, body: &Expr) -> Result<Ty> {
+    fn bind(&mut self, var: &str, dom: &DomExpr, d: Dom, body: &mut Expr) -> Result<Ty> {
         let old = self.vars.insert(var.into(), Ty::Index(dom.clone()));
         let old_rec = self.rec_bindings.remove(var);
         let old_index = self.index_bindings.insert(var.into(), self.indices.len());
@@ -682,7 +741,7 @@ impl Checker<'_, '_> {
         }
         result
     }
-    fn expr(&mut self, e: &Expr) -> Result<Ty> {
+    fn expr(&mut self, e: &mut Expr) -> Result<Ty> {
         self.infer(e).map_err(|mut err| {
             if err.span == Span::default() {
                 err.span = e.span;
@@ -691,15 +750,16 @@ impl Checker<'_, '_> {
         })
     }
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-    fn infer(&mut self, e: &Expr) -> Result<Ty> {
-        Ok(match &e.kind {
+    fn infer(&mut self, e: &mut Expr) -> Result<Ty> {
+        let closed = matches!(e.kind, ExprKind::ClosedSum { .. });
+        Ok(match &mut e.kind {
             ExprKind::IntLit(_) => Ty::Int,
             ExprKind::FloatLit(_) => Ty::Float,
             ExprKind::ComplexLit(_) => Ty::Complex,
             ExprKind::BoolLit(_) => Ty::Bool,
             ExprKind::ParamRef(n) => {
                 if !self.r.names.contains(n) {
-                    return Err(unknown(n));
+                    return Err(unknown(n.as_str()));
                 }
                 Ty::Int
             }
@@ -709,7 +769,10 @@ impl Checker<'_, '_> {
                         "a recurrence table may only be read by direct indexing inside its definition",
                     ));
                 }
-                self.vars.get(n).cloned().ok_or_else(|| unknown(n))?
+                self.vars
+                    .get(n)
+                    .cloned()
+                    .ok_or_else(|| unknown(n.as_str()))?
             }
             ExprKind::VecLit { space, elements } => {
                 let dim = self.r.space(*space)?.dim();
@@ -723,14 +786,22 @@ impl Checker<'_, '_> {
                 Ty::VecR { space: *space, dim }
             }
             ExprKind::LatticeCoord { var, axis } => {
-                let d = &self.indices[*self.index_bindings.get(var).ok_or_else(|| unknown(var))?].1;
+                let d = &self.indices[*self
+                    .index_bindings
+                    .get(var)
+                    .ok_or_else(|| unknown(var.as_str()))?]
+                .1;
                 if *axis >= d.dim() {
                     return Err(invalid("coordinate axis out of range"));
                 }
                 Ty::Int
             }
             ExprKind::IndexToVecR(var) => {
-                let d = &self.indices[*self.index_bindings.get(var).ok_or_else(|| unknown(var))?].1;
+                let d = &self.indices[*self
+                    .index_bindings
+                    .get(var)
+                    .ok_or_else(|| unknown(var.as_str()))?]
+                .1;
                 let space = self
                     .r
                     .program
@@ -746,35 +817,41 @@ impl Checker<'_, '_> {
             ExprKind::Unary(op, x) => {
                 let t = self.expr(x)?;
                 match op {
-                    UnaryOp::Neg if numeric(&t) => t,
+                    UnaryOp::Neg if numeric(&t) || matches!(t, Ty::VecR { .. }) => t,
                     UnaryOp::Not if t == Ty::Bool => Ty::Bool,
                     UnaryOp::Conj if t == Ty::Complex => Ty::Complex,
                     UnaryOp::Re | UnaryOp::Im if t == Ty::Complex => Ty::Float,
                     UnaryOp::Norm if matches!(t, Ty::Complex | Ty::VecR { .. }) => Ty::Float,
-                    UnaryOp::Exp | UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Sqrt
-                        if t == Ty::Float =>
-                    {
-                        Ty::Float
-                    }
+                    UnaryOp::Exp if matches!(t, Ty::Float | Ty::Complex) => t,
+                    UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Sqrt if t == Ty::Float => Ty::Float,
                     UnaryOp::ExpI | UnaryOp::FloatToComplex if t == Ty::Float => Ty::Complex,
                     UnaryOp::IntToFloat if t == Ty::Int => Ty::Float,
                     _ => return Err(invalid(format!("invalid {op:?} operand {t}"))),
                 }
             }
             ExprKind::Binary(op, a, b) => {
+                let kernels = self.out.compiled_fourier.len();
+                let sums = self.out.closed_sums.len();
+                let recs = self.out.rec_schedules.len();
                 let x = self.expr(a)?;
+                let left_kernels = self.out.compiled_fourier.len() - kernels;
+                let left_sums = self.out.closed_sums.len() - sums;
+                let left_recs = self.out.rec_schedules.len() - recs;
                 let y = self.expr(b)?;
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
                         if numeric(&x) && numeric(&y) =>
                     {
-                        if x == Ty::Complex || y == Ty::Complex {
+                        let target = if x == Ty::Complex || y == Ty::Complex {
                             Ty::Complex
                         } else if x == Ty::Float || y == Ty::Float {
                             Ty::Float
                         } else {
                             Ty::Int
-                        }
+                        };
+                        promote(a, &x, &target);
+                        promote(b, &y, &target);
+                        target
                     }
                     BinaryOp::Mod if x == Ty::Int && y == Ty::Int => Ty::Int,
                     BinaryOp::Eq | BinaryOp::Ne => {
@@ -796,7 +873,25 @@ impl Checker<'_, '_> {
                             x
                         }
                     }
-                    BinaryOp::VecScale if x == Ty::Float && matches!(y, Ty::VecR { .. }) => y,
+                    BinaryOp::VecScale | BinaryOp::Mul
+                        if matches!(x, Ty::Int | Ty::Float) && matches!(y, Ty::VecR { .. }) =>
+                    {
+                        promote(a, &x, &Ty::Float);
+                        *op = BinaryOp::VecScale;
+                        y
+                    }
+                    BinaryOp::VecScale | BinaryOp::Mul
+                        if matches!(y, Ty::Int | Ty::Float) && matches!(x, Ty::VecR { .. }) =>
+                    {
+                        promote(b, &y, &Ty::Float);
+                        std::mem::swap(a, b);
+                        // The backend visits the elaborated scalar first.
+                        self.out.compiled_fourier[kernels..].rotate_left(left_kernels);
+                        self.out.closed_sums[sums..].rotate_left(left_sums);
+                        self.out.rec_schedules[recs..].rotate_left(left_recs);
+                        *op = BinaryOp::VecScale;
+                        x
+                    }
                     _ => return Err(invalid(format!("invalid {op:?} operands {x}, {y}"))),
                 }
             }
@@ -856,7 +951,7 @@ impl Checker<'_, '_> {
                 t
             }
             ExprKind::Tuple(es) => {
-                Ty::Tuple(es.iter().map(|e| self.expr(e)).collect::<Result<_>>()?)
+                Ty::Tuple(es.iter_mut().map(|e| self.expr(e)).collect::<Result<_>>()?)
             }
             ExprKind::TupleField(e, i) => {
                 let Ty::Tuple(ts) = self.expr(e)? else {
@@ -871,7 +966,11 @@ impl Checker<'_, '_> {
                 param_args,
                 args,
             } => {
-                let f = self.r.program.function(func).ok_or_else(|| unknown(func))?;
+                let f = self
+                    .r
+                    .program
+                    .function(func)
+                    .ok_or_else(|| unknown(func.as_str()))?;
                 if f.params.len() != param_args.len() || f.args.len() != args.len() {
                     return Err(invalid("incorrect call arity"));
                 }
@@ -983,11 +1082,11 @@ impl Checker<'_, '_> {
                 if !d.is_bounded()? {
                     return Err(invalid("sum domain must be bounded"));
                 }
-                if matches!(e.kind, ExprKind::ClosedSum { .. }) {
+                let t = self.bind(var, dom, d.clone(), body)?;
+                if closed {
                     let info = self.analytic(var, &d, body, e.span)?;
                     self.out.closed_sums.push(info);
                 }
-                let t = self.bind(var, dom, d, body)?;
                 if !numeric(&t) {
                     return Err(invalid("sum requires numeric body"));
                 }
@@ -1013,7 +1112,9 @@ impl Checker<'_, '_> {
                 let p = self.static_poly(poly)?;
                 let t = self.expr(arg)?;
                 self.vector(&t, p.space())?;
-                poly_geom::PolyFourier::compile(&p)?;
+                self.out
+                    .compiled_fourier
+                    .push(poly_geom::PolyFourier::compile(&p)?);
                 self.out.fourier_kernels += 1;
                 Ty::Complex
             }
@@ -1104,12 +1205,12 @@ impl Checker<'_, '_> {
         &mut self,
         var: &str,
         d: &Dom,
-        arms: &[(DomExpr, Expr)],
+        arms: &mut [(DomExpr, Expr)],
         expected: Option<&Ty>,
     ) -> Result<Ty> {
         let pieces = self.partition(d, &arms.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>())?;
         let mut ty = expected.cloned();
-        for ((dom, e), piece) in arms.iter().zip(pieces) {
+        for ((dom, e), piece) in arms.iter_mut().zip(pieces) {
             let t = self.bind(var, dom, piece, e)?;
             if let Some(expected) = &ty {
                 self.equal(expected, &t)?;
@@ -1235,7 +1336,7 @@ impl Checker<'_, '_> {
             scalar_parameters.push((coefficient.clone(), name.clone()));
             names.push(name);
         }
-        let model = context(self.r.ctx, &names, &[])?;
+        let model = build_param_context(self.r.ctx, &names, &[])?;
         let domain = d.raw_coords().clone().align_params(model.space());
         let symbolic = Dom::from_lattice_coords(d.lattice().clone(), names, domain)?;
         if let Some(q) = self.polynomial(var, &symbolic, e, &coefficients)? {
@@ -1389,6 +1490,7 @@ fn analytic_degree(var: &str, e: &Expr, vars: &HashMap<String, Ty>) -> Option<us
 }
 fn exponential(var: &str, e: &Expr, vars: &HashMap<String, Ty>) -> bool {
     match &e.kind {
+        ExprKind::Unary(UnaryOp::Neg | UnaryOp::FloatToComplex, x) => exponential(var, x, vars),
         ExprKind::Unary(UnaryOp::ExpI, theta) => {
             analytic_degree(var, theta, vars).is_some_and(|d| d <= 1)
         }
