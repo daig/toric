@@ -1,5 +1,6 @@
 //! Canonical polynomial and affine-phase weights for closed sums.
 use crate::{BinaryOp as B, DomExpr, Expr, ExprKind as E, LatticeId, Program, Ty, UnaryOp as U};
+use crate::{PolyExpr, SpaceId};
 use poly_geom::Complex;
 use std::collections::HashMap;
 
@@ -31,6 +32,7 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         E::Unary(_, x)
         | E::TupleField(x, _)
         | E::FourierEval { arg: x, .. }
+        | E::HausdorffFourierEval { arg: x, .. }
         | E::BandlimitedMake { samples: x, .. }
         | E::BandlimitedSamples(x) => free(x),
         E::Binary(_, a, b)
@@ -50,7 +52,12 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         E::Let {
             name, value, body, ..
         } => free(value) || (name != target && free(body)),
-        E::TableFor { var, body, .. }
+        E::FacetSum {
+            normal_var: var,
+            body,
+            ..
+        }
+        | E::TableFor { var, body, .. }
         | E::Sum { var, body, .. }
         | E::ClosedSum { var, body, .. } => var != target && free(body),
         E::RecTable { name, .. } if name == target => false,
@@ -64,6 +71,8 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         | E::ParamRef(_)
         | E::Card(_)
         | E::Vol(_)
+        | E::PolyDim(_)
+        | E::HausdorffVol(_)
         | E::LatticeDet(_) => false,
     }
 }
@@ -78,6 +87,36 @@ pub fn domain_lattice(program: &Program, dom: &DomExpr) -> LatticeId {
         | DomExpr::Union(d, _)
         | DomExpr::Subtract(d, _)
         | DomExpr::Translate { dom: d, .. } => domain_lattice(program, d),
+    }
+}
+
+fn poly_space(program: &Program, poly: &PolyExpr) -> SpaceId {
+    use PolyExpr as P;
+    match poly {
+        P::Ref { id, .. } => program.poly(*id).space,
+        P::Voronoi(id) => program.lattice(*id).space,
+        P::Universe(space)
+        | P::Empty(space)
+        | P::HalfSpaces { space, .. }
+        | P::Vertices { space, .. }
+        | P::BoxClosed { space, .. }
+        | P::BoxHalfOpen { space, .. }
+        | P::ParamBox { space, .. } => *space,
+        P::Interior(x)
+        | P::RelInt(x)
+        | P::Closure(x)
+        | P::Boundary(x)
+        | P::ConvexHull(x)
+        | P::Polar(x)
+        | P::Complement(x)
+        | P::Translate { poly: x, .. }
+        | P::Scale { poly: x, .. }
+        | P::DilateParam { poly: x, .. }
+        | P::Intersect(x, _)
+        | P::Union(x, _)
+        | P::Subtract(x, _)
+        | P::MinkowskiSum(x, _)
+        | P::MinkowskiDiff(x, _) => poly_space(program, x),
     }
 }
 
@@ -137,10 +176,17 @@ impl Normalizer<'_> {
                 .get(v)
                 .cloned()
                 .ok_or_else(|| format!("unknown variable {v}"))?,
-            E::IntLit(_) | E::ParamRef(_) | E::LatticeCoord { .. } | E::Card(_) => Ty::Int,
-            E::FloatLit(_) | E::Vol(_) | E::LatticeDet(_) | E::Binary(B::Dot, ..) => Ty::Float,
+            E::IntLit(_) | E::ParamRef(_) | E::LatticeCoord { .. } | E::Card(_) | E::PolyDim(_) => {
+                Ty::Int
+            }
+            E::FloatLit(_)
+            | E::Vol(_)
+            | E::HausdorffVol(_)
+            | E::LatticeDet(_)
+            | E::Binary(B::Dot, ..) => Ty::Float,
             E::ComplexLit(_)
             | E::FourierEval { .. }
+            | E::HausdorffFourierEval { .. }
             | E::BandlimitedEval { .. }
             | E::Unary(U::ExpI | U::Conj | U::FloatToComplex, _) => Ty::Complex,
             E::BoolLit(_)
@@ -182,6 +228,18 @@ impl Normalizer<'_> {
             } => {
                 let mut local = vars.clone();
                 local.insert(name.clone(), ty(value)?);
+                self.ty(body, &local)?
+            }
+            E::FacetSum {
+                poly,
+                normal_var,
+                body,
+                ..
+            } => {
+                let space = poly_space(self.program, poly);
+                let dim = self.program.space(space).space.dim();
+                let mut local = vars.clone();
+                local.insert(normal_var.clone(), Ty::VecR { space, dim });
                 self.ty(body, &local)?
             }
             E::Sum { var, dom, body } | E::ClosedSum { var, dom, body } => {
@@ -728,5 +786,57 @@ impl Normalizer<'_> {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poly_geom::{AmbientSpace, Lattice};
+
+    #[test]
+    fn hoists_kernels_once_in_source_order_before_cosine_expansion() {
+        let mut program = Program::new();
+        let space = program.add_space("R", AmbientSpace::euclidean(1));
+        let lattice =
+            program.add_lattice("Z", space, Lattice::standard(AmbientSpace::euclidean(1)));
+        let poly = PolyExpr::Empty(space);
+        let arg = Box::new(Expr::new(E::VecLit {
+            space,
+            elements: vec![Expr::float(0.)],
+        }));
+        let intrinsic = Expr::new(E::HausdorffFourierEval {
+            poly: poly.clone(),
+            arg: arg.clone(),
+            inverse: true,
+        });
+        let ambient = Expr::new(E::FourierEval {
+            poly,
+            arg,
+            inverse: false,
+        });
+        let theta = Expr::unary(
+            U::IntToFloat,
+            Expr::new(E::LatticeCoord {
+                var: "k".into(),
+                axis: 0,
+            }),
+        );
+        let cosine = Expr::unary(U::FloatToComplex, Expr::unary(U::Cos, theta));
+        let body = mul(mul(intrinsic.clone(), cosine), ambient.clone());
+        let plan =
+            normalize_oscillatory(&program, "k", lattice, &body, Ty::Complex, &HashMap::new())
+                .unwrap();
+        assert_eq!(plan.terms.len(), 2);
+        assert_eq!(plan.hoisted.len(), 2);
+        for ((name, value, ty), expected) in plan.hoisted.iter().zip([intrinsic, ambient]) {
+            assert_eq!(value, &expected);
+            assert_eq!(ty, &Ty::Complex);
+            assert!(
+                plan.terms
+                    .iter()
+                    .all(|term| contains_free_var(&term.coeff, name))
+            );
+        }
     }
 }
