@@ -84,6 +84,13 @@ pub struct ParamAff {
 }
 
 impl ParamAff {
+    /// Whether this value references the symbolic parameter `param`.
+    pub fn mentions_param(&self, param: &str) -> bool {
+        self.terms
+            .iter()
+            .any(|(name, coeff)| *coeff != 0 && name == param)
+    }
+
     pub fn constant(value: i64) -> Self {
         Self {
             terms: Vec::new(),
@@ -589,6 +596,21 @@ impl Expr {
     }
 }
 
+/// Stage-0 geometry-of-numbers invariant on a full-rank lattice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LatticeInvariantOp {
+    /// Exact minimum nonzero squared norm `min_{v in L \ {0}} ||v||_G^2 -> Float`.
+    MinNormSq,
+    /// First successive minimum `lambda_1(L) -> Float`.
+    Lambda1,
+    /// Sphere packing radius `rho(L) = lambda_1(L) / 2 -> Float`.
+    PackingRadius,
+    /// Kissing number `tau(L) -> Int`.
+    KissingNumber,
+    /// Sphere packing density `Delta(L) = vol_d(B(rho(L))) / det(L) -> Float`.
+    PackingDensity,
+}
+
 /// Expression variants in `poly-ir`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
@@ -661,6 +683,12 @@ pub enum ExprKind {
     Let {
         name: String,
         ty: Option<Ty>,
+        value: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// Unpack a runtime `Int` value as a scoped Stage-1 symbolic parameter in `body`.
+    LetParam {
+        name: String,
         value: Box<Expr>,
         body: Box<Expr>,
     },
@@ -748,6 +776,37 @@ pub enum ExprKind {
         normal_var: String,
         body: Box<Expr>,
     },
+    /// Geometry-of-numbers lattice invariant (`KissingNumber -> Int`, others `-> Float`).
+    LatticeInvariant {
+        op: LatticeInvariantOp,
+        lattice: LatticeId,
+    },
+    /// Scalar multiplication `scalar * field -> Bandlimited<P, L, W>`.
+    BandlimitedScale {
+        scalar: Box<Expr>,
+        field: Box<Expr>,
+    },
+    /// Sum or difference on the same lattice (`-> Bandlimited<P | Q, L, W1 & W2>`).
+    BandlimitedAdd {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        subtract: bool,
+    },
+    /// Parseval inner product `<lhs, rhs>_{L^2} -> Complex` (Robins Thm. 15.2).
+    BandlimitedInner {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    /// Resample onto `out_lattice` (`-> Bandlimited<P, out_lattice, W>`, proves `packs(P, out_lattice*)`).
+    BandlimitedResample {
+        field: Box<Expr>,
+        out_lattice: LatticeId,
+    },
+    /// Modulate by `exp(2*pi*i * <shift, x>_G)` (`-> Bandlimited<P + shift, L, W>`).
+    BandlimitedModulate {
+        field: Box<Expr>,
+        shift: RatVec,
+    },
     /// Construct `Bandlimited<P, L, W>` from samples `(W @ L) => Complex` (proves `packs(P, L*)`).
     BandlimitedMake {
         poly: PolyExpr,
@@ -772,6 +831,53 @@ pub enum ExprKind {
 }
 
 impl PolyExpr {
+    /// Whether this value references the symbolic parameter `param`.
+    pub fn mentions_param(&self, param: &str) -> bool {
+        match self {
+            Self::Ref { param_args, .. } => param_args.iter().any(|a| a.mentions_param(param)),
+            Self::HalfSpaces {
+                param_names,
+                halfspaces,
+                ..
+            } => param_names
+                .iter()
+                .position(|n| n == param)
+                .is_some_and(|idx| {
+                    halfspaces.iter().any(|h| {
+                        h.param_coeffs
+                            .as_slice()
+                            .get(idx)
+                            .is_some_and(|c| !c.is_zero())
+                    })
+                }),
+            Self::ParamBox { bounds, .. } => bounds
+                .iter()
+                .any(|(lo, hi)| lo.mentions_param(param) || hi.mentions_param(param)),
+            Self::DilateParam { poly, param: p } => p == param || poly.mentions_param(param),
+            Self::Interior(poly)
+            | Self::RelInt(poly)
+            | Self::Closure(poly)
+            | Self::Boundary(poly)
+            | Self::ConvexHull(poly)
+            | Self::Polar(poly)
+            | Self::Complement(poly)
+            | Self::ShiftCoset { poly, .. }
+            | Self::Translate { poly, .. }
+            | Self::Scale { poly, .. } => poly.mentions_param(param),
+            Self::Intersect(a, b)
+            | Self::Union(a, b)
+            | Self::Subtract(a, b)
+            | Self::MinkowskiSum(a, b)
+            | Self::MinkowskiDiff(a, b) => a.mentions_param(param) || b.mentions_param(param),
+            Self::Universe(_)
+            | Self::Empty(_)
+            | Self::Vertices { .. }
+            | Self::BoxClosed { .. }
+            | Self::BoxHalfOpen { .. }
+            | Self::Voronoi(_) => false,
+        }
+    }
+
     /// Replace free uses of a static coset variable with its representative.
     pub fn substitute_coset_var(
         &self,
@@ -803,7 +909,50 @@ impl PolyExpr {
     }
 }
 
+fn expr_mentions_param(expr: &PresburgerExpr, param: &str) -> bool {
+    use PresburgerExpr as E;
+    match expr {
+        E::Const(_) | E::Coord(_) => false,
+        E::Param(name) => name == param,
+        E::Neg(x) | E::Div(x, _) | E::Mod(x, _) => expr_mentions_param(x, param),
+        E::Scale(r, x) => !r.is_zero() && expr_mentions_param(x, param),
+        E::Add(a, b) | E::Sub(a, b) => {
+            expr_mentions_param(a, param) || expr_mentions_param(b, param)
+        }
+    }
+}
+
+fn pred_mentions_param(pred: &PresburgerPred, param: &str) -> bool {
+    use PresburgerPred as P;
+    match pred {
+        P::True | P::False => false,
+        P::Compare { lhs, rhs, .. } | P::NotEqual(lhs, rhs) => {
+            expr_mentions_param(lhs, param) || expr_mentions_param(rhs, param)
+        }
+        P::And(a, b) | P::Or(a, b) => {
+            pred_mentions_param(a, param) || pred_mentions_param(b, param)
+        }
+        P::Not(x) => pred_mentions_param(x, param),
+    }
+}
+
 impl DomExpr {
+    /// Whether this value references the symbolic parameter `param`.
+    pub fn mentions_param(&self, param: &str) -> bool {
+        match self {
+            Self::Ref { param_args, .. } => param_args.iter().any(|a| a.mentions_param(param)),
+            Self::Presburger { pred, .. } => pred_mentions_param(pred, param),
+            Self::PolyAtLattice { poly, .. } => poly.mentions_param(param),
+            Self::Sublattice { dom, .. }
+            | Self::ShiftCoset { dom, .. }
+            | Self::Translate { dom, .. } => dom.mentions_param(param),
+            Self::Intersect(a, b) | Self::Union(a, b) | Self::Subtract(a, b) => {
+                a.mentions_param(param) || b.mentions_param(param)
+            }
+            Self::Empty(_) | Self::Universe(_) => false,
+        }
+    }
+
     /// Replace free uses of a static coset variable with its representative.
     pub fn substitute_coset_var(
         &self,
@@ -836,6 +985,27 @@ impl DomExpr {
 }
 
 impl Ty {
+    /// Whether this value references the symbolic parameter `param`.
+    pub fn mentions_param(&self, param: &str) -> bool {
+        match self {
+            Self::Index(dom) => dom.mentions_param(param),
+            Self::Table { dom, elem, .. } => {
+                dom.mentions_param(param) || elem.mentions_param(param)
+            }
+            Self::CosetTable { elem, .. } => elem.mentions_param(param),
+            Self::Bandlimited { poly, window, .. } => {
+                poly.mentions_param(param) || window.mentions_param(param)
+            }
+            Self::Tuple(items) => items.iter().any(|t| t.mentions_param(param)),
+            Self::Int
+            | Self::Float
+            | Self::Complex
+            | Self::Bool
+            | Self::VecR { .. }
+            | Self::Coset(_) => false,
+        }
+    }
+
     /// Replace free uses of a static coset variable with its representative.
     pub fn substitute_coset_var(
         &self,
@@ -1092,13 +1262,19 @@ impl Substitution<'_> {
             | E::Var(_)
             | E::LatticeCoord { .. }
             | E::IndexToVecR(_)
+            | E::LatticeInvariant { .. }
             | E::LatticeDet(_) => {}
             E::VecLit { elements, .. } | E::Tuple(elements) | E::Call { args: elements, .. } => {
                 for element in elements {
                     self.expr(element);
                 }
             }
-            E::Unary(_, x) | E::TupleField(x, _) | E::CosetToVecR(x) | E::BandlimitedSamples(x) => {
+            E::Unary(_, x)
+            | E::TupleField(x, _)
+            | E::CosetToVecR(x)
+            | E::BandlimitedResample { field: x, .. }
+            | E::BandlimitedModulate { field: x, .. }
+            | E::BandlimitedSamples(x) => {
                 self.expr(x);
             }
             E::CosetCharacter {
@@ -1111,6 +1287,12 @@ impl Substitution<'_> {
                 index: rhs,
             }
             | E::Binary(_, lhs, rhs)
+            | E::BandlimitedScale {
+                scalar: lhs,
+                field: rhs,
+            }
+            | E::BandlimitedAdd { lhs, rhs, .. }
+            | E::BandlimitedInner { lhs, rhs }
             | E::BandlimitedMulResample { lhs, rhs, .. }
             | E::BandlimitedEval {
                 field: lhs,
@@ -1118,6 +1300,12 @@ impl Substitution<'_> {
             } => {
                 self.expr(lhs);
                 self.expr(rhs);
+            }
+            E::LetParam { name, value, body } => {
+                self.expr(value);
+                if !self.shadows(name) {
+                    self.expr(body);
+                }
             }
             E::Let {
                 ty,
@@ -1385,6 +1573,96 @@ mod tests {
             id: TARGET,
             param_args: vec![],
         }
+    }
+
+    #[test]
+    fn field_parameters_follow_bounds_dilation_and_nonzero_halfspace_columns() {
+        let space = SpaceId(0);
+        let poly = PolyExpr::DilateParam {
+            poly: Box::new(PolyExpr::ParamBox {
+                space,
+                bounds: vec![(ParamAff::var("lo"), ParamAff::var("hi"))],
+                half_open: true,
+            }),
+            param: "scale".into(),
+        };
+        let window = PolyExpr::HalfSpaces {
+            space,
+            param_names: vec!["unused".into(), "width".into()],
+            halfspaces: vec![ParamHalfSpace::new(
+                RatVec::from_ints(&[1]),
+                RatVec::from_ints(&[0, -1]),
+                ConstraintRel::Le,
+                Rat::zero(),
+            )],
+        };
+        let field = Ty::Bandlimited {
+            poly,
+            lattice: LatticeId(0),
+            window,
+        };
+        for name in ["lo", "hi", "scale", "width"] {
+            assert!(field.mentions_param(name));
+        }
+        assert!(!field.mentions_param("unused"));
+        assert!(!field.mentions_param("absent"));
+    }
+
+    #[test]
+    fn table_parameters_follow_domain_arguments_and_nested_predicates() {
+        use PresburgerExpr as X;
+        use PresburgerPred as P;
+        let dom = DomExpr::Ref {
+            id: DomId(0),
+            param_args: vec![ParamAff {
+                terms: vec![("n".into(), 2), ("zero".into(), 0)],
+                constant: 1,
+            }],
+        };
+        let indices = DomExpr::Presburger {
+            lattice: LatticeId(0),
+            param_names: vec!["m".into(), "unused".into()],
+            pred: P::Not(Box::new(P::NotEqual(
+                X::Coord(0),
+                X::Mod(Box::new(X::Param("m".into())), 3),
+            ))),
+        };
+        let table = Ty::Table {
+            dom,
+            elem: Box::new(Ty::Index(indices)),
+            layout: LayoutHint::Affine,
+        };
+        assert!(table.mentions_param("n"));
+        assert!(table.mentions_param("m"));
+        assert!(!table.mentions_param("zero"));
+        assert!(!table.mentions_param("unused"));
+    }
+
+    #[test]
+    fn let_param_shadows_cosets_only_in_its_body() {
+        let bind = |name: &str, value, body| {
+            Expr::new(E::LetParam {
+                name: name.into(),
+                value: Box::new(value),
+                body: Box::new(body),
+            })
+        };
+        let subst = |e: &Expr| e.substitute_coset_var("g", C, &[2], &RatVec::from_ints(&[3]));
+        let g = Expr::var("g");
+        let lit = subst(&g);
+        assert_ne!(lit, g);
+        assert_eq!(
+            subst(&bind("g", g.clone(), g.clone())),
+            bind("g", lit.clone(), g.clone())
+        );
+        assert_eq!(subst(&bind("n", g.clone(), g)), bind("n", lit.clone(), lit));
+        let volume = |poly| Expr::new(E::Vol(poly));
+        let replacement = PolyExpr::Empty(SpaceId(0));
+        let expr = bind("n", volume(placeholder()), volume(placeholder()));
+        assert_eq!(
+            expr.substitute_poly_ref(TARGET, &replacement),
+            bind("n", volume(replacement.clone()), volume(replacement))
+        );
     }
 
     #[test]
