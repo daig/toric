@@ -123,8 +123,13 @@ impl Lattice {
     }
 
     pub fn from_congruence_set(space: AmbientSpace, set: &isl::BasicSet) -> GeomResult<Self> {
+        Self::standard(space).sublattice_from_congruence_set(set)
+    }
+
+    /// Restrict this lattice to ambient integer points satisfying the given constraints.
+    pub fn sublattice_from_congruence_set(&self, set: &isl::BasicSet) -> GeomResult<Self> {
         let invalid = |message: &str| GeomError::NonLinearLatticeSet(message.into());
-        let dim = space.dim();
+        let dim = self.dim();
         if set.space().n_param() != 0 || set.is_rational() {
             return Err(invalid("expected a non-parametric integer set"));
         }
@@ -134,6 +139,22 @@ impl Lattice {
                 actual: set.set_space().n_set(),
             });
         }
+        let (matrix, denominator) = self.basis.clear_denominators();
+        let denominator = Rat::from(denominator).to_isl_val(set.ctx())?;
+        let mut joint = set.clone().insert_set_dims(0, dim);
+        for (i, row) in matrix.into_iter().enumerate() {
+            let mut eq = isl::Constraint::equality_zero(joint.local_space().clone())
+                .set_coefficient(LocalSpaceDim::Set, dim + i, denominator.clone());
+            for (j, entry) in row.into_iter().enumerate() {
+                eq = eq.set_coefficient(
+                    LocalSpaceDim::Set,
+                    j,
+                    Rat::from(-entry).to_isl_val(set.ctx())?,
+                );
+            }
+            joint = joint.add_constraint(eq);
+        }
+        let set = joint.project_out(SetDim::Set, dim, dim)?;
         let mut origin = set.clone();
         for i in 0..dim {
             origin = origin.fix_si(SetDim::Set, i, 0)?;
@@ -165,19 +186,18 @@ impl Lattice {
         }
         let (hnf, _, _) = projected.left_hermite(false);
         let square = hnf.drop_cols(dim..);
-        let basis = RatMat::from_isl_int_mat(&square, &BigInt::one())?;
-        let lattice = Self::from_cols(space, basis)?;
+        let k_basis = RatMat::from_isl_int_mat(&square, &BigInt::one())?;
         // The equalities imply membership in the projected kernel. Conversely,
         // every integer coordinate vector must map into the original set.
         // This also checks inequalities and implicit floor-division definitions.
         let transform = isl::IntMat::identity(set.ctx(), 1).block_diagonal(square);
-        let preimage = set.clone().preimage_mat(transform)?;
+        let preimage = set.preimage_mat(transform)?;
         if !preimage.is_universe()? {
             return Err(invalid(
                 "inequalities or local divisions restrict the lattice",
             ));
         }
-        Ok(lattice)
+        Self::from_cols(self.space.clone(), self.basis.mul_mat(&k_basis)?)
     }
 
     pub fn checkerboard_d(dim: usize) -> GeomResult<Self> {
@@ -559,6 +579,33 @@ mod tests {
         for dim in 0..=6 {
             check_dual(&Lattice::standard(AmbientSpace::euclidean(dim)));
         }
+    }
+
+    #[test]
+    fn ambient_congruences_on_rational_basis() -> GeomResult<()> {
+        let ctx = isl::Context::new();
+        let base = Lattice::from_cols(
+            AmbientSpace::hexagonal_a2(),
+            RatMat::from_rows(vec![
+                vec![Rat::new(1, 2), Rat::new(1, 3)],
+                vec![Rat::zero(), Rat::from(2)],
+            ])?,
+        )?;
+        let set = ctx
+            .read_basic_set("{ [x,y] : exists a : x+y=5*a }")
+            .unwrap();
+        let sub = base.sublattice_from_congruence_set(&set)?;
+        assert_eq!(sub.space(), base.space());
+        for i in -10..=10 {
+            for j in -10..=10 {
+                let x = RatVec::new(vec![Rat::new(i, 2), Rat::from(j)]);
+                assert_eq!(
+                    sub.contains_point(&x)?,
+                    i % 2 == 0 && (i / 2 + j) % 5 == 0 && base.contains_point(&x)?
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

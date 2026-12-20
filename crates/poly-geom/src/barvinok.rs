@@ -1311,7 +1311,9 @@ pub fn ehrhart_lex_rank(dom: &Dom) -> GeomResult<PwQPolynomial> {
     let rank_dom = Dom::from_lattice_coords(dom.lattice().clone(), names, predecessor)?;
     Ok(ehrhart_card(&rank_dom)?
         .move_dims(SetDim::Set, 0, SetDim::Param, m..m + d)
-        .reset_domain_space(dom.raw_coords().space())?)
+        .reset_domain_space(dom.raw_coords().space())?
+        .intersect_domain(dom.raw_coords().clone())?
+        .coalesce()?)
 }
 
 #[cfg(test)]
@@ -1405,6 +1407,17 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn triangular_rank_chambers_stay_in_domain() -> GeomResult<()> {
+        let dom = domain("[N] -> { [i,j] : 0<=j<=i<N }", &["N"], 2);
+        let rank = ehrhart_lex_rank(&dom)?;
+        assert!(rank.pieces().len() > 0);
+        for (chamber, _) in rank.pieces() {
+            assert!(chamber.subtract(dom.raw_coords().clone())?.is_empty()?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn lex_rank() {
         let dom = domain("[N] -> { [i,j] : 0<=j<=i<N }", &["N"], 2);

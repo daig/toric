@@ -1,8 +1,9 @@
 //! Continuous polytope Fourier transform `hat(1_P)(xi)` via Brion's vertex theorem,
 //! Opitz divided-difference smoothing, and Robins' face-poset Combinatorial Divergence.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
 
 use isl::BasicSet;
 
@@ -137,7 +138,7 @@ fn opitz(phases: &[f64]) -> Complex {
     result[0][n - 1] * Complex::exp_i(mean)
 }
 
-/// A face of a convex piece, with coordinate Euclidean Hausdorff measure.
+/// A face of a convex piece, with ambient Hausdorff measure.
 #[derive(Clone, Debug)]
 pub struct FaceNode {
     pub dim: usize,
@@ -154,24 +155,18 @@ pub struct FacePoset {
     pub faces: Vec<FaceNode>,
 }
 
-fn project(v: &[f64], basis: &[Vec<f64>]) -> Vec<f64> {
-    let mut p = vec![0.0; v.len()];
-    for u in basis {
-        let c = dot(v, u);
-        for (x, y) in p.iter_mut().zip(u) {
-            *x += c * y;
-        }
-    }
-    p
-}
-
 impl FacePoset {
     /// Evaluate Robins' combinatorial divergence recurrence in coordinate space.
     pub fn eval_combinatorial_divergence(&self, eta: &[f64], tol: f64) -> Complex {
         let mut values = Vec::with_capacity(self.faces.len());
         for face in &self.faces {
-            let p = project(eta, &face.linear_basis);
-            let norm_squared = dot(&p, &p);
+            // eta is the covector G xi. Its pairings with a G-orthonormal
+            // basis are the components of the tangential projection.
+            let norm_squared = face
+                .linear_basis
+                .iter()
+                .map(|u| dot(eta, u).powi(2))
+                .sum::<f64>();
             let value = if face.dim == 0 || norm_squared.sqrt() <= tol {
                 Complex::exp_i(-TAU * dot(eta, &face.sample_point)).scale(face.hausdorff_volume)
             } else {
@@ -179,7 +174,7 @@ impl FacePoset {
                     .facets
                     .iter()
                     .fold(Complex::ZERO, |sum, (index, normal)| {
-                        sum + values[*index] * dot(&p, normal)
+                        sum + values[*index] * dot(eta, normal)
                     });
                 sum / Complex::new(0.0, -TAU * norm_squared)
             };
@@ -305,12 +300,12 @@ fn vertices(basic: &BasicSet, d: usize) -> GeomResult<Vec<RatVec>> {
 
 /// Exact Gram-Schmidt determines affine rank and prevents spurious basis vectors
 /// from floating-point residuals on lower-dimensional faces.
-fn orthogonal_basis(points: &[RatVec]) -> GeomResult<Vec<RatVec>> {
+fn orthogonal_basis(space: &AmbientSpace, points: &[RatVec]) -> GeomResult<Vec<RatVec>> {
     let mut basis: Vec<RatVec> = Vec::new();
     for point in &points[1..] {
         let mut v = point.sub(&points[0])?;
         for u in &basis {
-            v = v.sub(&u.scale(&(v.dot(u)? / u.dot(u)?)))?;
+            v = v.sub(&u.scale(&(space.inner_product(&v, u)? / space.inner_product(u, u)?)))?;
         }
         if !v.is_zero() {
             basis.push(v);
@@ -319,7 +314,7 @@ fn orthogonal_basis(points: &[RatVec]) -> GeomResult<Vec<RatVec>> {
     Ok(basis)
 }
 
-fn unit(v: &RatVec) -> GeomResult<Vec<f64>> {
+fn unit(space: &AmbientSpace, v: &RatVec) -> GeomResult<Vec<f64>> {
     // Scale exactly before conversion to avoid underflow in the squared norm.
     let max = v
         .as_slice()
@@ -327,8 +322,9 @@ fn unit(v: &RatVec) -> GeomResult<Vec<f64>> {
         .map(Rat::abs)
         .max()
         .unwrap_or_else(Rat::zero);
-    let v = v.scale(&max.inv()?).to_f64_vec();
-    let norm = dot(&v, &v).sqrt();
+    let v = v.scale(&max.inv()?);
+    let norm = space.inner_product(&v, &v)?.to_f64().sqrt();
+    let v = v.to_f64_vec();
     Ok(v.iter().map(|x| x / norm).collect())
 }
 
@@ -336,91 +332,146 @@ fn subset(a: &[usize], b: &[usize]) -> bool {
     a.iter().all(|i| b.binary_search(i).is_ok())
 }
 
-/// Pulling triangulation using the already triangulated facets.
-fn compile_faces(piece: &BasicSet, d: usize) -> GeomResult<(FacePoset, Vec<FourierSimplex>)> {
-    let points = vertices(piece, d)?;
-    let root: Vec<_> = (0..points.len()).collect();
-    let mut sets = BTreeSet::from([root]);
-    for h in halfspaces(piece) {
-        let mut tight = Vec::new();
-        for (i, v) in points.iter().enumerate() {
-            if h.coeffs.dot(v)? == h.rhs {
-                tight.push(i);
-            }
-        }
-        let intersections: Vec<Vec<usize>> = sets
-            .iter()
-            .map(|s| {
-                s.iter()
-                    .copied()
-                    .filter(|i| tight.binary_search(i).is_ok())
-                    .collect()
-            })
-            .filter(|s: &Vec<usize>| !s.is_empty())
-            .collect();
-        sets.extend(intersections);
-    }
-    let mut data = Vec::new();
-    for indices in sets {
-        let vs: Vec<_> = indices.iter().map(|&i| points[i].clone()).collect();
-        let basis = orthogonal_basis(&vs)?;
-        data.push((indices, vs, basis));
-    }
-    data.sort_by_key(|(_, _, basis)| basis.len());
+#[derive(Clone, Debug)]
+struct Incidence {
+    points: Vec<RatVec>,
+    tight: Vec<Vec<usize>>,
+}
 
-    let mut faces: Vec<FaceNode> = Vec::new();
-    let mut triangulations: Vec<Vec<Vec<RatVec>>> = Vec::new();
-    for (i, (indices, vs, basis)) in data.iter().enumerate() {
-        let dim = basis.len();
-        let mut boundary = Vec::new();
-        let mut simplices = Vec::new();
-        if dim == 0 {
-            simplices.push(vec![vs[0].clone()]);
+#[derive(Default)]
+struct Triangulation {
+    simplices: Vec<Vec<usize>>,
+    facets: Vec<Vec<usize>>,
+}
+
+impl Incidence {
+    fn new(piece: &BasicSet, d: usize) -> GeomResult<Self> {
+        let points = vertices(piece, d)?;
+        let mut tight = Vec::new();
+        for h in halfspaces(piece) {
+            let mut indices = Vec::new();
+            for (i, v) in points.iter().enumerate() {
+                if h.coeffs.dot(v)? == h.rhs {
+                    indices.push(i);
+                }
+            }
+            tight.push(indices);
+        }
+        Ok(Self { points, tight })
+    }
+
+    // Facets are the maximal proper intersections with supporting hyperplanes.
+    // Pulling only needs facets opposite the first vertex unless building the poset.
+    fn triangulate(
+        &self,
+        face: &[usize],
+        all: bool,
+        cache: &mut BTreeMap<Vec<usize>, Triangulation>,
+    ) {
+        if cache.contains_key(face) {
+            return;
+        }
+        let mut result = Triangulation::default();
+        if face.len() == 1 {
+            result.simplices.push(face.to_vec());
         } else {
-            for (j, (sub, sub_vs, sub_basis)) in data[..i].iter().enumerate() {
-                if sub_basis.len() + 1 != dim || !subset(sub, indices) {
+            let candidates: BTreeSet<Vec<usize>> = self
+                .tight
+                .iter()
+                .filter(|h| all || h.binary_search(&face[0]).is_err())
+                .map(|h| {
+                    face.iter()
+                        .copied()
+                        .filter(|i| h.binary_search(i).is_ok())
+                        .collect()
+                })
+                .filter(|f: &Vec<usize>| !f.is_empty() && f.len() < face.len())
+                .collect();
+            for facet in &candidates {
+                if candidates
+                    .iter()
+                    .any(|g| g.len() > facet.len() && subset(facet, g))
+                {
                     continue;
                 }
+                self.triangulate(facet, all, cache);
+                if facet[0] != face[0] {
+                    for base in &cache[facet].simplices {
+                        let mut simplex = base.clone();
+                        simplex.push(face[0]);
+                        result.simplices.push(simplex);
+                    }
+                }
+                if all {
+                    result.facets.push(facet.clone());
+                }
+            }
+        }
+        cache.insert(face.to_vec(), result);
+    }
+
+    fn vertices(&self, indices: &[usize]) -> Vec<RatVec> {
+        indices.iter().map(|&i| self.points[i].clone()).collect()
+    }
+
+    fn compile_faces(&self, space: &AmbientSpace) -> GeomResult<FacePoset> {
+        let root: Vec<_> = (0..self.points.len()).collect();
+        let mut cache = BTreeMap::new();
+        self.triangulate(&root, true, &mut cache);
+        let mut data: Vec<_> = cache.into_iter().collect();
+        data.sort_by_key(|(_, t)| t.simplices[0].len());
+        let mut faces = Vec::new();
+        let mut face_index = BTreeMap::new();
+        for (indices, triangulation) in data {
+            let vs = self.vertices(&indices);
+            let basis = orthogonal_basis(space, &vs)?;
+            let dim = basis.len();
+            let mut boundary = Vec::new();
+            for sub in triangulation.facets {
                 let apex = indices
                     .iter()
                     .find(|k| sub.binary_search(k).is_err())
                     .unwrap();
-                let mut outward = sub_vs[0].sub(&points[*apex])?;
+                let mut outward = self.points[sub[0]].sub(&self.points[*apex])?;
+                let (j, sub_basis): &(usize, Vec<RatVec>) = &face_index[&sub];
                 for u in sub_basis {
-                    outward = outward.sub(&u.scale(&(outward.dot(u)? / u.dot(u)?)))?;
+                    outward = outward.sub(&u.scale(
+                        &(space.inner_product(&outward, u)? / space.inner_product(u, u)?),
+                    ))?;
                 }
-                boundary.push((j, unit(&outward)?));
-                if sub.binary_search(&indices[0]).is_err() {
-                    for simplex in &triangulations[j] {
-                        let mut simplex = simplex.clone();
-                        simplex.push(vs[0].clone());
-                        simplices.push(simplex);
-                    }
-                }
+                boundary.push((*j, unit(space, &outward)?));
             }
+            let mut volume = 0.0;
+            for simplex in triangulation.simplices {
+                volume += if dim == 0 {
+                    1.0
+                } else {
+                    let e = edges(&self.vertices(&simplex))?;
+                    e.transpose()
+                        .mul_mat(space.gram())?
+                        .mul_mat(&e)?
+                        .det()?
+                        .to_f64()
+                        .sqrt()
+                        / factorial(dim)
+                };
+            }
+            let linear_basis = basis
+                .iter()
+                .map(|v| unit(space, v))
+                .collect::<GeomResult<_>>()?;
+            face_index.insert(indices, (faces.len(), basis));
+            faces.push(FaceNode {
+                dim,
+                sample_point: vs[0].to_f64_vec(),
+                vertices: vs,
+                hausdorff_volume: volume,
+                linear_basis,
+                facets: boundary,
+            });
         }
-        let mut volume = 0.0;
-        for simplex in &simplices {
-            let e = edges(simplex)?;
-            volume += e.transpose().mul_mat(&e)?.det()?.to_f64().sqrt() / factorial(dim);
-        }
-        faces.push(FaceNode {
-            dim,
-            vertices: vs.clone(),
-            hausdorff_volume: volume,
-            linear_basis: basis.iter().map(unit).collect::<GeomResult<_>>()?,
-            sample_point: vs[0].to_f64_vec(),
-            facets: boundary,
-        });
-        triangulations.push(simplices);
+        Ok(FacePoset { faces })
     }
-    let simplices = triangulations
-        .pop()
-        .unwrap_or_default()
-        .into_iter()
-        .map(FourierSimplex::new)
-        .collect::<GeomResult<_>>()?;
-    Ok((FacePoset { faces }, simplices))
 }
 
 /// Compiled continuous Fourier transform of a bounded rational NNC polytope.
@@ -428,7 +479,8 @@ fn compile_faces(piece: &BasicSet, d: usize) -> GeomResult<(FacePoset, Vec<Fouri
 pub struct PolyFourier {
     space: AmbientSpace,
     simplices: Vec<FourierSimplex>,
-    face_posets: Vec<FacePoset>,
+    pieces: Vec<Incidence>,
+    face_posets: OnceLock<Vec<FacePoset>>,
     vertex_cones: Vec<BrionVertexCone>,
     gram: Vec<Vec<f64>>,
     sqrt_gram_det: f64,
@@ -450,16 +502,20 @@ impl PolyFourier {
         let mut result = Self {
             space,
             simplices: Vec::new(),
-            face_posets: Vec::new(),
+            pieces: Vec::new(),
+            face_posets: OnceLock::new(),
             vertex_cones: Vec::new(),
             gram,
             sqrt_gram_det,
             volume: 0.0,
         };
         for basic in disjoint_pieces(poly)? {
-            let (poset, simplices) = compile_faces(&basic, d)?;
-            result.face_posets.push(poset);
-            for simplex in simplices {
+            let piece = Incidence::new(&basic, d)?;
+            let root: Vec<_> = (0..piece.points.len()).collect();
+            let mut cache = BTreeMap::new();
+            piece.triangulate(&root, false, &mut cache);
+            for indices in &cache[&root].simplices {
+                let simplex = FourierSimplex::new(piece.vertices(indices))?;
                 for (j, vertex) in simplex.vertices.iter().enumerate() {
                     let edges = simplex
                         .exact_vertices
@@ -476,6 +532,7 @@ impl PolyFourier {
                 }
                 result.simplices.push(simplex);
             }
+            result.pieces.push(piece);
         }
         let det_sum = result
             .simplices
@@ -499,7 +556,16 @@ impl PolyFourier {
         &self.simplices
     }
     pub fn face_posets(&self) -> &[FacePoset] {
-        &self.face_posets
+        self.face_posets.get_or_init(|| {
+            self.pieces
+                .iter()
+                .map(|piece| {
+                    piece
+                        .compile_faces(&self.space)
+                        .expect("validated incidence and positive definite metric")
+                })
+                .collect()
+        })
     }
     pub fn vertex_cones(&self) -> &[BrionVertexCone] {
         &self.vertex_cones
@@ -546,13 +612,9 @@ impl PolyFourier {
     pub fn eval_combinatorial_divergence(&self, xi: &[f64], tol: f64) -> GeomResult<Complex> {
         let eta = self.coordinate_frequency(xi)?;
         check_tolerance(tol)?;
-        Ok(self
-            .face_posets
-            .iter()
-            .fold(Complex::ZERO, |sum, f| {
-                sum + f.eval_combinatorial_divergence(&eta, tol)
-            })
-            .scale(self.sqrt_gram_det))
+        Ok(self.face_posets().iter().fold(Complex::ZERO, |sum, f| {
+            sum + f.eval_combinatorial_divergence(&eta, tol)
+        }))
     }
 
     pub fn eval_brion_generic(&self, xi: &[f64], tol: f64) -> GeomResult<Option<Complex>> {
@@ -709,6 +771,37 @@ mod tests {
             close(actual, quadrature(&f.simplices()[0], &xi), 1e-11);
             assert!((actual - limit).norm() <= 3.0 * TAU * delta + 1e-12);
         }
+    }
+
+    #[test]
+    fn lazy_hexagonal_faces() -> GeomResult<()> {
+        let ctx = Context::new();
+        let poly = NncPoly::box_closed(
+            &ctx,
+            AmbientSpace::hexagonal_a2(),
+            &[(Rat::zero(), Rat::one()), (Rat::zero(), Rat::one())],
+        )?;
+        let f = PolyFourier::compile(&poly)?;
+        let xi = [0.21, -0.13];
+        let expected = f.eval(&xi)?;
+        assert!(f.face_posets.get().is_none());
+        close(
+            f.eval_combinatorial_divergence(&xi, 1e-12)?,
+            expected,
+            1e-12,
+        );
+        let faces = &f.face_posets()[0].faces;
+        let root = faces.last().unwrap();
+        assert!((root.hausdorff_volume - 3.0_f64.sqrt() / 2.0).abs() < 1e-12);
+        assert_eq!(root.facets.len(), 4);
+        for (j, n) in &root.facets {
+            let edge = &faces[*j];
+            let gn = [n[0] + 0.5 * n[1], n[1] + 0.5 * n[0]];
+            assert!((dot(&gn, n) - 1.0).abs() < 1e-12);
+            assert!(dot(&gn, &edge.linear_basis[0]).abs() < 1e-12);
+            assert!((edge.hausdorff_volume - 1.0).abs() < 1e-12);
+        }
+        Ok(())
     }
 
     #[test]

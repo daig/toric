@@ -83,7 +83,13 @@ pub fn packs(poly: &NncPoly, lattice: &Lattice) -> GeomResult<Result<(), Overlap
     validate(poly, lattice, "packs")?;
     // Taking interiors first also handles unions and lower-dimensional pieces.
     let interior = poly.interior()?;
-    let diff_int = interior.minkowski_diff(&interior)?;
+    let diff_int = if interior.live_pieces()?.len() <= 1
+        && interior.is_equal(&interior.scale(&Rat::from_int(-1))?)?
+    {
+        interior.scale(&Rat::from_int(2))?
+    } else {
+        interior.minkowski_diff(&interior)?
+    };
     let hits = diff_int.at(lattice)?.subtract(&Dom::singleton(
         poly.ctx(),
         lattice.clone(),
@@ -170,4 +176,51 @@ pub fn tiles(
         }
     }
     Ok(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AmbientSpace;
+
+    #[test]
+    fn d5_packs_within_budget() -> GeomResult<()> {
+        let ctx = isl::Context::new();
+        let d5 = Lattice::checkerboard_d(5)?;
+        ctx.with_max_operations(500_000, |ctx| {
+            assert!(packs(&d5.voronoi_cell(ctx)?, &d5)?.is_ok());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn asymmetric_interiors_and_packing() -> GeomResult<()> {
+        let ctx = isl::Context::new();
+        let space = AmbientSpace::euclidean(2);
+        let triangle = NncPoly::from_vertices(
+            &ctx,
+            space.clone(),
+            &[
+                RatVec::zeros(2),
+                RatVec::from_ints(&[1, 0]),
+                RatVec::from_ints(&[0, 1]),
+            ],
+        )?;
+        let union = triangle.union(&triangle.translate(&RatVec::from_ints(&[2, 0]))?)?;
+        let lattice = Lattice::standard(space);
+        let zero = Dom::singleton(&ctx, lattice.clone(), &RatVec::zeros(2))?;
+        for poly in [triangle, union] {
+            let interior = poly.complement()?.closure()?.complement()?;
+            assert!(poly.interior()?.is_equal(&interior)?);
+            let hits = interior
+                .minkowski_diff(&interior)?
+                .at(&lattice)?
+                .subtract(&zero)?;
+            assert_eq!(
+                packs(&poly, &lattice)?.is_ok(),
+                hits.sample_point()?.is_none()
+            );
+        }
+        Ok(())
+    }
 }

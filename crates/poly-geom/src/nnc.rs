@@ -258,22 +258,38 @@ impl NncPoly {
         vertices: &[RatVec],
     ) -> GeomResult<Self> {
         let dim = space.dim();
-        let mut result = Self::empty(ctx, space);
         for v in vertices {
             check_dim(dim, v.len())?;
-            let constraints = (0..dim)
-                .map(|i| HalfSpace::eq(RatVec::unit(dim, i), v[i].clone()))
-                .collect::<Vec<_>>();
-            result = result.union(&Self::from_halfspaces(
-                ctx,
-                result.space.clone(),
-                &constraints,
-            )?)?;
         }
-        if !vertices.is_empty() {
-            result.set = Set::from_basic_set(result.set.convex_hull()?.set_rational(true));
+        if vertices.is_empty() {
+            return Ok(Self::empty(ctx, space));
         }
-        Ok(result)
+        let coords = ctx.set_space(0, dim);
+        let mut points = empty_set(coords.clone());
+        for v in vertices {
+            let mut point = BasicSet::universe(coords.clone()).set_rational(true);
+            for i in 0..dim {
+                let eq = Constraint::equality_zero(coords.clone())
+                    .set_constant(Rat::from(-v[i].num()).to_isl_val(ctx)?)
+                    .set_coefficient(
+                        LocalSpaceDim::Set,
+                        i,
+                        Rat::from(v[i].den().clone()).to_isl_val(ctx)?,
+                    );
+                point = point.add_constraint(eq);
+            }
+            points = points.union(Set::from_basic_set(point))?;
+        }
+        let hull = points
+            .convex_hull()?
+            .set_rational(true)
+            .insert_set_dims(dim, 1);
+        let bounds = slack_bounds(hull.set_space());
+        Ok(Self {
+            space,
+            param_names: Vec::new(),
+            set: Set::from_basic_set(hull.intersect(bounds)?),
+        })
     }
 
     fn box_impl(
@@ -473,7 +489,47 @@ impl NncPoly {
         Ok(self.with_set(result))
     }
 
+    pub(crate) fn live_pieces(&self) -> GeomResult<Vec<BasicSet>> {
+        let mut pieces = Vec::new();
+        for basic in self.set.basic_sets() {
+            if self.live(&basic)? {
+                pieces.push(basic);
+            }
+        }
+        Ok(pieces)
+    }
+
     pub fn interior(&self) -> GeomResult<Self> {
+        if self.n_params() == 0 {
+            let mut pieces = self.live_pieces()?;
+            let empty = || Self::empty(self.ctx(), self.space.clone());
+            if pieces.is_empty() {
+                return Ok(empty());
+            }
+            if pieces.len() == 1 {
+                let piece = self.with_set(Set::from_basic_set(pieces.pop().unwrap()));
+                let mut open = slack_bounds(self.set.set_space());
+                for basic in piece.closure_rational_set()?.basic_sets() {
+                    for c in basic
+                        .detect_equalities()?
+                        .remove_redundancies()?
+                        .constraints()
+                    {
+                        if c.is_equality() {
+                            return Ok(empty());
+                        }
+                        let mut coefficients = row(&c);
+                        coefficients.push(Rat::from(-1));
+                        open = add_row(open, coefficients, false)?;
+                    }
+                }
+                return Ok(if self.live(&open)? {
+                    self.with_set(Set::from_basic_set(open))
+                } else {
+                    empty()
+                });
+            }
+        }
         self.complement()?.closure()?.complement()
     }
 
@@ -873,6 +929,44 @@ mod tests {
                 assert_eq!(fiber.count_val().unwrap(), ctx.val(count));
             }
         }
+    }
+
+    #[test]
+    fn hull_before_lifting() -> GeomResult<()> {
+        let ctx = Context::new();
+        let space = AmbientSpace::euclidean(3);
+        let reeve = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 17]].map(|v| RatVec::from_ints(&v));
+        let tetra = ctx.with_max_operations(12_000, |ctx| {
+            NncPoly::from_vertices(ctx, space.clone(), &reeve)
+        })?;
+        assert_eq!(tetra.coord_volume()?, Rat::new(17, 6));
+        let perm = [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ]
+        .map(|v| RatVec::from_ints(&v));
+        let segment = [
+            RatVec::new(vec![Rat::new(1, 2), Rat::new(2, 3), Rat::zero()]),
+            RatVec::zeros(3),
+        ];
+        for points in [&segment[..1], &segment[..], &perm[..], &reeve[..]] {
+            let hull = NncPoly::from_vertices(&ctx, space.clone(), points)?;
+            let mut lifted = NncPoly::empty(&ctx, space.clone());
+            for v in points {
+                let eqs = (0..3)
+                    .map(|i| HalfSpace::eq(RatVec::unit(3, i), v[i].clone()))
+                    .collect::<Vec<_>>();
+                lifted = lifted.union(&NncPoly::from_halfspaces(&ctx, space.clone(), &eqs)?)?;
+            }
+            lifted.set = Set::from_basic_set(lifted.set.convex_hull()?.set_rational(true));
+            assert!(hull.is_equal(&lifted)?);
+            assert_eq!(hull.interior()?.is_empty()?, points.len() != 4);
+        }
+        Ok(())
     }
 
     #[test]
