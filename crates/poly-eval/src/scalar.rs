@@ -31,6 +31,20 @@ pub(super) fn unary(program: &Program, op: UnaryOp, value: Value) -> EvalResult<
             coset,
             coords: coset_group(program, coset)?.neg_coords(&coords)?,
         },
+        (Neg, Bandlimited(mut f)) => {
+            for v in f.samples.entries.values_mut() {
+                *v = Complex(-v.complex()?);
+            }
+            Bandlimited(f)
+        }
+        (Norm, Bandlimited(f)) => {
+            let det = program.lattice(f.lattice).lattice.det_f64()?;
+            let mut sum = 0.0;
+            for v in f.samples.entries.values() {
+                sum += v.complex()?.norm_sqr();
+            }
+            Float((det * sum).max(0.0).sqrt())
+        }
         (Neg, Int(v)) => Int(v.checked_neg().ok_or_else(|| invalid("integer overflow"))?),
         (Neg, Float(v)) => Float(-v),
         (Neg, Complex(v)) => Complex(-v),
@@ -83,6 +97,15 @@ pub(super) fn binary(program: &Program, op: BinaryOp, lhs: Value, rhs: Value) ->
                 _ => return Err(mismatch("coset operator")),
             };
             Coset { coset, coords }
+        }
+        (Add | Sub, Bandlimited(a), Bandlimited(b)) => a.add(program, &b, op == Sub)?,
+        (Mul, Bandlimited(f), c) | (Mul, c, Bandlimited(f)) => f.scale(c.promoted_complex()?)?,
+        (Div, Bandlimited(f), c) => {
+            let c = c.promoted_complex()?;
+            if c == poly_geom::Complex::ZERO {
+                return Err(EvalError::DivisionByZero);
+            }
+            f.scale(poly_geom::Complex::ONE / c)?
         }
         (Eq, a, b) => Bool(a == b),
         (Ne, a, b) => Bool(a != b),
