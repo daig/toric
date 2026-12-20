@@ -422,7 +422,7 @@ fn affine_phase_and_symbolic_coefficients() {
     let checked = check_program(&ctx, &p, TypeckOptions::default()).unwrap();
     assert!(matches!(
         checked.closed_sums[0].kind,
-        poly_typeck::AnalyticKind::Exponential { .. }
+        poly_typeck::AnalyticKind::Oscillatory(_)
     ));
     assert!(matches!(
         checked.closed_sums[1].kind,
@@ -916,17 +916,23 @@ fn exponential_metadata_uses_elaborated_body() {
     ));
     let checked = check(&p).unwrap();
     assert_eq!(checked.closed_sums.len(), 2);
-    let scaled = Expr::binary(
-        BinaryOp::Mul,
-        Expr::unary(UnaryOp::FloatToComplex, Expr::float(2.0)),
-        phase,
-    );
-    for (info, expected) in checked.closed_sums.iter().zip([neg, scaled]) {
-        let poly_typeck::AnalyticKind::Exponential { freq_expr_kind } = &info.kind else {
+    let ExprKind::Unary(_, theta) = phase.kind else {
+        panic!()
+    };
+    for info in &checked.closed_sums {
+        let poly_typeck::AnalyticKind::Oscillatory(plan) = &info.kind else {
             panic!()
         };
-        assert_eq!(*freq_expr_kind, expected.kind);
+        assert_eq!(plan.terms.len(), 1);
+        assert_eq!(plan.terms[0].phase.as_ref(), Some(theta.as_ref()));
     }
+    let poly_typeck::AnalyticKind::Oscillatory(plan) = &checked.closed_sums[1].kind else {
+        panic!()
+    };
+    assert_eq!(
+        plan.hoisted[0].1,
+        Expr::unary(UnaryOp::FloatToComplex, Expr::float(2.0))
+    );
 }
 
 #[test]
@@ -1001,4 +1007,236 @@ fn fourier_order_follows_elaborated_vector_scaling() {
     assert_eq!(out.fourier_kernels, 2);
     assert!((out.compiled_fourier[0].volume() - 1.0).abs() < 1e-10);
     assert!((out.compiled_fourier[1].volume() - 0.5).abs() < 1e-10);
+}
+
+fn coordinate(axis: usize) -> Expr {
+    Expr::new(ExprKind::LatticeCoord {
+        var: "k".into(),
+        axis,
+    })
+}
+fn theta(axis: usize) -> Expr {
+    Expr::unary(UnaryOp::IntToFloat, coordinate(axis))
+}
+fn closed(dom: &DomExpr, body: Expr) -> Expr {
+    Expr::new(ExprKind::ClosedSum {
+        var: "k".into(),
+        dom: dom.clone(),
+        body: Box::new(body),
+    })
+}
+fn weight_program(ty: Ty, body: Expr) -> Program {
+    let (mut p, dom, ..) = grid();
+    let mut f = function(ty, closed(&dom, body));
+    f.args.push(ArgDecl::new(
+        "dir",
+        Ty::VecR {
+            space: SpaceId(0),
+            dim: 2,
+        },
+    ));
+    f.args.push(ArgDecl::new("A", table(dom)));
+    p.add_function(f);
+    p
+}
+fn plan_of(info: &poly_typeck::AnalyticSumInfo) -> &analytic::OscillatoryPlan {
+    let poly_typeck::AnalyticKind::Oscillatory(plan) = &info.kind else {
+        panic!("expected oscillatory plan")
+    };
+    assert_eq!(plan.ret_ty, info.ret_ty);
+    assert!(
+        plan.terms
+            .iter()
+            .all(|t| !analytic::contains_free_var(&t.coeff, "k"))
+    );
+    plan
+}
+
+#[test]
+fn oscillatory_weights_and_projections() {
+    use BinaryOp::{Dot, Mul};
+    use UnaryOp::{Conj, Cos, Exp, ExpI, Im, Re, Sin};
+    let wave = Expr::unary(ExpI, theta(0));
+    let n = Expr::new(ExprKind::IndexToVecR("k".into()));
+    let cosine = Expr::unary(Cos, theta(0));
+    let imaginary = Expr::complex(poly_geom::Complex::new(0., 1.));
+    for (ty, body, count, degree) in [
+        (Ty::Complex, Expr::binary(Mul, theta(0), wave.clone()), 1, 1),
+        (
+            Ty::Complex,
+            Expr::binary(
+                Mul,
+                Expr::binary(Dot, n.clone(), Expr::var("dir")),
+                wave.clone(),
+            ),
+            2,
+            1,
+        ),
+        (
+            Ty::Complex,
+            Expr::binary(Mul, Expr::binary(Dot, n.clone(), n), wave.clone()),
+            3,
+            2,
+        ),
+        (
+            Ty::Complex,
+            Expr::unary(Exp, Expr::binary(Mul, imaginary, theta(0))),
+            1,
+            0,
+        ),
+        (Ty::Float, Expr::binary(Mul, theta(0), cosine.clone()), 2, 1),
+        (
+            Ty::Float,
+            Expr::binary(Mul, cosine, Expr::unary(Sin, theta(1))),
+            4,
+            0,
+        ),
+        (Ty::Float, Expr::unary(Re, wave.clone()), 2, 0),
+        (Ty::Float, Expr::unary(Im, wave.clone()), 2, 0),
+        (Ty::Complex, Expr::unary(Conj, wave), 1, 0),
+    ] {
+        let checked = check(&weight_program(ty.clone(), body)).unwrap();
+        let plan = plan_of(&checked.closed_sums[0]);
+        assert_eq!(plan.ret_ty, ty);
+        assert_eq!(plan.terms.len(), count);
+        assert!(
+            plan.terms
+                .iter()
+                .all(|t| t.phase.is_some() && t.powers.iter().sum::<usize>() == degree)
+        );
+    }
+}
+
+#[test]
+fn invariant_kernels_and_nested_sums() {
+    let kernel = Expr::new(ExprKind::FourierEval {
+        poly: triangle(),
+        arg: Box::new(Expr::var("dir")),
+        inverse: false,
+    });
+    let body = Expr::binary(
+        BinaryOp::Mul,
+        kernel.clone(),
+        Expr::unary(UnaryOp::Cos, theta(0)),
+    );
+    let checked = check(&weight_program(Ty::Complex, body)).unwrap();
+    let plan = plan_of(&checked.closed_sums[0]);
+    assert_eq!(checked.compiled_fourier.len(), 1);
+    assert_eq!(plan.hoisted.len(), 1);
+    assert_eq!(plan.hoisted[0].1, kernel);
+    assert_eq!(plan.terms.len(), 2);
+
+    let (_, dom, ..) = grid();
+    let inner = closed(&dom, coordinate(0));
+    assert!(!analytic::contains_free_var(&inner, "k"));
+    let body = Expr::binary(BinaryOp::Mul, inner, Expr::unary(UnaryOp::Cos, theta(0)));
+    let checked = check(&weight_program(Ty::Float, body)).unwrap();
+    assert_eq!(checked.closed_sums.len(), 2);
+    assert_eq!(plan_of(&checked.closed_sums[0]).hoisted.len(), 1);
+    assert_eq!(checked.closed_sums[1].ret_ty, Ty::Int);
+    assert!(matches!(
+        checked.closed_sums[1].kind,
+        poly_typeck::AnalyticKind::Polynomial(_)
+    ));
+}
+
+#[test]
+fn analytic_rejections_and_exact_high_degree() {
+    use BinaryOp::{Div, Mul};
+    use UnaryOp::{Cos, Exp, IntToFloat};
+    let high = (1..13).fold(coordinate(0), |p, _| Expr::binary(Mul, p, coordinate(0)));
+    let checked = check(&weight_program(Ty::Int, high.clone())).unwrap();
+    assert!(matches!(
+        checked.closed_sums[0].kind,
+        poly_typeck::AnalyticKind::Polynomial(_)
+    ));
+    for (ty, body) in [
+        (
+            Ty::Float,
+            Expr::unary(
+                Cos,
+                Expr::unary(IntToFloat, Expr::binary(Mul, coordinate(0), coordinate(0))),
+            ),
+        ),
+        (Ty::Float, Expr::unary(Exp, theta(0))),
+        (
+            Ty::Complex,
+            Expr::unary(
+                Exp,
+                Expr::binary(
+                    Mul,
+                    Expr::complex(poly_geom::Complex::new(1., 1.)),
+                    theta(0),
+                ),
+            ),
+        ),
+        (Ty::Float, Expr::binary(Div, Expr::float(1.), theta(0))),
+        (Ty::Float, Expr::unary(IntToFloat, read("A", &[0, 0]))),
+        (
+            Ty::Float,
+            Expr::binary(Mul, high, Expr::unary(Cos, theta(0))),
+        ),
+    ] {
+        let errors = check(&weight_program(ty, body)).unwrap_err();
+        assert!(
+            matches!(errors[0].kind, TypeErrorKind::NotAnalyticIntegrand { .. }),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn invariant_phase_hoists_follow_source_order() {
+    let first = Expr::unary(UnaryOp::Sin, Expr::float(0.25));
+    let second = Expr::unary(UnaryOp::Cos, Expr::float(0.75));
+    let phase = Expr::binary(BinaryOp::Mul, second.clone(), theta(0));
+    let body = Expr::binary(
+        BinaryOp::Mul,
+        first.clone(),
+        Expr::unary(UnaryOp::Sin, phase),
+    );
+    let mut p = weight_program(Ty::Float, body);
+    p.functions[0]
+        .args
+        .push(ArgDecl::new("__poly_hoist_0", Ty::Float));
+    let checked = check(&p).unwrap();
+    let plan = plan_of(&checked.closed_sums[0]);
+    assert_eq!(plan.hoisted.len(), 2);
+    assert_ne!(plan.hoisted[0].0, "__poly_hoist_0");
+    assert_eq!(plan.hoisted[0].1, first);
+    assert_eq!(plan.hoisted[1].1, second);
+    for term in &plan.terms {
+        assert!(analytic::contains_free_var(
+            term.phase.as_ref().unwrap(),
+            &plan.hoisted[1].0
+        ));
+    }
+    let div = Expr::binary(BinaryOp::Div, theta(0), Expr::float(2.));
+    let float = check(&weight_program(Ty::Float, div)).unwrap();
+    assert!(plan_of(&float.closed_sums[0]).terms[0].phase.is_none());
+}
+
+#[test]
+fn basis_columns_and_real_part_cancellation() {
+    let n = Expr::new(ExprKind::IndexToVecR("k".into()));
+    let mut p = weight_program(Ty::Float, Expr::binary(BinaryOp::Dot, n.clone(), n));
+    p.lattices[0].lattice =
+        Lattice::from_int_cols(AmbientSpace::euclidean(2), &[&[1, 2], &[0, 3]]).unwrap();
+    let checked = check(&p).unwrap();
+    let plan = plan_of(&checked.closed_sums[0]);
+    for (powers, value) in [([2, 0], 5.), ([0, 2], 9.)] {
+        let term = plan.terms.iter().find(|t| t.powers == powers).unwrap();
+        assert_eq!(
+            term.coeff,
+            Expr::unary(UnaryOp::FloatToComplex, Expr::float(value))
+        );
+    }
+    let linear = Expr::binary(
+        BinaryOp::Mul,
+        Expr::complex(poly_geom::Complex::new(1., 1.)),
+        theta(0),
+    );
+    let arg = Expr::binary(BinaryOp::Sub, linear, theta(0));
+    let checked = check(&weight_program(Ty::Complex, Expr::unary(UnaryOp::Exp, arg))).unwrap();
+    assert!(plan_of(&checked.closed_sums[0]).terms[0].phase.is_some());
 }
