@@ -673,3 +673,174 @@ fn facet_bindings_shadow_and_restore_outer_names() {
         Value::Tuple(vec![Value::Int(9), Value::Int(2), Value::Int(7)])
     );
 }
+
+const QUOTIENT: &str = r"
+lattice L2 = 2 * Z^2;
+coset C = Z^2 / L2;
+type CD = C.dual();
+dom Grid[N: Int | N >= 1] = { [i,j] : R^2 | 0 <= i < N and 0 <= j < N } @ Z^2;
+";
+
+fn checked_quotient(source: &str) -> Program {
+    checked(&[QUOTIENT, source].concat())
+}
+
+fn taps() -> Value {
+    Value::CosetTable {
+        coset: poly_ir::CosetId(0),
+        entries: (1..=4)
+            .map(|x| Value::Complex(Complex::new(f64::from(x), 0.5)))
+            .collect(),
+    }
+}
+
+#[test]
+fn finite_fourier_and_convolution() {
+    let p = checked_quotient(
+        r"
+        fn forward(f: C => Complex) -> CD => Complex {
+            for gamma in CD => sum g in C => f[g] * character(g, gamma)
+        }
+        fn inverse(f: CD => Complex) -> C => Complex {
+            for g in C => (sum gamma in C.dual() => f[gamma] * inv_character(g, gamma)) / card(C)
+        }
+        fn convolution(f: C => Complex, f2: C => Complex) -> C => Complex {
+            for g in C => sum h in C => f[h] * f2[g - h]
+        }
+        fn group() -> Int {
+            sum g in Z^2 / L2 => sum h in C =>
+                if g + h - h == g and -g + g == C::zero() and g != zero(C) {1} else {0}
+        }
+    ",
+    );
+    assert_eq!(p.cosets.len(), 2);
+    let ctx = isl::Context::new();
+    let apply = |name, args: &[Value]| eval_function(&ctx, &p, name, &[], args).unwrap();
+    assert_eq!(apply("group", &[]), Value::Int(12));
+    let spectrum = apply("forward", &[taps()]);
+    let recovered = apply("inverse", std::slice::from_ref(&spectrum));
+    let conv = apply("convolution", &[taps(), taps()]);
+    let transformed = apply("forward", &[conv]);
+    let samples = |v: Value| {
+        let Value::CosetTable { entries, .. } = v else {
+            panic!()
+        };
+        assert_eq!(entries.len(), 4);
+        entries.iter().map(complex).collect::<Vec<_>>()
+    };
+    for (actual, want) in samples(recovered).into_iter().zip(samples(taps())) {
+        assert!((actual - want).norm() < 1e-10);
+    }
+    for (actual, x) in samples(transformed).into_iter().zip(samples(spectrum)) {
+        assert!((actual - x * x).norm() < 1e-10);
+    }
+}
+
+#[test]
+fn periodic_indexing_and_closed_transform() {
+    let p = checked_quotient(
+        r"
+        fn split[N: Int | N >= 1](taps: C => Complex, xi: R^2) -> Complex {
+            coset_sum g in C => taps[g] *
+                (closed_sum x in (Grid[N] - g) @ L2 =>
+                    exp(2.0 * pi * i * dot(x + g.offset(), xi)))
+        }
+        fn brute(taps: C => Complex, xi: R^2) -> Complex {
+            sum n in Grid[7] => taps[C(n)] * exp(2.0 * pi * i * dot(n, xi))
+        }
+        fn by_axis(taps: C => Complex, xi: R^2) -> Complex {
+            sum [i, j] in Grid[7] => taps[C(i, j)] * exp_i(2.0 * pi * dot([i, j], xi))
+        }
+        fn phases() -> Int {
+            let a = for [i, j] in Grid[8] => 10*i+j;
+            sum g in C => sum x in Grid[8] @ L2 => a[x + g] + a[x + g.offset()]
+        }
+    ",
+    );
+    let ctx = isl::Context::new();
+    let args = [
+        taps(),
+        Value::VecR {
+            space: SpaceId(0),
+            coords: vec![0.13, 0.27],
+        },
+    ];
+    let apply =
+        |name, params: &[i64]| complex(&eval_function(&ctx, &p, name, params, &args).unwrap());
+    let expected = apply("brute", &[]);
+    assert!((apply("split", &[7]) - expected).norm() < 1e-9);
+    assert!((apply("by_axis", &[]) - expected).norm() < 1e-9);
+    assert_eq!(
+        eval_function(&ctx, &p, "phases", &[], &[]).unwrap(),
+        Value::Int(4928)
+    );
+}
+
+#[test]
+fn congruence_partition_and_layouts() {
+    let p = checked_quotient(
+        r"
+        dom Red[N: Int | N >= 1] = { [i, j] in Z^2 | 0 <= i < N and 0 <= j < N and (i+j)%2 == 0 };
+        dom Black[N: Int | N >= 1] = { [i, j] in Z^2 | 0 <= i < N and 0 <= j < N and (i+j)%2 != 0 };
+        static_assert!(partition(Grid[N], [Red[N], Black[N]]));
+        fn colors[N: Int | N >= 1]() -> #[layout(coset(C))] Grid[N] => Int {
+            #[layout(coset(2 * Z^2))]
+            match x in Grid[N] { | Red[N] => 1, | Black[N] => 0, }
+        }
+        fn check[N: Int | N >= 1]() -> Int {
+            let a=colors[N]();
+            card(Red[N]) + (closed_sum x in Red[N] => 1) + (sum x in Grid[N] => a[x])
+        }
+    ",
+    );
+    assert_eq!(
+        eval_function(&isl::Context::new(), &p, "check", &[7], &[]).unwrap(),
+        Value::Int(75)
+    );
+}
+
+#[test]
+fn quotient_and_congruence_errors() {
+    for source in [
+        "type D[N: Int] = Z^2 / L2;",
+        "fn f() -> Int { closed_sum g in C => 1 }",
+        "fn f() -> Int { sum [i,j] in C => 1 }",
+        "fn f() -> Int { coset_sum g in Grid[2] => 1 }",
+        "fn f() -> #[layout(packed)] C => Int { for g in C => 1 }",
+        "fn f() -> C => Int { #[layout(packed)] for g in C => 1 }",
+        "fn f(C: Int) -> Int { order(C) }",
+        "fn f() -> Int { coset_sum g in C => sum g in C => card(Grid[2] - g) }",
+        "dom D = { [x] in Z^2 | x == 0 };",
+        "dom D = { [x] in Z^1 | x % 0 == 0 };",
+        "dom D = { [x] in Z^1 | x / 0 == 1 };",
+        "dom D = { [x] in Z^1 | x / 0.5 == 1 };",
+        "dom D = { [x] in Z^1 | x * x == 1 };",
+    ] {
+        assert!(
+            parse_program(&[QUOTIENT, source].concat()).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn coset_shifts_and_presburger_arithmetic() {
+    let p = checked_quotient(
+        r"
+        poly Box = { [x, y] : R^2 | 0 <= x < 5 and 0 <= y < 5 };
+        fn count() -> Int {
+            coset_sum g in C => card((Box - g.rep()) @ L2)
+        }
+        dom D = { [x] in Z^1 | -2 <= x < 6 and (not (x / 2 != 1) or !(2*x < 8)) };
+        fn size() -> Int { card(D) }
+        fn distance() -> Float {
+            sum g in C => dot(g - C::zero(), vec(g))
+        }
+    ",
+    );
+    let ctx = isl::Context::new();
+    let apply = |name| eval_function(&ctx, &p, name, &[], &[]).unwrap();
+    assert_eq!(apply("count"), Value::Int(25));
+    assert_eq!(apply("size"), Value::Int(4));
+    assert_eq!(apply("distance"), Value::Float(4.0));
+}

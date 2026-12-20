@@ -290,7 +290,7 @@ impl Parser {
                 self.expect("=>")?;
                 Kind::FacetSum(facet, normal, Box::new(poly), Box::new(self.expr(0)?))
             }
-            "for" | "sum" | "closed_sum" => {
+            "for" | "sum" | "closed_sum" | "coset_sum" => {
                 let (var, names, domain) = self.pattern()?;
                 self.expect("=>")?;
                 let body = self.expr(0)?;
