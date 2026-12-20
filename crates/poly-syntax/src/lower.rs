@@ -4,9 +4,10 @@ use poly_geom::{
     AmbientSpace, Complex, ConstraintRel, Lattice, ParamHalfSpace, Rat, RatMat, RatVec,
 };
 use poly_ir::{
-    ArgDecl, BinaryOp, DomDef, DomExpr, DomId, Expr, ExprKind, FuncDef, GeoPredicate, IndexExpr,
-    LatticeDef, LatticeId, LayoutHint, ParamAff, ParamConstraint, ParamDecl, ParamStaticAssert,
-    PolyDef, PolyExpr, PolyId, Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
+    ArgDecl, BinaryOp, CosetDef, CosetId, DomDef, DomExpr, DomId, Expr, ExprKind, FuncDef,
+    GeoPredicate, IndexExpr, LatticeDef, LatticeId, LayoutHint, ParamAff, ParamConstraint,
+    ParamDecl, ParamStaticAssert, PolyDef, PolyExpr, PolyId, PresburgerExpr, PresburgerPred,
+    Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
 };
 use std::collections::BTreeMap;
 
@@ -16,6 +17,7 @@ pub(crate) fn parse(parser: Parser) -> Result<Program> {
         program: Program::new(),
         params: Vec::new(),
         locals: BTreeMap::new(),
+        coset_sum_vars: BTreeMap::new(),
         coords: BTreeMap::new(),
         poly_locals: BTreeMap::new(),
         kernels: BTreeMap::new(),
@@ -31,6 +33,7 @@ struct Lower {
     program: Program,
     params: Vec<ParamDecl>,
     locals: BTreeMap<String, Ty>,
+    coset_sum_vars: BTreeMap<String, CosetId>,
     coords: BTreeMap<String, (String, usize)>,
     poly_locals: BTreeMap<String, (SpaceId, PolyId)>,
     kernels: BTreeMap<String, Kernel>,
@@ -49,6 +52,110 @@ fn fourier_flags(name: &str) -> Option<(bool, bool)> {
     }
 }
 
+fn representative(n: &Node) -> Option<&str> {
+    if let Kind::Call(base, args) = &n.kind
+        && args.is_empty()
+        && let Kind::Field(recv, method) = &base.kind
+        && matches!(method.as_str(), "offset" | "rep")
+    {
+        recv.atom()
+    } else {
+        n.atom()
+    }
+}
+struct Presburger<'a> {
+    names: &'a [String],
+    params: &'a [String],
+}
+impl Presburger<'_> {
+    fn expr(&self, n: &Node) -> Result<PresburgerExpr> {
+        use PresburgerExpr as E;
+        let child = |a| self.expr(a).map(Box::new);
+        Ok(match &n.kind {
+            Kind::Atom(name) => {
+                if let Some(i) = self.names.iter().position(|x| x == name) {
+                    E::Coord(i)
+                } else if self.params.contains(name) {
+                    E::Param(name.clone())
+                } else {
+                    E::Const(constant(n)?)
+                }
+            }
+            Kind::Unary(op, a) if op == "-" => E::Neg(child(a)?),
+            Kind::Binary(op, a, b) => match op.as_str() {
+                "+" => E::Add(child(a)?, child(b)?),
+                "-" => E::Sub(child(a)?, child(b)?),
+                "*" => match (constant(a), constant(b)) {
+                    (Ok(left), Ok(right)) => E::Const(left * right),
+                    (Ok(c), _) => E::Scale(c, child(b)?),
+                    (_, Ok(c)) => E::Scale(c, child(a)?),
+                    _ => return Err(n.error("expected a constant factor")),
+                },
+                "/" | "%" => {
+                    let divisor = constant(b)?;
+                    if divisor.is_zero() {
+                        return Err(b.error("zero divisor"));
+                    }
+                    if op == "%" {
+                        E::Mod(child(a)?, integer(&divisor, b)?)
+                    } else if let Ok(c) = constant(a) {
+                        E::Const(c / divisor)
+                    } else {
+                        E::Div(child(a)?, integer(&divisor, b)?)
+                    }
+                }
+                _ => return Err(n.error("invalid Presburger operator")),
+            },
+            _ => return Err(n.error("expected Presburger expression")),
+        })
+    }
+    fn predicate(&self, n: &Node) -> Result<PresburgerPred> {
+        use PresburgerPred as P;
+        let child = |a| self.predicate(a).map(Box::new);
+        if let Kind::Unary(op, a) = &n.kind
+            && matches!(op.as_str(), "not" | "!")
+        {
+            return Ok(P::Not(child(a)?));
+        }
+        let Kind::Binary(op, a, b) = &n.kind else {
+            return Err(n.error("expected comparison"));
+        };
+        if op == "and" {
+            return Ok(P::And(child(a)?, child(b)?));
+        }
+        if op == "or" {
+            return Ok(P::Or(child(a)?, child(b)?));
+        }
+        let chain = match &a.kind {
+            Kind::Binary(prev, _, last)
+                if matches!(prev.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=") =>
+            {
+                Some(last)
+            }
+            _ => None,
+        };
+        let lhs = self.expr(chain.unwrap_or(a))?;
+        let rhs = self.expr(b)?;
+        let cmp = if op == "!=" {
+            P::NotEqual(lhs, rhs)
+        } else {
+            let rel = match op.as_str() {
+                "<" => ConstraintRel::Lt,
+                "<=" => ConstraintRel::Le,
+                ">" => ConstraintRel::Gt,
+                ">=" => ConstraintRel::Ge,
+                "==" => ConstraintRel::Eq,
+                _ => return Err(n.error("expected comparison")),
+            };
+            P::Compare { lhs, rel, rhs }
+        };
+        if chain.is_some() {
+            Ok(P::And(child(a)?, Box::new(cmp)))
+        } else {
+            Ok(cmp)
+        }
+    }
+}
 type Aff = (BTreeMap<String, Rat>, Rat);
 fn constant(n: &Node) -> Result<Rat> {
     let (terms, value) = affine(n)?;
@@ -325,18 +432,97 @@ impl Lower {
             return Ok(LatticeId(i));
         }
         let l = self.lattice_value(n)?;
+        Ok(self.intern_lattice(l, n.atom()))
+    }
+    fn intern_lattice(&mut self, l: Lattice, name: Option<&str>) -> LatticeId {
         if let Some(i) = self.program.lattices.iter().position(|d| d.lattice == l) {
-            return Ok(LatticeId(i));
+            return LatticeId(i);
         }
         let id = self.space_id(l.space().clone());
-        Ok(self.program.add_lattice(
-            n.atom().map_or_else(
+        self.program.add_lattice(
+            name.map_or_else(
                 || format!("__lattice_{}", self.program.lattices.len()),
                 str::to_owned,
             ),
             id,
             l,
-        ))
+        )
+    }
+    fn named_coset(&self, name: &str) -> Option<CosetId> {
+        if self.locals.contains_key(name)
+            || self.coords.contains_key(name)
+            || self.params.iter().any(|p| p.name == name)
+        {
+            return None;
+        }
+        self.program
+            .cosets
+            .iter()
+            .position(|c| c.name == name)
+            .map(CosetId)
+    }
+    fn coset_pair(&mut self, n: &Node) -> Result<(LatticeId, LatticeId)> {
+        self.try_coset_pair(n)?
+            .ok_or_else(|| n.error("expected lattice quotient or dual coset"))
+    }
+    fn try_coset_pair(&mut self, n: &Node) -> Result<Option<(LatticeId, LatticeId)>> {
+        if let Kind::Binary(op, a, b) = &n.kind
+            && op == "/"
+        {
+            return Ok(Some((self.lattice(a)?, self.lattice(b)?)));
+        }
+        if let Kind::Call(base, args) = &n.kind
+            && args.is_empty()
+            && let Kind::Field(recv, method) = &base.kind
+            && method == "dual"
+        {
+            let Some(cid) = self.try_coset(recv)? else {
+                return Ok(None);
+            };
+            let def = self.program.coset(cid);
+            let dual = |id| {
+                self.program
+                    .lattice(id)
+                    .lattice
+                    .dual()
+                    .map_err(|e| n.error(e.to_string()))
+            };
+            let sup = dual(def.sublattice)?;
+            let sub = dual(def.superlattice)?;
+            return Ok(Some((
+                self.intern_lattice(sup, None),
+                self.intern_lattice(sub, None),
+            )));
+        }
+        Ok(None)
+    }
+    fn try_coset(&mut self, n: &Node) -> Result<Option<CosetId>> {
+        if let Some(name) = n.atom() {
+            return Ok(self.named_coset(name));
+        }
+        let Some((superlattice, sublattice)) = self.try_coset_pair(n)? else {
+            return Ok(None);
+        };
+        if let Some(i) = self
+            .program
+            .cosets
+            .iter()
+            .position(|c| c.superlattice == superlattice && c.sublattice == sublattice)
+        {
+            return Ok(Some(CosetId(i)));
+        }
+        let i = self.program.cosets.len();
+        self.program.cosets.push(CosetDef {
+            name: format!("__coset_{i}"),
+            superlattice,
+            sublattice,
+            span: n.span,
+        });
+        Ok(Some(CosetId(i)))
+    }
+    fn coset(&mut self, n: &Node) -> Result<CosetId> {
+        self.try_coset(n)?
+            .ok_or_else(|| n.error("expected coset quotient group"))
     }
     fn reference_args(
         &self,
@@ -509,6 +695,18 @@ impl Lower {
                         },
                     ));
                 }
+                if matches!(op.as_str(), "+" | "-")
+                    && let Some(var) = self.shift_var(b)
+                {
+                    return Ok((
+                        s,
+                        PolyExpr::ShiftCoset {
+                            poly: p,
+                            var,
+                            sign: if op == "-" { -1 } else { 1 },
+                        },
+                    ));
+                }
                 let (_, q) = self.poly(b)?;
                 let q = Box::new(q);
                 Ok((
@@ -526,7 +724,38 @@ impl Lower {
             _ => Err(n.error("expected polytope")),
         }
     }
+    fn shift_var(&self, n: &Node) -> Option<String> {
+        let name = representative(n)?;
+        (self.coset_sum_vars.contains_key(name)
+            && !self.coords.contains_key(name)
+            && matches!(self.locals.get(name), Some(Ty::Coset(_))))
+        .then(|| name.to_owned())
+    }
     fn dom(&mut self, n: &Node) -> Result<(LatticeId, DomExpr)> {
+        if let Kind::Set(names, target, pred) = &n.kind {
+            let lattice = self.lattice(target)?;
+            if names.len() != self.program.lattice(lattice).lattice.dim() {
+                return Err(n.error("coordinate dimension mismatch"));
+            }
+            let param_names = self
+                .params
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>();
+            let pred = Presburger {
+                names,
+                params: &param_names,
+            }
+            .predicate(pred)?;
+            return Ok((
+                lattice,
+                DomExpr::Presburger {
+                    lattice,
+                    param_names,
+                    pred,
+                },
+            ));
+        }
         if let Ok((name, args)) = reference(n)
             && let Some(i) = self.program.doms.iter().position(|d| d.name == name)
         {
@@ -541,13 +770,31 @@ impl Lower {
         }
         if let Kind::Binary(op, a, b) = &n.kind {
             if op == "@" {
-                let (_, poly) = self.poly(a)?;
                 let lattice = self.lattice(b)?;
-                return Ok((lattice, DomExpr::PolyAtLattice { poly, lattice }));
+                if let Ok((_, poly)) = self.poly(a) {
+                    return Ok((lattice, DomExpr::PolyAtLattice { poly, lattice }));
+                }
+                return Ok((
+                    lattice,
+                    DomExpr::Sublattice {
+                        dom: Box::new(self.dom(a)?.1),
+                        sublattice: lattice,
+                    },
+                ));
             }
             let (l, d) = self.dom(a)?;
             let d = Box::new(d);
             if matches!(op.as_str(), "+" | "-") {
+                if let Some(var) = self.shift_var(b) {
+                    return Ok((
+                        l,
+                        DomExpr::ShiftCoset {
+                            dom: d,
+                            var,
+                            sign: if op == "-" { -1 } else { 1 },
+                        },
+                    ));
+                }
                 return Ok((
                     l,
                     DomExpr::Translate {
@@ -669,6 +916,22 @@ impl Lower {
                     }
                 }
             }
+            Kind::Set(coords, _, pred) => {
+                fn collect(node: &Node, coords: &[String], names: &mut BTreeMap<String, Span>) {
+                    match &node.kind {
+                        Kind::Atom(name) if !coords.contains(name) && constant(node).is_err() => {
+                            names.insert(name.clone(), node.span);
+                        }
+                        Kind::Binary(_, lhs, rhs) => {
+                            collect(lhs, coords, names);
+                            collect(rhs, coords, names);
+                        }
+                        Kind::Unary(_, arg) => collect(arg, coords, names),
+                        _ => {}
+                    }
+                }
+                collect(pred, coords, names);
+            }
             Kind::Index(_, args) => {
                 for arg in args {
                     for (name, _) in param_aff(arg)?.terms {
@@ -729,12 +992,12 @@ impl Lower {
         }
         let name = self.parser.name()?;
         let constraints = self.parameters()?;
-        if matches!(kind.as_str(), "space" | "lattice")
+        if matches!(kind.as_str(), "space" | "lattice" | "coset" | "type")
             && (!self.params.is_empty() || !constraints.is_empty())
         {
             return Err(SyntaxError {
                 span: self.parser.since(start),
-                message: "space and lattice declarations cannot take parameters".into(),
+                message: "space, lattice, and coset declarations cannot take parameters".into(),
             });
         }
         if kind == "fn" {
@@ -775,6 +1038,15 @@ impl Lower {
                     return Err(n.error("invalid space constructor"));
                 };
                 self.program.spaces.push(SpaceDef { name, space, span });
+            }
+            "type" | "coset" => {
+                let (superlattice, sublattice) = self.coset_pair(&n)?;
+                self.program.cosets.push(CosetDef {
+                    name,
+                    superlattice,
+                    sublattice,
+                    span,
+                });
             }
             "lattice" => {
                 let lattice = self.lattice_value(&n)?;
@@ -825,6 +1097,13 @@ impl Lower {
                         Some("affine") => LayoutHint::Affine,
                         Some("packed") => LayoutHint::Packed,
                         _ => match call(hint)? {
+                            ("coset", [target]) => LayoutHint::Coset {
+                                sublattice: if let Some(cid) = self.try_coset(target)? {
+                                    self.program.coset(cid).sublattice
+                                } else {
+                                    self.lattice(target)?
+                                },
+                            },
                             ("custom", [m, v]) => LayoutHint::Custom {
                                 matrix: matrix(m, false)?,
                                 offset: vector(v)?,
@@ -909,6 +1188,18 @@ impl Lower {
             _ => {}
         }
         let n = self.parser.expr(0)?;
+        if let Some(coset) = self.try_coset(&n)? {
+            if self.parser.eat("=>") {
+                if layout != LayoutHint::Affine {
+                    return Err(n.error("layout attributes only apply to lattice domain tables"));
+                }
+                return Ok(Ty::CosetTable {
+                    coset,
+                    elem: Box::new(self.ty()?),
+                });
+            }
+            return Ok(Ty::Coset(coset));
+        }
         if self.parser.eat("=>") {
             return Ok(Ty::Table {
                 dom: self.dom(&n)?.1,
@@ -928,6 +1219,7 @@ impl Lower {
         param_constraints: Vec<ParamConstraint>,
         start: usize,
     ) -> Result<()> {
+        self.coset_sum_vars.clear();
         self.locals.clear();
         self.coords.clear();
         self.poly_locals.clear();
@@ -965,6 +1257,7 @@ impl Lower {
         self.parser.expect("{")?;
         let body = self.block(Some(&ret_ty))?;
         self.parser.expect("}")?;
+        self.locals.clear();
         self.program.add_function(FuncDef {
             name,
             params: self.params.clone(),
@@ -1069,11 +1362,15 @@ impl Lower {
         let inferred = ty.clone().or_else(|| self.expr_ty(&value));
         let old = self.locals.remove(&name);
         let old_coord = self.coords.remove(&name);
+        let old_static = self.coset_sum_vars.remove(&name);
         let old_kernel = self.kernels.remove(&name);
         if let Some(t) = inferred {
             self.locals.insert(name.clone(), t);
         }
         let body = self.block(expected)?;
+        if let Some(id) = old_static {
+            self.coset_sum_vars.insert(name.clone(), id);
+        }
         if let Some(coord) = old_coord {
             self.coords.insert(name.clone(), coord);
         }
@@ -1140,38 +1437,92 @@ impl Lower {
         self.value_with_layout(expected, layout)
     }
     fn value_with_layout(&mut self, expected: Option<&Ty>, layout: LayoutHint) -> Result<Expr> {
-        let start = self.parser.span().start;
-        let elem = match expected {
-            Some(Ty::Table { elem, .. }) => Some(elem.as_ref()),
-            _ => None,
-        };
-        let kind = match self.parser.peek() {
-            "for" | "sum" | "closed_sum" => {
-                let op = self.parser.take()?;
-                let (var, names, domain) = self.parser.pattern()?;
-                let dom = self.pattern_dom(&names, &domain)?;
-                self.parser.expect("=>")?;
-                let saved = (self.locals.clone(), self.coords.clone());
-                self.bind(&var, &names, &dom);
-                let body = Box::new(self.value(if op == "for" { elem } else { expected })?);
-                (self.locals, self.coords) = saved;
-                match op.as_str() {
-                    "for" => ExprKind::TableFor {
-                        var,
-                        dom,
-                        body,
-                        layout,
-                    },
-                    "sum" => ExprKind::Sum { var, dom, body },
-                    _ => ExprKind::ClosedSum { var, dom, body },
-                }
+        if matches!(
+            self.parser.peek(),
+            "for" | "sum" | "closed_sum" | "coset_sum"
+        ) {
+            let start = self.parser.span().start;
+            let op = self.parser.take()?;
+            let (var, names, domain) = self.parser.pattern()?;
+            self.parser.expect("=>")?;
+            let kind = self.comprehension(&op, (&var, &names, &domain), None, expected, layout)?;
+            return Ok(Expr::with_span(kind, self.parser.since(start)));
+        }
+        let n = self.parser.expr(0)?;
+        self.runtime_with_layout(&n, expected, layout)
+    }
+    // Top-level bodies can start with attributes, while nested expressions
+    // already have a parsed body node.
+    fn comprehension(
+        &mut self,
+        op: &str,
+        (var, names, domain): (&str, &[String], &Node),
+        body: Option<&Node>,
+        expected: Option<&Ty>,
+        layout: LayoutHint,
+    ) -> Result<ExprKind> {
+        let coset = self.try_coset(domain)?;
+        let saved = (
+            self.locals.clone(),
+            self.coords.clone(),
+            self.coset_sum_vars.clone(),
+        );
+
+        let var = var.to_owned();
+        let expected = match (op, expected) {
+            ("for", Some(Ty::Table { elem, .. } | Ty::CosetTable { elem, .. })) => {
+                Some(elem.as_ref())
             }
-            _ => {
-                let n = self.parser.expr(0)?;
-                return self.runtime_with_layout(&n, expected, layout);
-            }
+            ("for", _) => None,
+            _ => expected,
         };
-        Ok(Expr::with_span(kind, self.parser.since(start)))
+        let lower_body = |lower: &mut Self| match body {
+            Some(node) => lower.runtime(node, expected),
+            None => lower.value(expected),
+        };
+        Ok(if let Some(coset) = coset {
+            if !names.is_empty() {
+                return Err(domain.error("coset binding cannot destructure coordinates"));
+            }
+            if op == "closed_sum" {
+                return Err(domain.error("use `sum` or `coset_sum` over finite coset quotients"));
+            }
+            if op == "for" && layout != LayoutHint::Affine {
+                return Err(domain.error("layout attributes only apply to lattice domain tables"));
+            }
+            self.coords.remove(&var);
+            self.coset_sum_vars.remove(&var);
+            self.locals.insert(var.clone(), Ty::Coset(coset));
+            if op == "coset_sum" {
+                self.coset_sum_vars.insert(var.clone(), coset);
+            }
+            let body = Box::new(lower_body(self)?);
+            (self.locals, self.coords, self.coset_sum_vars) = saved;
+            match op {
+                "for" => ExprKind::CosetFor { var, coset, body },
+                "sum" => ExprKind::CosetRuntimeSum { var, coset, body },
+                _ => ExprKind::CosetStaticSum { var, coset, body },
+            }
+        } else {
+            if op == "coset_sum" {
+                return Err(domain.error("coset_sum requires a coset quotient group"));
+            }
+            let dom = self.pattern_dom(names, domain)?;
+            self.bind(&var, names, &dom);
+            self.coset_sum_vars.remove(&var);
+            let body = Box::new(lower_body(self)?);
+            (self.locals, self.coords, self.coset_sum_vars) = saved;
+            match op {
+                "for" => ExprKind::TableFor {
+                    var,
+                    dom,
+                    body,
+                    layout,
+                },
+                "sum" => ExprKind::Sum { var, dom, body },
+                _ => ExprKind::ClosedSum { var, dom, body },
+            }
+        })
     }
     fn nested_block(&mut self, pos: usize, expected: Option<&Ty>) -> Result<Expr> {
         let saved = self.parser.seek(pos);
@@ -1183,12 +1534,18 @@ impl Lower {
     fn dom_lattice(&self, d: &DomExpr) -> LatticeId {
         match d {
             DomExpr::Ref { id, .. } => self.program.dom(*id).lattice,
-            DomExpr::PolyAtLattice { lattice, .. }
+            DomExpr::Presburger { lattice, .. }
+            | DomExpr::Sublattice {
+                sublattice: lattice,
+                ..
+            }
+            | DomExpr::PolyAtLattice { lattice, .. }
             | DomExpr::Empty(lattice)
             | DomExpr::Universe(lattice) => *lattice,
             DomExpr::Intersect(a, _)
             | DomExpr::Union(a, _)
             | DomExpr::Subtract(a, _)
+            | DomExpr::ShiftCoset { dom: a, .. }
             | DomExpr::Translate { dom: a, .. } => self.dom_lattice(a),
         }
     }
@@ -1242,7 +1599,31 @@ impl Lower {
                 layout: layout.clone(),
             }),
             ExprKind::Var(n) => self.locals.get(n).cloned(),
-            ExprKind::IntLit(_)
+            ExprKind::CosetLit { coset, .. }
+            | ExprKind::CosetProject { coset, .. }
+            | ExprKind::CosetZero(coset) => Some(Ty::Coset(*coset)),
+            ExprKind::CosetToVecR(e) => {
+                let Ty::Coset(id) = self.expr_ty(e)? else {
+                    return None;
+                };
+                Some(
+                    self.vector_ty(
+                        self.program
+                            .lattice(self.program.coset(id).superlattice)
+                            .space,
+                    ),
+                )
+            }
+            ExprKind::CosetFor { var, coset, body } => Some(Ty::CosetTable {
+                coset: *coset,
+                elem: Box::new(self.body_ty(var, Ty::Coset(*coset), body)?),
+            }),
+            ExprKind::CosetRuntimeSum { var, coset, body }
+            | ExprKind::CosetStaticSum { var, coset, body } => {
+                self.body_ty(var, Ty::Coset(*coset), body)
+            }
+            ExprKind::CosetOrder(_)
+            | ExprKind::IntLit(_)
             | ExprKind::ParamRef(_)
             | ExprKind::LatticeCoord { .. }
             | ExprKind::PolyDim(_)
@@ -1251,7 +1632,8 @@ impl Lower {
             | ExprKind::HausdorffVol(_)
             | ExprKind::Vol(_)
             | ExprKind::LatticeDet(_) => Some(Ty::Float),
-            ExprKind::ComplexLit(_)
+            ExprKind::CosetCharacter { .. }
+            | ExprKind::ComplexLit(_)
             | ExprKind::HausdorffFourierEval { .. }
             | ExprKind::FourierEval { .. }
             | ExprKind::BandlimitedEval { .. } => Some(Ty::Complex),
@@ -1271,10 +1653,12 @@ impl Lower {
                 space: *space,
                 dim: elements.len(),
             }),
-            ExprKind::Index { table, .. } => match self.expr_ty(table)? {
-                Ty::Table { elem, .. } => Some(*elem),
-                _ => None,
-            },
+            ExprKind::CosetIndex { table, .. } | ExprKind::Index { table, .. } => {
+                match self.expr_ty(table)? {
+                    Ty::CosetTable { elem, .. } | Ty::Table { elem, .. } => Some(*elem),
+                    _ => None,
+                }
+            }
             ExprKind::Unary(op, a) => match op {
                 UnaryOp::IntToFloat | UnaryOp::Re | UnaryOp::Im | UnaryOp::Norm => Some(Ty::Float),
                 UnaryOp::FloatToComplex | UnaryOp::ExpI => Some(Ty::Complex),
@@ -1390,7 +1774,11 @@ impl Lower {
             }),
         }
     }
-    fn promote(&self, e: Expr) -> Expr {
+    fn promote(&mut self, e: Expr) -> Expr {
+        if matches!(self.expr_ty(&e), Some(Ty::Coset(_))) {
+            let span = e.span;
+            return Expr::with_span(ExprKind::CosetToVecR(Box::new(e)), span);
+        }
         if let ExprKind::Var(n) = &e.kind
             && matches!(self.locals.get(n), Some(Ty::Index(_)))
         {
@@ -1398,19 +1786,30 @@ impl Lower {
         }
         e
     }
+    fn index_lattice(&self, name: &str) -> Option<&Lattice> {
+        let id = match self.locals.get(name)? {
+            Ty::Index(d) => self.dom_lattice(d),
+            Ty::Coset(cid) => self.program.coset(*cid).superlattice,
+            _ => return None,
+        };
+        Some(&self.program.lattice(id).lattice)
+    }
     // Expand each component of a vector-valued affine expression. Ambient
     // index coordinates use a synthetic name that cannot occur in the lexer.
     fn index_component(&self, node: &Node, row: usize, dim: usize) -> Result<Node> {
-        let kind = match &node.kind {
-            Kind::Atom(name) if matches!(self.locals.get(name), Some(Ty::Index(_))) => {
-                let Ty::Index(dom) = &self.locals[name] else {
-                    unreachable!()
-                };
-                if self.program.lattice(self.dom_lattice(dom)).lattice.dim() != dim {
-                    return Err(node.error("index dimension mismatch"));
-                }
-                Kind::Atom(format!("{name}@{row}"))
+        if let Some(name) = representative(node)
+            && let Some(lattice) = self.index_lattice(name)
+            && (node.atom().is_some() || matches!(self.locals.get(name), Some(Ty::Coset(_))))
+        {
+            if lattice.dim() != dim {
+                return Err(node.error("index dimension mismatch"));
             }
+            return Ok(Node {
+                kind: Kind::Atom(format!("{name}@{row}")),
+                span: node.span,
+            });
+        }
+        let kind = match &node.kind {
             Kind::List(items) => {
                 if items.len() != dim {
                     return Err(node.error("index dimension mismatch"));
@@ -1452,18 +1851,9 @@ impl Lower {
         let mut index = IndexExpr::constant(RatVec::zeros(dim));
         index.span = span;
         let components = if let [arg] = args {
-            if dim == 1
-                && !matches!(arg.kind, Kind::List(_) | Kind::Binary(..) | Kind::Unary(..))
-                && !arg
-                    .atom()
-                    .is_some_and(|name| matches!(self.locals.get(name), Some(Ty::Index(_))))
-            {
-                args.to_vec()
-            } else {
-                (0..dim)
-                    .map(|row| self.index_component(arg, row, dim))
-                    .collect::<Result<Vec<_>>>()?
-            }
+            (0..dim)
+                .map(|row| self.index_component(arg, row, dim))
+                .collect::<Result<Vec<_>>>()?
         } else {
             if args.len() != dim {
                 return Err(SyntaxError {
@@ -1493,10 +1883,9 @@ impl Lower {
                             .and_then(|(var, axis)| Some((var, axis.parse().ok()?, true)))
                     });
                 if let Some((var, axis, ambient)) = coordinate {
-                    let Some(Ty::Index(d)) = self.locals.get(var) else {
-                        return Err(arg.error("unknown index"));
-                    };
-                    let lattice = &self.program.lattice(self.dom_lattice(d)).lattice;
+                    let lattice = self
+                        .index_lattice(var)
+                        .ok_or_else(|| arg.error("unknown index"))?;
                     if axis >= lattice.dim() {
                         return Err(arg.error("coordinate axis out of range"));
                     }
@@ -1606,16 +1995,23 @@ impl Lower {
                         .filter(|t| matches!(t, Ty::VecR { .. }))
                         .or(scalar_expected),
                 )?;
-                let mut a = self.promote(lhs);
-                let lhs_ty = self.expr_ty(&a);
-                let rhs = self.runtime(
-                    b,
-                    lhs_ty
-                        .as_ref()
-                        .filter(|t| matches!(t, Ty::VecR { .. }))
-                        .or(scalar_expected),
-                )?;
-                let mut b = self.promote(rhs);
+                let lhs_ty = self.expr_ty(&lhs);
+                let rhs_hint = match &lhs_ty {
+                    Some(Ty::Index(dom)) => {
+                        Some(self.vector_ty(self.program.lattice(self.dom_lattice(dom)).space))
+                    }
+                    Some(Ty::VecR { .. }) => lhs_ty.clone(),
+                    _ => None,
+                };
+                let rhs = self.runtime(b, rhs_hint.as_ref().or(scalar_expected))?;
+                let (mut a, mut b) = if matches!(lhs_ty, Some(Ty::Coset(_)))
+                    && matches!(self.expr_ty(&rhs), Some(Ty::Coset(_)))
+                    && !matches!(expected, Some(Ty::VecR { .. }))
+                {
+                    (lhs, rhs)
+                } else {
+                    (self.promote(lhs), self.promote(rhs))
+                };
                 let at = self.expr_ty(&a);
                 let bt = self.expr_ty(&b);
                 if at == Some(Ty::Int) && bt == Some(Ty::Float) {
@@ -1688,7 +2084,15 @@ impl Lower {
             }
             Kind::Index(base, args) => {
                 let table = self.runtime(base, None)?;
-                if let Some(Ty::Index(_)) = self.expr_ty(&table) {
+                if let Some(Ty::CosetTable { coset, .. }) = self.expr_ty(&table) {
+                    let [arg] = args.as_slice() else {
+                        return Err(n.error("expected one coset index"));
+                    };
+                    ExprKind::CosetIndex {
+                        table: Box::new(table),
+                        index: Box::new(self.runtime(arg, Some(&Ty::Coset(coset)))?),
+                    }
+                } else if let Some(Ty::Index(_)) = self.expr_ty(&table) {
                     let [axis] = args.as_slice() else {
                         return Err(n.error("expected coordinate axis"));
                     };
@@ -1743,28 +2147,7 @@ impl Lower {
                 }
             }
             Kind::Comprehension(op, var, names, domain, body) => {
-                let dom = self.pattern_dom(names, domain)?;
-                let var = var.clone();
-                let saved = (self.locals.clone(), self.coords.clone());
-                self.bind(&var, names, &dom);
-                let body = Box::new(self.runtime(
-                    body,
-                    match expected {
-                        Some(Ty::Table { elem, .. }) => Some(elem),
-                        _ => expected,
-                    },
-                )?);
-                (self.locals, self.coords) = saved;
-                match op.as_str() {
-                    "for" => ExprKind::TableFor {
-                        var,
-                        dom,
-                        body,
-                        layout,
-                    },
-                    "sum" => ExprKind::Sum { var, dom, body },
-                    _ => ExprKind::ClosedSum { var, dom, body },
-                }
+                self.comprehension(op, (var, names, domain), Some(body), expected, layout)?
             }
             Kind::Block(pos) => return self.nested_block(*pos, expected),
             Kind::If(cond, yes, no) => ExprKind::If {
@@ -1795,6 +2178,16 @@ impl Lower {
             e = Expr::with_span(ExprKind::Unary(UnaryOp::IntToFloat, Box::new(e)), n.span);
         }
         Ok(e)
+    }
+    fn project(&self, coset: CosetId, args: &[Node], span: Span) -> Result<ExprKind> {
+        let sup = &self
+            .program
+            .lattice(self.program.coset(coset).superlattice)
+            .lattice;
+        Ok(ExprKind::CosetProject {
+            coset,
+            index: self.index(args, sup, span)?,
+        })
     }
     fn fourier_eval(
         &mut self,
@@ -1834,8 +2227,40 @@ impl Lower {
             return self.runtime_call(n, &base, &all);
         }
         let (name, param_args) = reference(base)?;
+        if param_args.is_empty() {
+            if args.is_empty()
+                && let Some(cid) = name
+                    .strip_suffix("::zero")
+                    .and_then(|s| self.named_coset(s))
+            {
+                return Ok(Expr::with_span(ExprKind::CosetZero(cid), n.span));
+            }
+            if !args.is_empty()
+                && let Some(cid) = self.named_coset(name)
+            {
+                return Ok(Expr::with_span(self.project(cid, args, n.span)?, n.span));
+            }
+        }
         let kind = match (name, args) {
-            ("card", [a]) => ExprKind::Card(self.dom(a)?.1),
+            ("card", [a]) => {
+                if let Some(cid) = self.try_coset(a)? {
+                    ExprKind::CosetOrder(cid)
+                } else {
+                    ExprKind::Card(self.dom(a)?.1)
+                }
+            }
+            ("order", [a]) => ExprKind::CosetOrder(self.coset(a)?),
+            ("zero", [a]) => ExprKind::CosetZero(self.coset(a)?),
+            ("offset" | "rep", [a]) => ExprKind::CosetToVecR(Box::new(self.runtime(a, None)?)),
+            ("character" | "inv_character", [a, b]) => ExprKind::CosetCharacter {
+                primal: Box::new(self.runtime(a, None)?),
+                dual: Box::new(self.runtime(b, None)?),
+                inverse: name == "inv_character",
+            },
+            ("coset", [x, c]) => {
+                let cid = self.coset(c)?;
+                self.project(cid, std::slice::from_ref(x), n.span)?
+            }
             ("dim", [a]) => ExprKind::PolyDim(self.poly(a)?.1),
             ("hausdorff_vol", [a]) => ExprKind::HausdorffVol(self.poly(a)?.1),
             ("vol", [a]) => ExprKind::Vol(self.poly(a)?.1),
