@@ -389,18 +389,7 @@ impl<'a> Evaluator<'a> {
             .lattice(lattice)
             .lattice
             .to_lattice_coords(&x)?;
-        k.as_slice()
-            .iter()
-            .map(|r| {
-                if !r.is_integer() {
-                    return Err(EvalError::OutOfBounds(Vec::new()));
-                }
-                r.num()
-                    .to_string()
-                    .parse()
-                    .map_err(|_| invalid("lattice coordinate overflow"))
-            })
-            .collect()
+        integer_coords(&k)
     }
     fn choose_arm<'b>(
         &self,
@@ -813,6 +802,30 @@ impl<'a> Evaluator<'a> {
                     .to_f64()
                     .sqrt(),
             ),
+            LetParam { name, value, body } => {
+                let Value::Int(n) = self.eval(value, params, env)? else {
+                    return Err(mismatch("Int"));
+                };
+                let mut inner_params = params.clone();
+                inner_params.insert(name.clone(), n);
+                let mut inner_env = env.clone();
+                inner_env.remove(name);
+                self.eval(body, &inner_params, &inner_env)?
+            }
+            LatticeInvariant { op, lattice } => {
+                use poly_ir::LatticeInvariantOp::*;
+                let lat = &self.program.lattice(*lattice).lattice;
+                match op {
+                    MinNormSq => Value::Float(lat.shortest_norm_sq()?.to_f64()),
+                    Lambda1 => Value::Float(lat.lambda1()?),
+                    PackingRadius => Value::Float(lat.packing_radius()?),
+                    KissingNumber => Value::Int(
+                        i64::try_from(lat.kissing_number()?)
+                            .map_err(|_| invalid("kissing number overflow"))?,
+                    ),
+                    PackingDensity => Value::Float(lat.packing_density()?),
+                }
+            }
             LatticeDet(lid) => Value::Float(self.program.lattice(*lid).lattice.det_f64()?),
             FourierEval { poly, arg, inverse } | HausdorffFourierEval { poly, arg, inverse } => {
                 let Value::VecR { coords, .. } = self.eval(arg, params, env)? else {
@@ -825,6 +838,73 @@ impl<'a> Evaluator<'a> {
                 } else {
                     fourier.eval(&coords)?
                 })
+            }
+            BandlimitedScale { .. }
+            | BandlimitedAdd { .. }
+            | BandlimitedInner { .. }
+            | BandlimitedResample { .. }
+            | BandlimitedModulate { .. }
+            | BandlimitedMake { .. }
+            | BandlimitedEval { .. }
+            | BandlimitedSamples(_)
+            | BandlimitedMulResample { .. } => self.eval_bandlimited_op(&expr.kind, params, env)?,
+        })
+    }
+
+    // Keep field temporaries off the recursive evaluator's stack for scalar programs.
+    #[allow(clippy::too_many_lines)]
+    fn eval_bandlimited_op(
+        &mut self,
+        kind: &ExprKind,
+        params: &Params,
+        env: &Env,
+    ) -> EvalResult<Value> {
+        use ExprKind::*;
+        Ok(match kind {
+            BandlimitedScale { scalar, field } => {
+                let c = self.eval(scalar, params, env)?.promoted_complex()?;
+                self.field(field, params, env)?.scale(c)?
+            }
+            BandlimitedAdd { lhs, rhs, subtract } => {
+                let a = self.field(lhs, params, env)?;
+                let b = self.field(rhs, params, env)?;
+                a.add(self.program, &b, *subtract)?
+            }
+            BandlimitedInner { lhs, rhs } => {
+                let a = self.field(lhs, params, env)?;
+                let b = self.field(rhs, params, env)?;
+                let mut sum = Complex::ZERO;
+                a.for_each_pair(self.program, &b, |_, x, y| sum = sum + x * y.conj())?;
+                Value::Complex(sum * self.program.lattice(a.lattice).lattice.det_f64()?)
+            }
+            BandlimitedResample { field, out_lattice } => {
+                let mut f = self.field(field, params, env)?;
+                let lattice = *out_lattice;
+                let dom = f.window.at(&self.program.lattice(lattice).lattice)?;
+                let mut entries = BTreeMap::new();
+                for k in points(&dom)? {
+                    let x = self.ambient(lattice, &k)?.to_f64_vec();
+                    entries.insert(k, Value::Complex(self.reconstruct(&f, &x)?));
+                }
+                f.lattice = lattice;
+                f.samples = TableValue { lattice, entries };
+                Value::Bandlimited(f)
+            }
+            BandlimitedModulate { field, shift } => {
+                let mut f = self.field(field, params, env)?;
+                let lat = self.program.lattice(f.lattice);
+                let frequency = self.program.space(lat.space).space.gram().mul_vec(shift)?;
+                f.poly = f.poly.translate(shift)?;
+                f.fourier = PolyFourier::compile(&f.poly)?;
+                for (k, val) in &mut f.samples.entries {
+                    let x = lat.lattice.to_ambient_coords(&RatVec::from_ints(k))?;
+                    let theta = x.dot(&frequency)?;
+                    let frac = &theta - &Rat::from_int(theta.floor());
+                    *val = Value::Complex(
+                        val.complex()? * Complex::exp_i(std::f64::consts::TAU * frac.to_f64()),
+                    );
+                }
+                Value::Bandlimited(f)
             }
             BandlimitedMake {
                 poly,
@@ -847,18 +927,14 @@ impl<'a> Evaluator<'a> {
                 })
             }
             BandlimitedEval { field, point } => {
-                let Value::Bandlimited(field) = self.eval(field, params, env)? else {
-                    return Err(mismatch("bandlimited field"));
-                };
+                let field = self.field(field, params, env)?;
                 let Value::VecR { coords, .. } = self.eval(point, params, env)? else {
                     return Err(mismatch("field point"));
                 };
                 Value::Complex(self.reconstruct(&field, &coords)?)
             }
             BandlimitedSamples(field) => {
-                let Value::Bandlimited(field) = self.eval(field, params, env)? else {
-                    return Err(mismatch("bandlimited field"));
-                };
+                let field = self.field(field, params, env)?;
                 Value::Table(field.samples)
             }
             BandlimitedMulResample {
@@ -866,12 +942,8 @@ impl<'a> Evaluator<'a> {
                 rhs,
                 out_lattice,
             } => {
-                let Value::Bandlimited(lhs) = self.eval(lhs, params, env)? else {
-                    return Err(mismatch("bandlimited field"));
-                };
-                let Value::Bandlimited(rhs) = self.eval(rhs, params, env)? else {
-                    return Err(mismatch("bandlimited field"));
-                };
+                let lhs = self.field(lhs, params, env)?;
+                let rhs = self.field(rhs, params, env)?;
                 let poly = lhs.poly.minkowski_sum(&rhs.poly)?;
                 let window = lhs.window.intersect(&rhs.window)?;
                 let d = window.at(&self.program.lattice(*out_lattice).lattice)?;
@@ -895,7 +967,15 @@ impl<'a> Evaluator<'a> {
                     },
                 })
             }
+            _ => return Err(mismatch("bandlimited operation")),
         })
+    }
+
+    fn field(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<BandlimitedValue> {
+        match self.eval(expr, params, env)? {
+            Value::Bandlimited(f) => Ok(f),
+            _ => Err(mismatch("bandlimited field")),
+        }
     }
     fn reconstruct(&self, field: &BandlimitedValue, x: &[f64]) -> EvalResult<Complex> {
         if x.len() != field.fourier.dim() {
@@ -908,5 +988,78 @@ impl<'a> Evaluator<'a> {
             result = result + v.complex()? * field.fourier.eval_inverse(&delta)?;
         }
         Ok(result * self.program.lattice(field.lattice).lattice.det_f64()?)
+    }
+}
+
+fn integer_coords(k: &RatVec) -> EvalResult<Vec<i64>> {
+    k.as_slice()
+        .iter()
+        .map(|r| {
+            if !r.is_integer() {
+                return Err(EvalError::OutOfBounds(Vec::new()));
+            }
+            r.num()
+                .to_string()
+                .parse()
+                .map_err(|_| invalid("lattice coordinate overflow"))
+        })
+        .collect()
+}
+
+impl BandlimitedValue {
+    fn scale(mut self, c: Complex) -> EvalResult<Value> {
+        for v in self.samples.entries.values_mut() {
+            *v = Value::Complex(v.complex()? * c);
+        }
+        Ok(Value::Bandlimited(self))
+    }
+
+    fn sample(&self, k: &[i64]) -> EvalResult<Complex> {
+        self.samples
+            .get(k)
+            .ok_or_else(|| EvalError::OutOfBounds(k.to_vec()))?
+            .complex()
+    }
+
+    fn for_each_pair(
+        &self,
+        program: &Program,
+        other: &Self,
+        mut visit: impl FnMut(Vec<i64>, Complex, Complex),
+    ) -> EvalResult<NncPoly> {
+        let lat = &program.lattice(self.lattice).lattice;
+        let rhs = &program.lattice(other.lattice).lattice;
+        if lat != rhs {
+            return Err(mismatch("Bandlimited lattice mismatch"));
+        }
+        let window = self.window.intersect(&other.window)?;
+        for k in points(&window.at(lat)?)? {
+            let a = self.sample(&k)?;
+            let b = if self.lattice == other.lattice {
+                other.sample(&k)?
+            } else {
+                let x = lat.to_ambient_coords(&RatVec::from_ints(&k))?;
+                other.sample(&integer_coords(&rhs.to_lattice_coords(&x)?)?)?
+            };
+            visit(k, a, b);
+        }
+        Ok(window)
+    }
+
+    fn add(&self, program: &Program, other: &Self, subtract: bool) -> EvalResult<Value> {
+        let mut entries = BTreeMap::new();
+        let window = self.for_each_pair(program, other, |k, a, b| {
+            entries.insert(k, Value::Complex(if subtract { a - b } else { a + b }));
+        })?;
+        let poly = self.poly.union(&other.poly)?;
+        let fourier = PolyFourier::compile(&poly)?;
+        let lattice = self.lattice;
+        Ok(Value::Bandlimited(Self {
+            poly,
+            lattice,
+            window,
+            fourier,
+            samples: TableValue { lattice, entries },
+        }))
     }
 }

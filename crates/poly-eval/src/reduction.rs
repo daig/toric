@@ -365,16 +365,22 @@ impl Evaluator<'_> {
             | ParamRef(_)
             | LatticeCoord { .. }
             | Card(_)
+            | LatticeInvariant {
+                op: poly_ir::LatticeInvariantOp::KissingNumber,
+                ..
+            }
             | PolyDim(_) => Ty::Int,
             FloatLit(_)
             | Vol(_)
             | HausdorffVol(_)
+            | LatticeInvariant { .. }
             | LatticeDet(_)
             | Binary(BinaryOp::Dot, _, _) => Ty::Float,
             CosetCharacter { .. }
             | ComplexLit(_)
             | HausdorffFourierEval { .. }
             | FourierEval { .. }
+            | BandlimitedInner { .. }
             | BandlimitedEval { .. } => Ty::Complex,
             VecLit { space, elements } => Ty::VecR {
                 space: *space,
@@ -410,7 +416,9 @@ impl Evaluator<'_> {
                 a,
                 b,
             ) => match (self.expr_ty(a, env)?, self.expr_ty(b, env)?) {
-                (v @ Ty::VecR { .. }, _) | (_, v @ Ty::VecR { .. }) => v,
+                (a @ Ty::Bandlimited { .. }, b @ Ty::Bandlimited { .. }) => field_sum_ty(a, b)?,
+                (v @ (Ty::Bandlimited { .. } | Ty::VecR { .. }), _)
+                | (_, v @ (Ty::Bandlimited { .. } | Ty::VecR { .. })) => v,
                 (Ty::Complex, _) | (_, Ty::Complex) => Ty::Complex,
                 (Ty::Float, _) | (_, Ty::Float) => Ty::Float,
                 (t, _) => t,
@@ -483,6 +491,43 @@ impl Evaluator<'_> {
                     return None;
                 };
                 *elem
+            }
+            LetParam { name, body, .. } => {
+                let mut inner = env.clone();
+                inner.remove(name);
+                self.expr_ty(body, &inner)?
+            }
+            BandlimitedScale { field, .. } => self.expr_ty(field, env)?,
+            BandlimitedAdd { lhs, rhs, .. } => {
+                field_sum_ty(self.expr_ty(lhs, env)?, self.expr_ty(rhs, env)?)?
+            }
+            BandlimitedResample { field, out_lattice } => {
+                let Ty::Bandlimited { poly, window, .. } = self.expr_ty(field, env)? else {
+                    return None;
+                };
+                Ty::Bandlimited {
+                    poly,
+                    window,
+                    lattice: *out_lattice,
+                }
+            }
+            BandlimitedModulate { field, shift } => {
+                let Ty::Bandlimited {
+                    poly,
+                    window,
+                    lattice,
+                } = self.expr_ty(field, env)?
+                else {
+                    return None;
+                };
+                Ty::Bandlimited {
+                    poly: PolyExpr::Translate {
+                        poly: Box::new(poly),
+                        shift: shift.clone(),
+                    },
+                    window,
+                    lattice,
+                }
             }
             BandlimitedMake {
                 poly,
@@ -617,9 +662,35 @@ fn value_ty(v: &Value) -> Option<Ty> {
     })
 }
 
+fn field_sum_ty(lhs: Ty, rhs: Ty) -> Option<Ty> {
+    let (
+        Ty::Bandlimited {
+            poly: p,
+            lattice,
+            window: w,
+        },
+        Ty::Bandlimited {
+            poly: q, window: v, ..
+        },
+    ) = (lhs, rhs)
+    else {
+        return None;
+    };
+    Some(Ty::Bandlimited {
+        poly: PolyExpr::Union(Box::new(p), Box::new(q)),
+        lattice,
+        window: PolyExpr::Intersect(Box::new(w), Box::new(v)),
+    })
+}
+
 fn contains_oscillatory_ops(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::CosetCharacter { .. }
+        ExprKind::BandlimitedModulate { .. }
+        | ExprKind::BandlimitedResample { .. }
+        | ExprKind::BandlimitedEval { .. }
+        | ExprKind::FourierEval { .. }
+        | ExprKind::HausdorffFourierEval { .. }
+        | ExprKind::CosetCharacter { .. }
         | ExprKind::Unary(
             UnaryOp::ExpI
             | UnaryOp::Exp
@@ -635,9 +706,17 @@ fn contains_oscillatory_ops(e: &Expr) -> bool {
         | ExprKind::CosetRuntimeSum { body: x, .. }
         | ExprKind::CosetStaticSum { body: x, .. }
         | ExprKind::Unary(_, x) => contains_oscillatory_ops(x),
-        ExprKind::CosetIndex { table: a, index: b } | ExprKind::Binary(_, a, b) => {
-            contains_oscillatory_ops(a) || contains_oscillatory_ops(b)
+        ExprKind::LetParam {
+            value: a, body: b, ..
         }
+        | ExprKind::BandlimitedScale {
+            scalar: a,
+            field: b,
+        }
+        | ExprKind::BandlimitedAdd { lhs: a, rhs: b, .. }
+        | ExprKind::BandlimitedInner { lhs: a, rhs: b }
+        | ExprKind::CosetIndex { table: a, index: b }
+        | ExprKind::Binary(_, a, b) => contains_oscillatory_ops(a) || contains_oscillatory_ops(b),
         _ => false,
     }
 }

@@ -1280,3 +1280,423 @@ fn coset_representatives_and_group_checks() {
         Err(EvalError::TypeMismatch(_))
     ));
 }
+
+#[test]
+fn runtime_count_drives_triangle_and_fourier() {
+    let (mut p, space, lattice) = setup(2);
+    let poly = PolyExpr::DilateParam {
+        poly: Box::new(PolyExpr::Vertices {
+            space,
+            vertices: vec![
+                RatVec::zeros(2),
+                RatVec::from_ints(&[1, 0]),
+                RatVec::from_ints(&[0, 1]),
+            ],
+        }),
+        param: "n".into(),
+    };
+    let dom = DomExpr::PolyAtLattice {
+        lattice,
+        poly: poly.clone(),
+    };
+    let sum = Expr::new(ExprKind::ClosedSum {
+        var: "i".into(),
+        dom: dom.clone(),
+        body: Box::new(coord("i", 0)),
+    });
+    let samples = Expr::new(ExprKind::TableFor {
+        var: "i".into(),
+        dom: dom.clone(),
+        layout: LayoutHint::Affine,
+        body: Box::new(Expr::new(ExprKind::ParamRef("n".into()))),
+    });
+    let transform = Expr::new(ExprKind::FourierEval {
+        poly,
+        inverse: false,
+        arg: Box::new(Expr::new(ExprKind::VecLit {
+            space,
+            elements: vec![Expr::float(0.0); 2],
+        })),
+    });
+    let count = Expr::new(ExprKind::Card(box_dom(space, lattice, &[(0, 1), (0, 1)])));
+    let unpack = |value| {
+        Expr::new(ExprKind::LetParam {
+            name: "n".into(),
+            value: Box::new(value),
+            body: Box::new(Expr::new(ExprKind::Tuple(vec![
+                sum.clone(),
+                samples.clone(),
+                transform.clone(),
+            ]))),
+        })
+    };
+    let ty = Ty::Tuple(vec![Ty::Int, table_ty(dom, Ty::Int), Ty::Complex]);
+    function(
+        &mut p,
+        "count",
+        vec![],
+        vec![],
+        ty.clone(),
+        Expr::new(ExprKind::Let {
+            name: "c".into(),
+            ty: None,
+            value: Box::new(count),
+            body: Box::new(unpack(Expr::var("c"))),
+        }),
+    );
+    function(
+        &mut p,
+        "dynamic",
+        vec![],
+        vec![ArgDecl::new("n", Ty::Int)],
+        ty,
+        unpack(Expr::var("n")),
+    );
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    for (name, n, args) in [
+        ("count", 4, vec![]),
+        ("dynamic", 2, vec![Value::Int(2)]),
+        ("dynamic", 5, vec![Value::Int(5)]),
+    ] {
+        let Value::Tuple(values) = eval.call(name, &[], &args).unwrap() else {
+            panic!()
+        };
+        assert_eq!(values[0], Value::Int(n * (n + 1) * (n + 2) / 6));
+        let t = table(values[1].clone());
+        assert_eq!(t.len(), usize::try_from((n + 1) * (n + 2) / 2).unwrap());
+        assert_eq!(t.get(&[n, 0]), Some(&Value::Int(n)));
+        assert!(
+            (complex(values[2].clone()) - Complex::from_real((n * n) as f64 / 2.0)).norm() < 1e-12
+        );
+    }
+    assert!(matches!(
+        eval.call("dynamic", &[], &[Value::Float(2.0)]),
+        Err(EvalError::TypeMismatch(_))
+    ));
+}
+
+#[test]
+fn lattice_invariants() {
+    use LatticeInvariantOp::{KissingNumber, Lambda1, MinNormSq, PackingDensity, PackingRadius};
+    use std::f64::consts::PI;
+    let ctx = Context::new();
+    for (lat, min_sq, kissing, density) in [
+        (
+            Lattice::hexagonal_a2(),
+            1.0_f64,
+            6,
+            PI / (2.0 * 3.0_f64.sqrt()),
+        ),
+        (Lattice::fcc_3d(), 2.0, 12, PI / (3.0 * 2.0_f64.sqrt())),
+        (Lattice::bcc_3d(), 0.75, 8, PI * 3.0_f64.sqrt() / 8.0),
+        (Lattice::e8(), 2.0, 240, PI.powi(4) / 384.0),
+    ] {
+        let mut p = Program::new();
+        let s = p.add_space("space", lat.space().clone());
+        let lattice = p.add_lattice("L", s, lat);
+        let ops = [
+            MinNormSq,
+            Lambda1,
+            PackingRadius,
+            PackingDensity,
+            KissingNumber,
+        ];
+        function(
+            &mut p,
+            "metrics",
+            vec![],
+            vec![],
+            Ty::Tuple(vec![Ty::Float, Ty::Float, Ty::Float, Ty::Float, Ty::Int]),
+            Expr::new(ExprKind::Tuple(
+                ops.map(|op| Expr::new(ExprKind::LatticeInvariant { op, lattice }))
+                    .to_vec(),
+            )),
+        );
+        let Value::Tuple(values) = Evaluator::new(&ctx, &p).call("metrics", &[], &[]).unwrap()
+        else {
+            panic!()
+        };
+        for (actual, expected) in
+            values
+                .iter()
+                .zip([min_sq, min_sq.sqrt(), min_sq.sqrt() / 2.0, density])
+        {
+            let Value::Float(v) = actual else { panic!() };
+            assert!((v - expected).abs() < 1e-12, "{v} vs {expected}");
+        }
+        assert_eq!(values[4], Value::Int(kissing));
+    }
+}
+
+#[test]
+fn square_bandlimited_hilbert_space() {
+    use std::f64::consts::{PI, TAU};
+    let (mut p, space, lattice) = setup(2);
+    let fine = p.add_lattice(
+        "fine",
+        space,
+        p.lattice(lattice).lattice.scale(&Rat::new(1, 2)).unwrap(),
+    );
+    let poly = PolyExpr::BoxClosed {
+        space,
+        bounds: vec![(Rat::new(-1, 2), Rat::new(1, 2)); 2],
+    };
+    let window = PolyExpr::BoxClosed {
+        space,
+        bounds: vec![(Rat::from_int(-6), Rat::from_int(6)); 2],
+    };
+    let field_ty = |lattice, poly: &PolyExpr| Ty::Bandlimited {
+        poly: poly.clone(),
+        lattice,
+        window: window.clone(),
+    };
+    let coarse = field_ty(lattice, &poly);
+    let fine_ty = field_ty(fine, &poly);
+    let shift = RatVec::from_ints(&[1, 0]);
+    let shifted = PolyExpr::Translate {
+        poly: Box::new(poly.clone()),
+        shift: shift.clone(),
+    };
+    // Exercise ambient coordinate conversion between distinct IDs for the same lattice.
+    let alias = p.add_lattice("fine_alias", space, p.lattice(fine).lattice.clone());
+    let alias_ty = field_ty(alias, &shifted);
+    let mod_ty = field_ty(fine, &shifted);
+    let combined = field_ty(
+        fine,
+        &PolyExpr::Union(Box::new(poly.clone()), Box::new(shifted)),
+    );
+    let samples = Expr::new(ExprKind::TableFor {
+        var: "k".into(),
+        dom: DomExpr::PolyAtLattice {
+            poly: window.clone(),
+            lattice,
+        },
+        layout: LayoutHint::Affine,
+        body: Box::new(Expr::new(ExprKind::FourierEval {
+            poly: poly.clone(),
+            inverse: true,
+            arg: Box::new(Expr::new(ExprKind::IndexToVecR("k".into()))),
+        })),
+    });
+    function(
+        &mut p,
+        "make",
+        vec![],
+        vec![],
+        coarse.clone(),
+        Expr::new(ExprKind::BandlimitedMake {
+            poly: poly.clone(),
+            lattice,
+            window: window.clone(),
+            samples: Box::new(samples),
+        }),
+    );
+    let f = || Expr::var("f");
+    let scale = |c| {
+        Expr::new(ExprKind::BandlimitedScale {
+            scalar: Box::new(Expr::float(c)),
+            field: Box::new(f()),
+        })
+    };
+    let resample = |field, out_lattice| {
+        Expr::new(ExprKind::BandlimitedResample {
+            field: Box::new(field),
+            out_lattice,
+        })
+    };
+    let modulate = |field| {
+        Expr::new(ExprKind::BandlimitedModulate {
+            field: Box::new(field),
+            shift: shift.clone(),
+        })
+    };
+    let inner = |rhs| {
+        Expr::new(ExprKind::BandlimitedInner {
+            lhs: Box::new(f()),
+            rhs: Box::new(rhs),
+        })
+    };
+    for (name, ret, body) in [
+        ("norm", Ty::Float, Expr::unary(UnaryOp::Norm, f())),
+        ("energy", Ty::Complex, inner(f())),
+        (
+            "phase",
+            Ty::Complex,
+            inner(Expr::binary(BinaryOp::Mul, f(), Expr::complex(Complex::I))),
+        ),
+        (
+            "raw",
+            coarse.clone(),
+            Expr::binary(
+                BinaryOp::Sub,
+                Expr::binary(BinaryOp::Mul, Expr::int(2), f()),
+                Expr::binary(BinaryOp::Div, f(), Expr::int(2)),
+            ),
+        ),
+        (
+            "scaled",
+            coarse.clone(),
+            Expr::new(ExprKind::BandlimitedAdd {
+                lhs: Box::new(scale(2.0)),
+                rhs: Box::new(scale(0.5)),
+                subtract: true,
+            }),
+        ),
+        (
+            "zero",
+            coarse.clone(),
+            Expr::binary(BinaryOp::Add, f(), Expr::unary(UnaryOp::Neg, f())),
+        ),
+        (
+            "bad",
+            coarse.clone(),
+            Expr::binary(BinaryOp::Div, f(), Expr::int(0)),
+        ),
+        ("fine", fine_ty.clone(), resample(f(), fine)),
+        ("shift", alias_ty.clone(), resample(modulate(f()), alias)),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![ArgDecl::new("f", coarse.clone())],
+            ret,
+            body,
+        );
+    }
+    for (name, ret, body) in [
+        ("cross", Ty::Complex, inner(Expr::var("g"))),
+        (
+            "combined",
+            combined.clone(),
+            Expr::new(ExprKind::BandlimitedAdd {
+                lhs: Box::new(f()),
+                rhs: Box::new(Expr::var("g")),
+                subtract: false,
+            }),
+        ),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![
+                ArgDecl::new("f", fine_ty.clone()),
+                ArgDecl::new("g", alias_ty.clone()),
+            ],
+            ret,
+            body,
+        );
+    }
+    function(
+        &mut p,
+        "mod_fine",
+        vec![],
+        vec![ArgDecl::new("f", fine_ty)],
+        mod_ty,
+        modulate(f()),
+    );
+    for (name, ty) in [("eval", coarse), ("eval_both", combined)] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![
+                ArgDecl::new("f", ty),
+                ArgDecl::new("x", Ty::VecR { space, dim: 2 }),
+            ],
+            Ty::Complex,
+            Expr::new(ExprKind::BandlimitedEval {
+                field: Box::new(f()),
+                point: Box::new(Expr::var("x")),
+            }),
+        );
+    }
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    let args = [eval.call("make", &[], &[]).unwrap()];
+    let Value::Float(norm) = eval.call("norm", &[], &args).unwrap() else {
+        panic!()
+    };
+    assert!((norm * norm - 1.0).abs() < 1e-12);
+    assert!((complex(eval.call("energy", &[], &args).unwrap()) - Complex::ONE).norm() < 1e-12);
+    assert!((complex(eval.call("phase", &[], &args).unwrap()) + Complex::I).norm() < 1e-12);
+    assert!(matches!(
+        eval.call("bad", &[], &args),
+        Err(EvalError::DivisionByZero)
+    ));
+    let scaled = eval.call("scaled", &[], &args).unwrap();
+    assert_eq!(scaled, eval.call("raw", &[], &args).unwrap());
+    let zero = eval.call("zero", &[], &args).unwrap();
+    let point = |x, y| Value::VecR {
+        space,
+        coords: vec![x, y],
+    };
+    let x = point(0.23, -0.37);
+    let base = complex(
+        eval.call("eval", &[], &[args[0].clone(), x.clone()])
+            .unwrap(),
+    );
+    assert!(
+        (complex(eval.call("eval", &[], &[scaled, x.clone()]).unwrap()) - base * 1.5).norm()
+            < 1e-12
+    );
+    assert_eq!(
+        complex(eval.call("eval", &[], &[zero, x]).unwrap()),
+        Complex::ZERO
+    );
+    let fields = [
+        eval.call("fine", &[], &args).unwrap(),
+        eval.call("shift", &[], &args).unwrap(),
+    ];
+    for op in ["combined", "cross"] {
+        assert!(
+            matches!(eval.call(op,&[],&[args[0].clone(),fields[1].clone()]),Err(EvalError::TypeMismatch(msg)) if msg=="Bandlimited lattice mismatch")
+        );
+    }
+    let shifted_fine = eval.call("mod_fine", &[], &fields[..1]).unwrap();
+    let both = eval.call("combined", &[], &fields).unwrap();
+    let sinc = |x: f64| {
+        if x == 0.0 {
+            1.0
+        } else {
+            (PI * x).sin() / (PI * x)
+        }
+    };
+    let expected = |x, y| (Complex::ONE + Complex::exp_i(TAU * x)) * (sinc(x) * sinc(y));
+    let (Value::Bandlimited(sum), Value::Bandlimited(other)) = (&both, &shifted_fine) else {
+        panic!()
+    };
+    assert_eq!(sum.samples.len(), 625);
+    for (k, v) in &sum.samples.entries {
+        let (x, y) = (k[0] as f64 / 2.0, k[1] as f64 / 2.0);
+        assert!((complex(v.clone()) - expected(x, y)).norm() < 1e-12);
+        assert!(
+            (complex(other.samples.get(k).unwrap().clone())
+                - Complex::exp_i(TAU * x) * (sinc(x) * sinc(y)))
+            .norm()
+                < 1e-12
+        );
+    }
+    for (x, y) in [(0.23, 0.5), (-0.32, -0.51), (0.75, 1.5)] {
+        let val = complex(
+            eval.call("eval_both", &[], &[both.clone(), point(x, y)])
+                .unwrap(),
+        );
+        assert!(
+            (val - expected(x, y)).norm() < 1e-3,
+            "{val} vs {}",
+            expected(x, y)
+        );
+    }
+    // At half-grid points the even indices contribute 1 and odd indices
+    // contribute +/- the truncated sinc-squared series along each axis.
+    let odd = (1..=11)
+        .step_by(2)
+        .map(|i| 8.0 / (PI * f64::from(i)).powi(2))
+        .sum::<f64>();
+    let cross = complex(eval.call("cross", &[], &fields).unwrap());
+    assert!(cross.norm() < 0.017);
+    assert!((cross - Complex::from_real((1.0 - odd * odd) / 4.0)).norm() < 1e-12);
+}
