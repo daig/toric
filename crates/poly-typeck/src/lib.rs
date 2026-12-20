@@ -27,12 +27,26 @@ impl Default for TypeckOptions {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticLabel {
+    pub span: Span,
+    pub message: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeError {
+    pub secondary: Vec<DiagnosticLabel>,
+    pub notes: Vec<String>,
+    pub helps: Vec<String>,
     pub span: Span,
     pub kind: TypeErrorKind,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeErrorKind {
+    PreconditionFailed {
+        target: String,
+        requirement: String,
+        active_context: String,
+        counterexample: Vec<(String, String)>,
+    },
     UnknownIdentifier(String),
     TypeMismatch {
         expected: String,
@@ -75,6 +89,26 @@ impl fmt::Display for TypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}..{}: ", self.span.start, self.span.end)?;
         match &self.kind {
+            TypeErrorKind::PreconditionFailed {
+                target,
+                requirement,
+                counterexample,
+                ..
+            } => {
+                write!(f, "reference to {target} requires `{requirement}`")?;
+                if target.starts_with("dilation `") {
+                    f.write_str(" (dilation parameter must be positive)")?;
+                }
+                if !counterexample.is_empty() {
+                    let values = counterexample
+                        .iter()
+                        .map(|(name, value)| format!("{name} = {value}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    write!(f, " (counterexample: {values})")?;
+                }
+                Ok(())
+            }
             TypeErrorKind::UnknownIdentifier(name) => write!(f, "unknown identifier {name}"),
             TypeErrorKind::TypeMismatch { expected, actual } => {
                 write!(f, "expected {expected}, got {actual}")
@@ -104,12 +138,40 @@ impl fmt::Display for TypeError {
     }
 }
 impl std::error::Error for TypeError {}
+impl TypeError {
+    pub fn new(span: Span, kind: TypeErrorKind) -> Self {
+        Self {
+            span,
+            kind,
+            secondary: vec![],
+            notes: vec![],
+            helps: vec![],
+        }
+    }
+    #[must_use]
+    pub fn with_secondary(mut self, span: Span, message: impl Into<String>) -> Self {
+        if span != Span::default() {
+            self.secondary.push(DiagnosticLabel {
+                span,
+                message: message.into(),
+            });
+        }
+        self
+    }
+    #[must_use]
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
+    }
+    #[must_use]
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.helps.push(help.into());
+        self
+    }
+}
 impl From<TypeErrorKind> for TypeError {
     fn from(kind: TypeErrorKind) -> Self {
-        Self {
-            span: Span::default(),
-            kind,
-        }
+        Self::new(Span::default(), kind)
     }
 }
 impl From<isl::LimitError> for TypeError {

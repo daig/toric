@@ -6,7 +6,7 @@ use poly_geom::{
 };
 use poly_ir::{
     BinaryOp, CosetId, DomExpr, DomId, Expr, ExprKind, GeoPredicate, LatticeId, ParamAff,
-    ParamConstraint, ParamDecl, PolyExpr, PolyId, Program, SpaceId, UnaryOp,
+    ParamConstraint, ParamDecl, PolyExpr, PolyId, Program, SpaceId, Span, UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -338,7 +338,7 @@ impl<'a> Resolver<'a> {
                 if let Some(value) = self.references.borrow().polys.get(&key) {
                     return Ok(value.clone());
                 }
-                self.require(&d.name, &d.param_constraints, &args)?;
+                self.require(&d.name, d.span, &d.param_constraints, &args)?;
                 let resolved = self.poly_in(&d.expr, &args, depth + 1, true)?;
                 if resolved.space() != &self.space(d.space)? {
                     return Err(invalid("polytope definition ambient space mismatch"));
@@ -458,11 +458,13 @@ impl<'a> Resolver<'a> {
             PolyExpr::MinkowskiDiff(a, b) => sub(a)?.minkowski_diff(&sub(b)?)?,
             PolyExpr::DilateParam { poly, param } => {
                 let factor = env.get(param).ok_or_else(|| unknown(param))?;
-                if enforce
-                    && let Some(positive) = self.required(&[ParamConstraint::ge(param, 1)], env)?
-                    && !self.context.is_subset(&positive)?
-                {
-                    return Err(invalid("dilation parameter must be positive"));
+                if enforce {
+                    self.require(
+                        &format!("dilation `{param} * ...`"),
+                        Span::default(),
+                        &[ParamConstraint::ge(param, 1)],
+                        env,
+                    )?;
                 }
                 self.lift(
                     &self.static_poly_in(poly, env, depth + 1, enforce)?,
@@ -624,7 +626,7 @@ impl<'a> Resolver<'a> {
                 if let Some(value) = self.references.borrow().doms.get(&key) {
                     return Ok(value.clone());
                 }
-                self.require(&d.name, &d.param_constraints, &args)?;
+                self.require(&d.name, d.span, &d.param_constraints, &args)?;
                 let resolved = self.dom_in(&d.expr, &args, depth + 1, true)?;
                 if resolved.lattice() != self.lattice(d.lattice)? {
                     return Err(invalid("domain definition lattice mismatch"));
@@ -732,22 +734,126 @@ impl Resolver<'_> {
 
     pub fn prove_call_context(&self, func: &poly_ir::FuncDef, args: &[ParamAff]) -> Result<()> {
         let env = self.args(&func.params, args, &self.env())?;
-        if let Some(required) = self.required(&func.param_constraints, &env)?
-            && !self.context.is_subset(&required)?
-        {
-            return Err(TypeErrorKind::PredicateFailed {
-                message: format!("call to {} requires {required}", func.name),
-            }
-            .into());
-        }
-        Ok(())
+        self.require(&func.name, func.span, &func.param_constraints, &env)
     }
 
-    fn require(&self, name: &str, constraints: &[ParamConstraint], env: &Env) -> Result<()> {
-        if let Some(required) = self.required(constraints, env)?
-            && !self.context.is_subset(&required)?
-        {
-            return Err(invalid(format!("reference to {name} requires {required}")));
+    fn format_active_context(&self) -> String {
+        if self.names.is_empty() {
+            return "{}".into();
+        }
+        let names = self.names.join(", ");
+        if self.context.is_empty().unwrap_or(false) {
+            return format!("{{ {names} : unsatisfiable }}");
+        }
+        let mut pieces = Vec::new();
+        for basic in self.context.basic_sets() {
+            let mut clauses = Vec::new();
+            for constraint in basic.constraints() {
+                let row = constraint.coefficients();
+                // Preserve the full isl representation for local divisions or large integers.
+                if row.len() != self.names.len() + 1 {
+                    return self.context.to_string();
+                }
+                let Some(values) = (0..row.len())
+                    .map(|i| row.element(i).to_i64())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return self.context.to_string();
+                };
+                let lhs = ParamAff::new(
+                    self.names
+                        .iter()
+                        .cloned()
+                        .zip(values[1..].iter().copied())
+                        .collect(),
+                    values[0],
+                );
+                let rel = if constraint.is_equality() {
+                    ConstraintRel::Eq
+                } else {
+                    ConstraintRel::Ge
+                };
+                clauses.push(self.program.format_param_constraint(&ParamConstraint {
+                    lhs,
+                    rel,
+                    span: Span::default(),
+                }));
+            }
+            if clauses.is_empty() {
+                return format!("{{ {names} : Int }}");
+            }
+            pieces.push(clauses.join(" and "));
+        }
+        format!("{{ {names} : Int | {} }}", pieces.join(" or "))
+    }
+
+    fn require(
+        &self,
+        name: &str,
+        decl_span: Span,
+        constraints: &[ParamConstraint],
+        env: &Env,
+    ) -> Result<()> {
+        for c in constraints {
+            let required = self
+                .required(std::slice::from_ref(c), env)?
+                .expect("one constraint");
+            if self.context.is_subset(&required)? {
+                continue;
+            }
+            let (coeffs, constant) = self.aff(&c.lhs, env)?;
+            let values = coeffs
+                .as_slice()
+                .iter()
+                .chain([&constant])
+                .map(|v| i64::try_from(v.num()).ok())
+                .collect::<Option<Vec<_>>>();
+            let requirement = if let Some(values) = values {
+                let lhs = ParamAff::new(
+                    self.names
+                        .iter()
+                        .cloned()
+                        .zip(values.iter().copied())
+                        .collect(),
+                    values[self.names.len()],
+                );
+                self.program
+                    .format_param_constraint(&ParamConstraint { lhs, ..*c })
+            } else {
+                required.to_string()
+            };
+            let difference = self.context.clone().subtract(&required)?;
+            let counterexample = difference
+                .sample_point()?
+                .map(|point| {
+                    self.names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (n.clone(), point.coordinate(SetDim::Param, i).to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let label_span = if c.span == Span::default() {
+                decl_span
+            } else {
+                c.span
+            };
+            let mut error = crate::TypeError::from(TypeErrorKind::PreconditionFailed {
+                target: name.to_owned(),
+                requirement: requirement.clone(),
+                active_context: self.format_active_context(),
+                counterexample,
+            })
+            .with_secondary(
+                label_span,
+                format!("required by precondition on `{name}` here"),
+            );
+            if !self.names.is_empty() {
+                error = error.with_help(format!(
+                    "refine parameter context with `if {requirement} {{ ... }}`"
+                ));
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -927,7 +1033,12 @@ impl Resolver<'_> {
                     .get(id.0)
                     .ok_or_else(|| unknown(format!("domain {}", id.0)))?;
                 let env = self.args(&definition.params, param_args, env)?;
-                self.require(&definition.name, &definition.param_constraints, &env)?;
+                self.require(
+                    &definition.name,
+                    definition.span,
+                    &definition.param_constraints,
+                    &env,
+                )?;
                 self.dom_ir(&definition.expr, &env, depth + 1)?
             }
             DomExpr::PolyAtLattice { poly, lattice } => DomExpr::PolyAtLattice {

@@ -29,10 +29,10 @@ fn duplicates<'a>(
     let mut seen = std::collections::HashSet::new();
     for (name, span) in items {
         if !seen.insert(name) {
-            errors.push(TypeError {
+            errors.push(TypeError::new(
                 span,
-                kind: K::InvalidOperation(format!("duplicate {kind} name `{name}`")),
-            });
+                K::InvalidOperation(format!("duplicate {kind} name `{name}`")),
+            ));
         }
     }
 }
@@ -110,10 +110,10 @@ pub(crate) fn check(
     for lattice in &p.lattices {
         match checker.r.space(lattice.space) {
             Ok(space) if &space == lattice.lattice.space() => {}
-            Ok(_) => errors.push(TypeError {
-                span: lattice.span,
-                kind: K::GeoError("lattice ambient space mismatch".into()),
-            }),
+            Ok(_) => errors.push(TypeError::new(
+                lattice.span,
+                K::GeoError("lattice ambient space mismatch".into()),
+            )),
             Err(mut error) => {
                 error.span = lattice.span;
                 errors.push(error);
@@ -242,6 +242,14 @@ struct Checker<'a, 'b> {
     out: &'b mut CheckedProgram,
 }
 impl<'a, 'b> Checker<'a, 'b> {
+    fn mismatch(&self, expected: &Ty, actual: &Ty) -> TypeError {
+        K::TypeMismatch {
+            expected: self.r.program.format_ty(expected),
+            actual: self.r.program.format_ty(actual),
+        }
+        .into()
+    }
+
     fn new(r: Resolver<'a>, out: &'b mut CheckedProgram) -> Self {
         Self {
             r,
@@ -277,12 +285,16 @@ fn restore_binding(bindings: &mut HashMap<String, usize>, name: &str, old: Optio
         bindings.remove(name);
     }
 }
-fn mismatch(expected: &Ty, actual: &Ty) -> TypeError {
-    K::TypeMismatch {
-        expected: expected.to_string(),
-        actual: actual.to_string(),
+fn analytic_error(span: Span, inner: Span, reason: String) -> TypeError {
+    let mut err = TypeError::new(span, K::NotAnalyticIntegrand { reason });
+    if inner != Span::default() && inner != span {
+        err.span = inner;
+        err = err.with_secondary(span, "in this `closed_sum`");
     }
-    .into()
+    err.with_help(
+        "`closed_sum` requires polynomial weights with affine oscillatory phases in the \
+ summation variable; use runtime `sum` for general integrands",
+    )
 }
 fn numeric_target(x: &Ty, y: &Ty) -> Ty {
     if *x == Ty::Complex || *y == Ty::Complex {
@@ -396,7 +408,11 @@ impl Checker<'_, '_> {
             }
             _ => a == b,
         };
-        if same { Ok(()) } else { Err(mismatch(a, b)) }
+        if same {
+            Ok(())
+        } else {
+            Err(self.mismatch(a, b))
+        }
     }
     fn poly_equal(&self, lhs: &PolyExpr, rhs: &PolyExpr) -> Result<bool> {
         let lhs = self.r.poly(lhs)?;
@@ -552,6 +568,37 @@ impl Checker<'_, '_> {
             Err(invalid("coset sum body must be numeric or vector"))
         }
     }
+    fn check_spectral_support(&self, poly: &PolyExpr, lattice: poly_ir::LatticeId) -> Result<()> {
+        self.check_nyquist(
+ poly,
+ lattice,
+ "Nyquist packing failed for spectral support",
+ "dual sampling lattice",
+ "sample on a finer lattice (smaller spacing / larger dual lattice) or shrink the spectral support",
+ )
+    }
+    fn check_nyquist(
+        &self,
+        poly: &PolyExpr,
+        lattice: poly_ir::LatticeId,
+        subject: &str,
+        dual: &str,
+        help: &str,
+    ) -> Result<()> {
+        self.prove_packing(poly, &self.r.lattice(lattice)?.dual()?)
+            .map_err(|err| {
+                if matches!(err.kind, K::PackingFailed { .. }) {
+                    err.with_note(format!(
+                        "{subject} `{}` against {dual} `{}.dual()`",
+                        self.r.program.format_poly(poly),
+                        self.r.program.format_lattice(lattice)
+                    ))
+                    .with_help(help)
+                } else {
+                    err
+                }
+            })
+    }
     fn prove_packing(&self, expression: &PolyExpr, lattice: &poly_geom::Lattice) -> Result<()> {
         match self.static_poly(expression) {
             Ok(poly) => return packed(&poly, lattice),
@@ -611,7 +658,7 @@ impl Checker<'_, '_> {
                 window,
             } => {
                 self.r.similarity_with_shift("Bandlimited", poly)?;
-                self.prove_packing(poly, &self.r.lattice(*lattice)?.dual()?)?;
+                self.check_spectral_support(poly, *lattice)?;
                 self.r.poly(window)?;
             }
             Ty::Tuple(ts) => {
@@ -1006,7 +1053,13 @@ impl Checker<'_, '_> {
                         *op = BinaryOp::VecScale;
                         x
                     }
-                    _ => return Err(invalid(format!("invalid {op:?} operands {x}, {y}"))),
+                    _ => {
+                        return Err(invalid(format!(
+                            "invalid {op:?} operands {}, {}",
+                            self.r.program.format_ty(&x),
+                            self.r.program.format_ty(&y)
+                        )));
+                    }
                 }
             }
             _ => return self.infer_non_operator(expression),
@@ -1489,7 +1542,13 @@ impl Checker<'_, '_> {
                 let Ty::Bandlimited { poly, window, .. } = self.expr(field)? else {
                     return Err(invalid("expected bandlimited field"));
                 };
-                self.prove_packing(&poly, &self.r.lattice(*out_lattice)?.dual()?)?;
+                self.check_nyquist(
+                    &poly,
+                    *out_lattice,
+                    "Nyquist packing failed for spectral support",
+                    "dual target lattice",
+                    "choose a finer target lattice whose dual packs the spectral support",
+                )?;
                 Ty::Bandlimited {
                     poly,
                     lattice: *out_lattice,
@@ -1524,7 +1583,7 @@ impl Checker<'_, '_> {
                 samples,
             } => {
                 self.r.similarity_with_shift("Bandlimited", poly)?;
-                self.prove_packing(poly, &self.r.lattice(*lattice)?.dual()?)?;
+                self.check_spectral_support(poly, *lattice)?;
                 let expected = table(
                     &DomExpr::PolyAtLattice {
                         poly: window.clone(),
@@ -1584,7 +1643,13 @@ impl Checker<'_, '_> {
                 };
                 let poly = PolyExpr::MinkowskiSum(Box::new(p), Box::new(q));
                 self.r.similarity_with_shift("Bandlimited", &poly)?;
-                self.prove_packing(&poly, &self.r.lattice(*out_lattice)?.dual()?)?;
+                self.check_nyquist(
+ &poly,
+ *out_lattice,
+ "Nyquist packing failed for spectral Minkowski sum",
+ "dual output lattice",
+ "product doubles/expands spectral support to the Minkowski sum; choose a finer output lattice",
+ )?;
                 Ty::Bandlimited {
                     poly,
                     lattice: *out_lattice,
@@ -1730,16 +1795,10 @@ impl Checker<'_, '_> {
         ret_ty: &Ty,
         span: Span,
     ) -> Result<AnalyticSumInfo> {
-        if *ret_ty == Ty::Int || (*ret_ty == Ty::Float && !contains_oscillatory_ops(e)) {
-            if let Some(info) = self.polynomial_info(var, d, e, ret_ty, span)? {
-                return Ok(info);
-            }
-            if *ret_ty == Ty::Int {
-                return Err(K::NotAnalyticIntegrand {
-                    reason: "integer closed_sum requires a polynomial".into(),
-                }
-                .into());
-            }
+        if (*ret_ty == Ty::Int || (*ret_ty == Ty::Float && !contains_oscillatory_ops(e)))
+            && let Some(info) = self.polynomial_info(var, d, e, ret_ty, span)?
+        {
+            return Ok(info);
         }
         let plan = normalize_oscillatory(
             self.r.program,
@@ -1749,7 +1808,7 @@ impl Checker<'_, '_> {
             ret_ty.clone(),
             &self.vars,
         )
-        .map_err(|reason| K::NotAnalyticIntegrand { reason })?;
+        .map_err(|err| analytic_error(span, err.span, err.reason))?;
         Ok(AnalyticSumInfo {
             span,
             ret_ty: ret_ty.clone(),
@@ -1783,17 +1842,29 @@ impl Checker<'_, '_> {
         let model = build_param_context(self.r.ctx, &names, &[])?;
         let domain = d.raw_coords().clone().align_params(model.space());
         let symbolic = Dom::from_lattice_coords(d.lattice().clone(), names, domain)?;
-        Ok(self
-            .polynomial(var, &symbolic, e, &coefficients)?
-            .map(|q| AnalyticSumInfo {
-                span,
-                ret_ty: ret_ty.clone(),
-                kind: AnalyticKind::Polynomial(isl::PwQPolynomial::from_piece(
-                    symbolic.raw_coords().clone(),
-                    q,
-                )),
-                scalar_parameters,
-            }))
+        let q = match self.polynomial(var, &symbolic, e, &coefficients) {
+            Ok(q) => q,
+            Err(TypeError {
+                kind: K::NotAnalyticIntegrand { reason },
+                span: inner,
+                ..
+            }) => {
+                if *ret_ty == Ty::Float {
+                    return Ok(None);
+                }
+                return Err(analytic_error(span, inner, reason));
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(Some(AnalyticSumInfo {
+            span,
+            ret_ty: ret_ty.clone(),
+            kind: AnalyticKind::Polynomial(isl::PwQPolynomial::from_piece(
+                symbolic.raw_coords().clone(),
+                q,
+            )),
+            scalar_parameters,
+        }))
     }
     fn collect_coefficients(&self, expression: &Expr, coefficients: &mut Vec<String>) {
         match &expression.kind {
@@ -1818,14 +1889,22 @@ impl Checker<'_, '_> {
         d: &Dom,
         e: &Expr,
         coefficients: &[String],
-    ) -> Result<Option<isl::QPolynomial>> {
+    ) -> Result<isl::QPolynomial> {
         use isl::QPolynomial as Q;
+        let unsupported = || {
+            TypeError::new(
+                e.span,
+                K::NotAnalyticIntegrand {
+                    reason: "integer closed_sum requires a polynomial".into(),
+                },
+            )
+        };
         let s = d.raw_coords().set_space();
         let q = match &e.kind {
             ExprKind::IntLit(n) => Q::val_on_domain(s, *n),
             ExprKind::FloatLit(n) => {
                 if !n.is_finite() {
-                    return Ok(None);
+                    return Err(unsupported());
                 }
                 let bits = n.to_bits();
                 let exponent = ((bits >> 52) & 0x7ff) as i64;
@@ -1857,9 +1936,7 @@ impl Checker<'_, '_> {
                 Q::var_on_domain(s, SetDim::Set, *axis)
             }
             ExprKind::Unary(UnaryOp::Neg | UnaryOp::IntToFloat, x) => {
-                let Some(q) = self.polynomial(var, d, x, coefficients)? else {
-                    return Ok(None);
-                };
+                let q = self.polynomial(var, d, x, coefficients)?;
                 if matches!(e.kind, ExprKind::Unary(UnaryOp::Neg, _)) {
                     q.neg()?
                 } else {
@@ -1867,21 +1944,19 @@ impl Checker<'_, '_> {
                 }
             }
             ExprKind::Binary(op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul), a, b) => {
-                let (Some(a), Some(b)) = (
+                let (a, b) = (
                     self.polynomial(var, d, a, coefficients)?,
                     self.polynomial(var, d, b, coefficients)?,
-                ) else {
-                    return Ok(None);
-                };
+                );
                 match op {
                     BinaryOp::Add => a.add(b)?,
                     BinaryOp::Sub => a.add(b.neg()?)?,
                     _ => a.mul(b)?,
                 }
             }
-            _ => return Ok(None),
+            _ => return Err(unsupported()),
         };
-        Ok(Some(q))
+        Ok(q)
     }
 }
 fn contains_oscillatory_ops(e: &Expr) -> bool {
@@ -1957,7 +2032,13 @@ impl Checker<'_, '_> {
         } else {
             PolyExpr::Union(Box::new(p.clone()), Box::new(q.clone()))
         };
-        self.prove_packing(&poly, &lattice.dual()?)?;
+        self.check_nyquist(
+ &poly,
+ *l1,
+ "cross-band Nyquist packing failed for spectral union",
+ "dual lattice",
+ "resample both fields onto a finer sampling lattice (`.resample(...)`) before combining",
+ )?;
         if inner {
             return Ok(Ty::Complex);
         }
@@ -2125,7 +2206,13 @@ impl Checker<'_, '_> {
                 );
                 x
             }
-            _ => return Err(invalid(format!("invalid {op:?} operands {x}, {y}"))),
+            _ => {
+                return Err(invalid(format!(
+                    "invalid {op:?} operands {}, {}",
+                    self.r.program.format_ty(&x),
+                    self.r.program.format_ty(&y)
+                )));
+            }
         })
     }
 
@@ -2159,7 +2246,12 @@ impl Checker<'_, '_> {
             UnaryOp::Sin | UnaryOp::Cos | UnaryOp::Sqrt if t == Ty::Float => Ty::Float,
             UnaryOp::ExpI | UnaryOp::FloatToComplex if t == Ty::Float => Ty::Complex,
             UnaryOp::IntToFloat if t == Ty::Int => Ty::Float,
-            _ => return Err(invalid(format!("invalid {op:?} operand {t}"))),
+            _ => {
+                return Err(invalid(format!(
+                    "invalid {op:?} operand {}",
+                    self.r.program.format_ty(&t)
+                )));
+            }
         })
     }
 }

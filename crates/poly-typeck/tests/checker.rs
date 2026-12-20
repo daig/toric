@@ -666,7 +666,18 @@ fn unused_templates_are_checked() {
     p.polys[0]
         .param_constraints
         .push(ParamConstraint::ge("t", 0));
-    assert!(check(&p).unwrap_err()[0].to_string().contains("positive"));
+    let err = &check(&p).unwrap_err()[0];
+    assert!(err.to_string().contains("positive"));
+    assert_eq!(
+        err.kind,
+        TypeErrorKind::PreconditionFailed {
+            target: "dilation `t * ...`".into(),
+            requirement: "t >= 1".into(),
+            active_context: "{ t : Int | t >= 0 }".into(),
+            counterexample: vec![("t".into(), "0".into())],
+        }
+    );
+    assert!(err.helps[0].contains("if t >= 1"));
     p.polys[0].param_constraints.clear();
     p.add_dom(
         "Indirect",
@@ -2106,10 +2117,14 @@ fn cross_band_packing_requires_finer_sampling() {
                 let result = check(&program).unwrap();
                 check(&result.elaborated).unwrap();
             } else {
-                assert!(matches!(
-                    check(&program).unwrap_err()[0].kind,
-                    TypeErrorKind::PackingFailed { .. }
-                ));
+                let err = &check(&program).unwrap_err()[0];
+                assert!(matches!(err.kind, TypeErrorKind::PackingFailed { .. }));
+                assert!(
+                    err.notes[0].contains("spectral union")
+                        && err.notes[0].contains(" | ")
+                        && err.notes[0].contains("Z.dual()")
+                );
+                assert!(err.helps[0].contains(".resample(...)"));
             }
         }
     }
@@ -2235,4 +2250,106 @@ fn empty_hausdorff_preserves_argument_without_kernel() {
     };
     assert_eq!(**value, arg);
     assert_eq!(**body, Expr::complex(poly_geom::Complex::ZERO));
+}
+
+#[test]
+fn mismatch_uses_declared_names() {
+    let (mut program, field, _) = sampled_field();
+    let space = program.add_space("Hex2", AmbientSpace::euclidean(2));
+    let lattice = program.add_lattice("Grid", space, Lattice::standard(AmbientSpace::euclidean(2)));
+    let id = program.add_dom(
+        "Tri",
+        lattice,
+        vec![ParamDecl::new("t")],
+        DomExpr::PolyAtLattice {
+            poly: PolyExpr::BoxClosed {
+                space,
+                bounds: vec![(Rat::zero(), Rat::one()); 2],
+            },
+            lattice,
+        },
+    );
+    let tri = table(DomExpr::Ref {
+        id,
+        param_args: vec![ParamAff::var("t")],
+    });
+    let mut f = function(tri, Expr::var("x"));
+    f.params = vec![ParamDecl::new("t")];
+    f.param_constraints.clear();
+    f.args.push(ArgDecl::new("x", Ty::VecR { space, dim: 2 }));
+    program.add_function(f);
+    for (ty, name) in [(None, "Hex2"), (Some(field), "Bandlimited<")] {
+        if let Some(ty) = ty {
+            program.functions[0].args[0].ty = ty;
+        }
+        let err = &check(&program).unwrap_err()[0];
+        let TypeErrorKind::TypeMismatch { expected, actual } = &err.kind else {
+            panic!("{err:?}")
+        };
+        assert_eq!(expected, "Tri[t] => Int");
+        assert!(actual.starts_with(name), "{actual}");
+    }
+}
+
+#[test]
+fn precondition_uses_caller_coordinates() {
+    let mut p = Program::new();
+    let mut needs_two = function(Ty::Int, Expr::param("t"));
+    needs_two.name = "needs_two".into();
+    needs_two.params = vec![ParamDecl::new("t")];
+    needs_two.param_constraints = vec![ParamConstraint::ge("t", 1), ParamConstraint::ge("t", 2)];
+    needs_two.span = Span::new(1, 30);
+    let declaration = Span::new(12, 18);
+    needs_two.param_constraints[1].span = declaration;
+    p.add_function(needs_two);
+    let mut caller = function(Ty::Int, Expr::int(0));
+    caller.params = vec![ParamDecl::new("n")];
+    p.add_function(caller);
+    for offset in [0, 1] {
+        let min = 1 - offset;
+        let requirement = format!("n >= {}", min + 1);
+        p.functions[1].param_constraints = vec![ParamConstraint::ge("n", min)];
+        p.functions[1].body = Expr::new(ExprKind::Call {
+            func: "needs_two".into(),
+            param_args: vec![ParamAff::new(vec![("n".into(), 1)], offset)],
+            args: vec![],
+        });
+        let err = &check(&p).unwrap_err()[0];
+        assert_eq!(
+            err.kind,
+            TypeErrorKind::PreconditionFailed {
+                target: "needs_two".into(),
+                requirement: requirement.clone(),
+                active_context: format!("{{ n : Int | n >= {min} }}"),
+                counterexample: vec![("n".into(), min.to_string())]
+            }
+        );
+        assert_eq!(err.secondary[0].span, declaration);
+        assert!(err.helps[0].contains(&format!("if {requirement}")));
+    }
+}
+
+#[test]
+fn closed_sum_labels_inner_failure_and_outer_sum() {
+    let inner = Span::new(20, 25);
+    let outer = Span::new(1, 30);
+    let mut square = Expr::binary(BinaryOp::Mul, theta(0), theta(0));
+    square.span = inner;
+    let mut lookup = read("A", &[0, 0]);
+    lookup.span = inner;
+    for (ty, body) in [
+        (Ty::Complex, Expr::unary(UnaryOp::ExpI, square)),
+        (Ty::Int, Expr::binary(BinaryOp::Add, Expr::int(1), lookup)),
+    ] {
+        let mut p = weight_program(ty, body);
+        p.functions[0].body.span = outer;
+        let err = &check(&p).unwrap_err()[0];
+        assert!(
+            matches!(err.kind, TypeErrorKind::NotAnalyticIntegrand { .. }),
+            "{err:?}"
+        );
+        assert_eq!(err.span, inner);
+        assert_eq!(err.secondary[0].span, outer);
+        assert!(err.helps[0].contains("runtime `sum`"));
+    }
 }

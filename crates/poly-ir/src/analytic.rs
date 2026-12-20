@@ -1,6 +1,6 @@
 //! Canonical polynomial and affine-phase weights for closed sums.
 use crate::{BinaryOp as B, DomExpr, Expr, ExprKind as E, LatticeId, Program, Ty, UnaryOp as U};
-use crate::{LatticeInvariantOp, PolyExpr, SpaceId};
+use crate::{LatticeInvariantOp, PolyExpr, SpaceId, Span};
 use poly_geom::Complex;
 use std::collections::HashMap;
 
@@ -231,7 +231,63 @@ fn poly_space(program: &Program, poly: &PolyExpr) -> SpaceId {
     }
 }
 
-type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnalyticError {
+    pub span: Span,
+    pub reason: String,
+}
+impl AnalyticError {
+    pub fn new(span: Span, reason: impl Into<String>) -> Self {
+        Self {
+            span,
+            reason: reason.into(),
+        }
+    }
+    #[must_use]
+    pub fn with_fallback_span(mut self, span: Span) -> Self {
+        if self.span == Span::default() {
+            self.span = span;
+        }
+        self
+    }
+}
+impl std::fmt::Display for AnalyticError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+impl std::error::Error for AnalyticError {}
+impl From<String> for AnalyticError {
+    fn from(reason: String) -> Self {
+        Self::new(Span::default(), reason)
+    }
+}
+impl From<&str> for AnalyticError {
+    fn from(reason: &str) -> Self {
+        Self::new(Span::default(), reason)
+    }
+}
+type Result<T> = std::result::Result<T, AnalyticError>;
+
+// Spans must not distinguish otherwise equal phases during term merging.
+fn phase_expr(x: &Expr) -> Expr {
+    fn clear(e: &mut Expr) {
+        e.span = Span::default();
+        match &mut e.kind {
+            E::Unary(_, x) => clear(x),
+            E::Binary(_, a, b) => {
+                clear(a);
+                clear(b);
+            }
+            E::VecLit { elements, .. } => elements.iter_mut().for_each(clear),
+            _ => {}
+        }
+    }
+    let mut phase = x.clone();
+    clear(&mut phase);
+    phase
+}
+
 type Terms = Vec<OscillatoryTerm>;
 struct Normalizer<'a> {
     program: &'a Program,
@@ -255,7 +311,10 @@ pub fn normalize_oscillatory(
     var_types: &HashMap<String, Ty>,
 ) -> Result<OscillatoryPlan> {
     if !matches!(ret_ty, Ty::Float | Ty::Complex) {
-        return Err("expected Float or Complex closed_sum".into());
+        return Err(AnalyticError::new(
+            body.span,
+            "expected Float or Complex closed_sum",
+        ));
     }
     let mut n = Normalizer {
         program,
@@ -372,7 +431,7 @@ impl Normalizer<'_> {
                 } else if let Some(Ty::Index(dom)) = vars.get(v) {
                     domain_lattice(self.program, dom)
                 } else {
-                    return Err(format!("unknown index {v}"));
+                    return Err(format!("unknown index {v}").into());
                 };
                 let l = self.program.lattice(id);
                 Ty::VecR {
@@ -578,12 +637,15 @@ impl Normalizer<'_> {
     }
 
     fn hoist(&mut self, e: &mut Expr) -> Result<()> {
+        self.hoist_inner(e)
+            .map_err(|err| err.with_fallback_span(e.span))
+    }
+    fn hoist_inner(&mut self, e: &mut Expr) -> Result<()> {
         if !contains_free_var(e, self.var) {
             if matches!(
                 e.kind,
                 E::IntLit(_) | E::FloatLit(_) | E::ComplexLit(_) | E::ParamRef(_) | E::Var(_)
             ) {
-                e.span = crate::Span::default();
                 return Ok(());
             }
             let ty = self.ty(e, &self.vars)?;
@@ -596,11 +658,11 @@ impl Normalizer<'_> {
             };
             self.vars.insert(name.clone(), ty.clone());
             let original = std::mem::replace(e, Expr::var(&name));
+            e.span = original.span;
             self.hoisted.push((name, original, ty));
             return Ok(());
         }
-        // Source positions do not distinguish otherwise equal phases.
-        e.span = crate::Span::default();
+
         match &mut e.kind {
             E::Unary(_, x) => self.hoist(x)?,
             E::Binary(_, a, b) => {
@@ -614,8 +676,9 @@ impl Normalizer<'_> {
             }
             E::LatticeCoord { .. } | E::IndexToVecR(_) => {}
             other => {
-                return Err(format!(
-                    "unsupported expression depending on summation variable: {other:?}"
+                return Err(AnalyticError::new(
+                    e.span,
+                    format!("unsupported expression depending on summation variable: {other:?}"),
                 ));
             }
         }
@@ -648,7 +711,7 @@ fn product(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     if degree > MAX_OSCILLATORY_DEGREE {
         return Err(format!(
             "polynomial degree {degree} in oscillatory closed_sum exceeds maximum ({MAX_OSCILLATORY_DEGREE})"
-        ));
+        ).into());
     }
     Ok(powers)
 }
@@ -700,6 +763,10 @@ impl Normalizer<'_> {
         }
     }
     fn scalar(&self, e: &Expr) -> Result<Terms> {
+        self.scalar_inner(e)
+            .map_err(|err| err.with_fallback_span(e.span))
+    }
+    fn scalar_inner(&self, e: &Expr) -> Result<Terms> {
         match &e.kind {
             E::LatticeCoord { axis, .. } => Ok(vec![OscillatoryTerm {
                 coeff: complex(1., 0.),
@@ -710,7 +777,10 @@ impl Normalizer<'_> {
             E::Binary(B::Dot, a, b) => self.dot(a, b),
             E::Binary(op @ (B::Add | B::Sub | B::Mul | B::Div), a, b) => {
                 if *op == B::Div && contains_free_var(b, self.var) {
-                    return Err("division by expression depending on summation variable".into());
+                    return Err(AnalyticError::new(
+                        b.span,
+                        "division by expression depending on summation variable",
+                    ));
                 }
                 let mut left = self.scalar(a)?;
                 let right = self.scalar(b)?;
@@ -745,17 +815,17 @@ impl Normalizer<'_> {
                 Ok(left)
             }
             E::Var(_) | E::IntLit(_) | E::FloatLit(_) | E::ComplexLit(_) | E::ParamRef(_) => {
-                let c = match self.ty(e, &self.vars)? {
-                    Ty::Int => {
-                        Expr::unary(U::FloatToComplex, Expr::unary(U::IntToFloat, e.clone()))
-                    }
-                    Ty::Float => Expr::unary(U::FloatToComplex, e.clone()),
-                    Ty::Complex => e.clone(),
+                let ty = self.ty(e, &self.vars)?;
+                let value = Expr::new(e.kind.clone());
+                let c = match ty {
+                    Ty::Int => Expr::unary(U::FloatToComplex, Expr::unary(U::IntToFloat, value)),
+                    Ty::Float => Expr::unary(U::FloatToComplex, value),
+                    Ty::Complex => value,
                     _ => return Err("expected numeric coefficient".into()),
                 };
                 Ok(vec![self.term(c, None)])
             }
-            _ => Err(format!("unsupported polynomial operand {:?}", e.kind)),
+            _ => Err(format!("unsupported polynomial operand {:?}", e.kind).into()),
         }
     }
     fn unary(&self, op: U, x: &Expr) -> Result<Terms> {
@@ -786,7 +856,8 @@ impl Normalizer<'_> {
                 return Ok(out);
             }
             U::ExpI | U::Cos | U::Sin => {
-                affine(&ts)?;
+                affine(&ts).map_err(|err| err.with_fallback_span(x.span))?;
+                let x = phase_expr(x);
                 let (a, b) = match op {
                     U::ExpI => return Ok(vec![self.term(complex(1., 0.), Some(x.clone()))]),
                     U::Cos => (complex(0.5, 0.), complex(0.5, 0.)),
@@ -794,14 +865,14 @@ impl Normalizer<'_> {
                 };
                 return Ok(vec![
                     self.term(a, Some(x.clone())),
-                    self.term(b, Some(neg(x.clone()))),
+                    self.term(b, Some(neg(x))),
                 ]);
             }
             U::Exp => {
                 if self.ty(x, &self.vars)? != Ty::Complex {
                     return Err("real exponential in summation variable is unbounded; use exp(i * phase), cos(phase), or sin(phase)".into());
                 }
-                affine(&ts)?;
+                affine(&ts).map_err(|err| err.with_fallback_span(x.span))?;
                 let mut coeff = complex(1., 0.);
                 let mut phase = None;
                 for t in ts {
@@ -830,9 +901,7 @@ impl Normalizer<'_> {
                 return Ok(vec![self.term(coeff, phase)]);
             }
             _ => {
-                return Err(format!(
-                    "unsupported {op:?} depending on summation variable"
-                ));
+                return Err(format!("unsupported {op:?} depending on summation variable").into());
             }
         }
         Ok(ts)
@@ -899,11 +968,15 @@ fn real_terms(ts: Terms) -> Result<Vec<(Expr, Vec<usize>)>> {
 }
 impl Normalizer<'_> {
     fn vector(&self, e: &Expr) -> Result<Vec<VectorTerm>> {
+        self.vector_inner(e)
+            .map_err(|err| err.with_fallback_span(e.span))
+    }
+    fn vector_inner(&self, e: &Expr) -> Result<Vec<VectorTerm>> {
         match &e.kind {
             E::Var(_) => Ok(vec![VectorTerm {
                 scale: Expr::float(1.),
                 powers: vec![0; self.dim],
-                vector: e.clone(),
+                vector: Expr::new(e.kind.clone()),
             }]),
             E::IndexToVecR(_) => {
                 let l = self.program.lattice(self.lattice);
@@ -1015,6 +1088,40 @@ impl Normalizer<'_> {
 mod tests {
     use super::*;
     use poly_geom::{AmbientSpace, Lattice};
+
+    #[test]
+    fn phase_and_divisor_errors_use_argument_spans() {
+        let mut program = Program::new();
+        let space = program.add_space("R", AmbientSpace::euclidean(1));
+        let lattice =
+            program.add_lattice("Z", space, Lattice::standard(AmbientSpace::euclidean(1)));
+        let k = Expr::new(E::LatticeCoord {
+            var: "k".into(),
+            axis: 0,
+        });
+        let square = Expr::binary(B::Mul, k.clone(), k.clone());
+        let mut phase = Expr::binary(
+            B::Mul,
+            complex(0., 1.),
+            Expr::unary(U::FloatToComplex, Expr::unary(U::IntToFloat, square)),
+        );
+        phase.span = Span::new(5, 21);
+        let mut divisor = Expr::unary(U::IntToFloat, k);
+        divisor.span = Span::new(6, 14);
+        for (span, ty, mut body) in [
+            (phase.span, Ty::Complex, Expr::unary(U::Exp, phase)),
+            (
+                divisor.span,
+                Ty::Float,
+                Expr::binary(B::Div, Expr::float(1.), divisor),
+            ),
+        ] {
+            body.span = Span::new(1, 24);
+            let err = normalize_oscillatory(&program, "k", lattice, &body, ty, &HashMap::new())
+                .unwrap_err();
+            assert_eq!(err.span, span);
+        }
+    }
 
     #[test]
     fn hoists_field_inner_product_and_lattice_invariant_with_their_scalar_types() {

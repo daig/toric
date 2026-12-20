@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analytic;
+mod format;
 
 use std::fmt;
 
@@ -1400,9 +1401,20 @@ pub struct FuncDef {
     pub span: Span,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExplainTarget {
+    Space(SpaceId),
+    Lattice(LatticeId),
+    Coset(CosetId),
+    Poly(PolyId),
+    Dom(DomId),
+    Func(String),
+}
+
 /// Self-contained `poly-ir` program/module.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Program {
+    pub explain_targets: Vec<ExplainTarget>,
     pub spaces: Vec<SpaceDef>,
     pub lattices: Vec<LatticeDef>,
     pub cosets: Vec<CosetDef>,
@@ -1414,6 +1426,9 @@ pub struct Program {
 }
 
 impl Program {
+    pub fn add_explain(&mut self, target: ExplainTarget) {
+        self.explain_targets.push(target);
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -1566,6 +1581,64 @@ mod tests {
     use super::*;
     use ExprKind as E;
 
+    #[test]
+    fn source_names_and_generated_geometry() {
+        let mut program = Program::new();
+        let space = program.add_space("__space_1", AmbientSpace::euclidean(2));
+        let z = Lattice::standard(AmbientSpace::euclidean(2));
+        let lattice = program.add_lattice("__lattice_1", space, z.clone());
+        let coarse = program.add_lattice("", space, z.scale(&Rat::from(2)).unwrap());
+        assert_eq!(program.format_space(space), "R^2");
+        assert_eq!(program.format_lattice(lattice), "Z^2");
+        assert_eq!(program.format_lattice(coarse), "2 * Z^2");
+        let id = program.add_poly(
+            "__facet_Tri_42",
+            space,
+            vec![ParamDecl::new("t")],
+            PolyExpr::Empty(space),
+        );
+        let poly = PolyExpr::Ref {
+            id,
+            param_args: vec![ParamAff::new(vec![("t".into(), 2)], 1)],
+        };
+        assert_eq!(program.format_poly(&poly), "Tri[2*t + 1]");
+        let dom = DomExpr::PolyAtLattice {
+            poly: PolyExpr::Union(Box::new(poly), Box::new(PolyExpr::Voronoi(lattice))),
+            lattice,
+        };
+        assert_eq!(
+            program.format_dom(&dom),
+            "(Tri[2*t + 1] | voronoi(Z^2)) @ Z^2"
+        );
+        assert_eq!(
+            program.format_ty(&Ty::Table {
+                dom,
+                elem: Box::new(Ty::Int),
+                layout: LayoutHint::Packed
+            }),
+            "#[layout(packed)] (Tri[2*t + 1] | voronoi(Z^2)) @ Z^2 => Int"
+        );
+        program.add_explain(ExplainTarget::Poly(id));
+        assert_eq!(program.explain_targets, [ExplainTarget::Poly(id)]);
+    }
+    #[test]
+    fn signed_parameter_bounds() {
+        let p = Program::new();
+        assert_eq!(
+            p.format_param_constraint(&ParamConstraint::ge("t", 2)),
+            "t >= 2"
+        );
+        let c = ParamConstraint {
+            lhs: ParamAff::new(vec![("t".into(), -1)], 3),
+            rel: ConstraintRel::Ge,
+            span: Span::default(),
+        };
+        assert_eq!(p.format_param_constraint(&c), "t <= 3");
+        assert_eq!(
+            p.format_param_aff(&ParamAff::new(vec![("N".into(), 1)], -1)),
+            "N - 1"
+        );
+    }
     const TARGET: PolyId = PolyId(3);
 
     fn placeholder() -> PolyExpr {
