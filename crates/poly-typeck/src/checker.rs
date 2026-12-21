@@ -4,8 +4,8 @@ use isl::{Context, Map, ScheduleConstraints, Set, SetDim, UnionMap, UnionSet};
 use poly_geom::{CoverageError, Dom, Rat, RatMat, RatVec};
 use poly_ir::analytic::{OscillatoryPlan, domain_lattice, normalize_oscillatory};
 use poly_ir::{
-    BinaryOp, CosetId, DomExpr, Expr, ExprKind, GeoPredicate, IndexExpr, LayoutHint, PolyExpr,
-    Program, ScheduleHint, SpaceId, Span, Ty, UnaryOp,
+    AssertKind, BinaryOp, CosetId, DomExpr, Expr, ExprKind, GeoPredicate, IndexExpr, LayoutHint,
+    PolyExpr, Program, ScheduleHint, SpaceId, Span, Ty, UnaryOp,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -65,6 +65,15 @@ fn validate_names(p: &Program) -> Vec<TypeError> {
         "function",
         p.functions.iter().map(|d| (&d.name, d.span)),
     );
+    let mut tests = std::collections::HashSet::new();
+    for test in &p.tests {
+        if !tests.insert(&test.name) {
+            errors.push(TypeError::new(
+                test.span,
+                K::InvalidOperation(format!("duplicate test `{}`", test.name)),
+            ));
+        }
+    }
     for params in p
         .polys
         .iter()
@@ -202,28 +211,27 @@ pub(crate) fn check(
                 Resolver::new(ctx, p, &names, &params, &primitives),
                 &mut out,
             );
-            for arg in &f.args {
-                c.validate_type(&arg.ty)?;
-                c.vars.insert(arg.name.clone(), arg.ty.clone());
-                if let Some(dom) = c.index_domain(&arg.ty)? {
-                    c.index_bindings.insert(arg.name.clone(), c.indices.len());
-                    c.indices.push((arg.name.clone(), dom));
-                }
-            }
-            for pred in &f.geo_obligations {
-                c.predicate(pred)?;
-            }
-            c.validate_type(&f.ret_ty)?;
-            let body = c.expr(&mut f.body)?;
-            c.coerce(&mut f.body, &body, &f.ret_ty)?;
-            c.out.func_types.push((f.name.clone(), f.ret_ty.clone()));
-            Ok(())
+            c.check_function(f)
         })();
         if let Err(mut e) = result {
             if e.span == Span::default() {
                 e.span = f.span;
             }
             errors.push(e);
+        }
+    }
+    for test in &mut elaborated.tests {
+        let result: Result<()> = (|| {
+            let params = build_param_context(ctx, &[], &[])?;
+            let mut c = Checker::new(Resolver::new(ctx, p, &[], &params, &primitives), &mut out);
+            let body = c.expr(&mut test.body)?;
+            c.coerce(&mut test.body, &body, &Ty::Tuple(Vec::new()))
+        })();
+        if let Err(mut error) = result {
+            if error.span == Span::default() {
+                error.span = test.span;
+            }
+            errors.push(error);
         }
     }
     if errors.is_empty() {
@@ -1388,6 +1396,71 @@ impl Checker<'_, '_> {
             _ => unreachable!(),
         })
     }
+    fn check_function(&mut self, f: &mut poly_ir::FuncDef) -> Result<()> {
+        for arg in &f.args {
+            self.validate_type(&arg.ty)?;
+            self.vars.insert(arg.name.clone(), arg.ty.clone());
+            if let Some(dom) = self.index_domain(&arg.ty)? {
+                self.index_bindings
+                    .insert(arg.name.clone(), self.indices.len());
+                self.indices.push((arg.name.clone(), dom));
+            }
+        }
+        for pred in &f.geo_obligations {
+            self.predicate(pred)?;
+        }
+        if f.name.starts_with("__poly_eval_entry") {
+            f.ret_ty = self.expr(&mut f.body)?;
+            self.validate_type(&f.ret_ty)?;
+        } else {
+            self.validate_type(&f.ret_ty)?;
+            let body = self.expr(&mut f.body)?;
+            self.coerce(&mut f.body, &body, &f.ret_ty)?;
+        }
+        self.out.func_types.push((f.name.clone(), f.ret_ty.clone()));
+        Ok(())
+    }
+
+    fn assertion(&mut self, assertion: &mut AssertKind) -> Result<Ty> {
+        match assertion {
+            AssertKind::Bool(cond) => {
+                let ty = self.expr(cond)?;
+                self.equal(&Ty::Bool, &ty)?;
+            }
+            AssertKind::Eq(lhs, rhs) => {
+                let left = self.expr(lhs)?;
+                let right = self.expr(rhs)?;
+                if numeric(&left) && numeric(&right) {
+                    let target = numeric_target(&left, &right);
+                    promote(lhs, &left, &target);
+                    promote(rhs, &right, &target);
+                } else {
+                    self.equal(&left, &right)?;
+                }
+            }
+            AssertKind::Near { lhs, rhs, tol } => {
+                let left = self.vector_operand(lhs)?;
+                let right = self.vector_operand(rhs)?;
+                if numeric(&left) && numeric(&right) {
+                    let target = numeric_target(&numeric_target(&left, &right), &Ty::Float);
+                    promote(lhs, &left, &target);
+                    promote(rhs, &right, &target);
+                } else if matches!(left, Ty::VecR { .. }) {
+                    self.equal(&left, &right)?;
+                } else {
+                    return Err(invalid(format!(
+                        "assert_near! expects numeric, Complex, or vector operands, got {} and {}",
+                        self.r.program.format_ty(&left),
+                        self.r.program.format_ty(&right)
+                    )));
+                }
+                let tolerance = self.expr(tol)?;
+                self.coerce(tol, &tolerance, &Ty::Float)?;
+            }
+        }
+        Ok(Ty::Tuple(Vec::new()))
+    }
+
     fn infer_control(&mut self, e: &mut Expr) -> Result<Ty> {
         Ok(match &mut e.kind {
             ExprKind::LetParam { name, value, body } => {
@@ -1464,7 +1537,7 @@ impl Checker<'_, '_> {
                 }
                 Ty::Float
             }
-            ExprKind::Assert(_) => Ty::Tuple(Vec::new()),
+            ExprKind::Assert(assertion) => self.assertion(assertion)?,
             _ => unreachable!(),
         })
     }
