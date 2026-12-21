@@ -2,12 +2,13 @@
 
 use poly_eval::{TableValue, Value};
 use poly_geom::Complex;
-use poly_ir::Ty;
+use poly_ir::{Program, Ty};
 use poly_typeck::TypeckOptions;
 use std::{fs, path::PathBuf};
 
 const HELP: &str = "Usage:
   poly check <file.poly> [--max-ops <u64>]
+  poly inspect <file.poly> [--item <name>] [--max-ops <u64>]
   poly run <file.poly> --fn <name> [--params p0,p1,...] [--arg <val>]... [--max-ops <u64>]
   poly build <file.poly> [-o <out.rs>] [--no-prelude] [--max-ops <u64>]
   poly help | --help
@@ -18,6 +19,7 @@ Pass negative values directly after --arg.";
 #[derive(Default)]
 struct Options {
     file: PathBuf,
+    item: Option<String>,
     function: Option<String>,
     params: Option<String>,
     args: Vec<String>,
@@ -38,6 +40,9 @@ fn parse_options(command: &str, mut args: impl Iterator<Item = String>) -> Resul
             "--max-ops" if !max_ops_seen => {
                 options.typeck.max_operations = parse(&next()?, "operation limit")?;
                 max_ops_seen = true;
+            }
+            "--item" if command == "inspect" && options.item.is_none() => {
+                options.item = Some(next()?);
             }
             "--fn" if command == "run" && options.function.is_none() => {
                 options.function = Some(next()?);
@@ -101,7 +106,7 @@ fn complex(text: &str) -> Result<Complex, String> {
     Ok(Complex::new(re, im))
 }
 
-fn argument(text: &str, ty: &Ty) -> Result<Value, String> {
+fn argument(program: &Program, text: &str, ty: &Ty) -> Result<Value, String> {
     Ok(match ty {
         Ty::Int => Value::Int(parse(text, "integer")?),
         Ty::Float => Value::Float(parse(text, "float")?),
@@ -125,16 +130,21 @@ fn argument(text: &str, ty: &Ty) -> Result<Value, String> {
                 coords,
             }
         }
-        _ => return Err(format!("CLI arguments of type {ty} are unsupported")),
+        _ => {
+            return Err(format!(
+                "CLI arguments of type {} are unsupported",
+                program.format_ty(ty)
+            ));
+        }
     })
 }
 
-fn format_table(table: &TableValue) -> String {
+fn format_table(program: &Program, table: &TableValue) -> String {
     let mut entries: Vec<_> = table
         .entries
         .iter()
         .take(8)
-        .map(|(coords, value)| format!("{coords:?}: {}", format_value(value)))
+        .map(|(coords, value)| format!("{coords:?}: {}", format_value(program, value)))
         .collect();
     if table.len() > 8 {
         entries.push(format!("… {} more", table.len() - 8));
@@ -146,7 +156,7 @@ fn format_table(table: &TableValue) -> String {
     )
 }
 
-fn format_value(value: &Value) -> String {
+fn format_value(program: &Program, value: &Value) -> String {
     match value {
         Value::Int(v) => v.to_string(),
         Value::Float(v) => v.to_string(),
@@ -154,9 +164,15 @@ fn format_value(value: &Value) -> String {
         Value::Bool(v) => v.to_string(),
         Value::VecR { coords, .. } => format!("{coords:?}"),
         Value::Index { lattice_coords, .. } => format!("{lattice_coords:?}"),
-        Value::Coset { coords, .. } => format!("Coset({coords:?})"),
+        Value::Coset { coset, coords } => {
+            format!("{}({coords:?})", program.format_coset(*coset))
+        }
         Value::CosetTable { entries, .. } => {
-            let mut preview = entries.iter().take(8).map(format_value).collect::<Vec<_>>();
+            let mut preview = entries
+                .iter()
+                .take(8)
+                .map(|v| format_value(program, v))
+                .collect::<Vec<_>>();
             if entries.len() > 8 {
                 preview.push(format!("… {} more", entries.len() - 8));
             }
@@ -166,17 +182,17 @@ fn format_value(value: &Value) -> String {
                 preview.join(", ")
             )
         }
-        Value::Table(table) => format_table(table),
+        Value::Table(table) => format_table(program, table),
         Value::Bandlimited(field) => format!(
-            "Bandlimited (lattice {}) {}",
-            field.lattice.0,
-            format_table(&field.samples)
+            "Bandlimited ({}) {}",
+            program.format_lattice(field.lattice),
+            format_table(program, &field.samples)
         ),
         Value::Tuple(values) => format!(
             "({})",
             values
                 .iter()
-                .map(format_value)
+                .map(|v| format_value(program, v))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -194,7 +210,7 @@ where
     if matches!(command.as_str(), "--help" | "-h" | "help") {
         return Ok(HELP.into());
     }
-    if !matches!(command.as_str(), "check" | "run" | "build") {
+    if !matches!(command.as_str(), "check" | "inspect" | "run" | "build") {
         return Err(format!("unknown command {command}\n{HELP}"));
     }
     let options = parse_options(&command, args)?;
@@ -235,20 +251,56 @@ where
         return Ok(rust);
     }
     let checked = poly_typeck::check_program(&ctx, &program, options.typeck).map_err(render)?;
-    if command == "check" {
-        return Ok(format!(
-            "Verified {} spaces, {} lattices, {} polytopes, {} domains, {} static_assert!s, {} functions, {} causal recurrence schedules, {} closed_sums, {} Fourier kernels.",
-            program.spaces.len(),
-            program.lattices.len(),
-            program.polys.len(),
-            program.doms.len(),
-            program.total_static_asserts(),
-            checked.func_types.len(),
-            checked.rec_schedules.len(),
-            checked.closed_sums.len(),
-            checked.fourier_kernels,
-        ));
+    match command.as_str() {
+        "inspect" => poly_codegen::inspect_program(
+            &ctx,
+            &program,
+            &checked,
+            options.item.as_deref(),
+            options.typeck,
+        )
+        .map(|s| s.trim_end().to_owned())
+        .map_err(|e| e.to_string()),
+        "check" => check_summary(&ctx, &program, &checked, options.typeck),
+        _ => run_entry(&ctx, &checked, &options),
     }
+}
+
+fn check_summary(
+    ctx: &isl::Context,
+    program: &Program,
+    checked: &poly_typeck::CheckedProgram,
+    options: TypeckOptions,
+) -> Result<String, String> {
+    let mut summary = format!(
+        "Verified {} spaces, {} lattices, {} polytopes, {} domains, {} static_assert!s, {} functions, {} causal recurrence schedules, {} closed_sums, {} Fourier kernels.",
+        program.spaces.len(),
+        program.lattices.len(),
+        program.polys.len(),
+        program.doms.len(),
+        program.total_static_asserts(),
+        checked.func_types.len(),
+        checked.rec_schedules.len(),
+        checked.closed_sums.len(),
+        checked.fourier_kernels,
+    );
+    if !program.explain_targets.is_empty() {
+        let explained =
+            poly_codegen::inspect_targets(ctx, program, checked, &program.explain_targets, options)
+                .map_err(|e| e.to_string())?;
+        if !explained.trim().is_empty() {
+            summary.push_str("\n\n");
+            summary.push_str(explained.trim_end());
+        }
+    }
+    Ok(summary)
+}
+
+fn run_entry(
+    ctx: &isl::Context,
+    checked: &poly_typeck::CheckedProgram,
+    options: &Options,
+) -> Result<String, String> {
     let name = options.function.as_deref().ok_or("missing function name")?;
     let function = checked
         .elaborated
@@ -267,17 +319,18 @@ where
         .iter()
         .zip(&function.args)
         .map(|(text, decl)| {
-            argument(text, &decl.ty).map_err(|e| format!("argument {}: {e}", decl.name))
+            argument(&checked.elaborated, text, &decl.ty)
+                .map_err(|e| format!("argument {}: {e}", decl.name))
         })
         .collect::<Result<Vec<_>, _>>()?;
     poly_eval::eval_function_with_max_ops(
-        &ctx,
+        ctx,
         &checked.elaborated,
         name,
         &params,
         &values,
         options.typeck.max_operations,
     )
-    .map(|value| format_value(&value))
+    .map(|value| format_value(&checked.elaborated, &value))
     .map_err(|e| e.to_string())
 }

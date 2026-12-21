@@ -287,18 +287,22 @@ impl NncPoly {
         if vertices.is_empty() {
             return Ok(Self::empty(ctx, space));
         }
+        let flat = RatVec::new(
+            vertices
+                .iter()
+                .flat_map(|v| v.as_slice().iter().cloned())
+                .collect(),
+        );
+        let (scaled, lcm) = flat.clear_denominators();
         let coords = ctx.set_space(0, dim);
         let mut points = empty_set(coords.clone());
-        for v in vertices {
+        for (idx, _) in vertices.iter().enumerate() {
             let mut point = BasicSet::universe(coords.clone()).set_rational(true);
             for i in 0..dim {
+                let val = Rat::from(-scaled[idx * dim + i].clone()).to_isl_val(ctx)?;
                 let eq = Constraint::equality_zero(coords.clone())
-                    .set_constant(Rat::from(-v[i].num()).to_isl_val(ctx)?)
-                    .set_coefficient(
-                        LocalSpaceDim::Set,
-                        i,
-                        Rat::from(v[i].den().clone()).to_isl_val(ctx)?,
-                    );
+                    .set_constant(val)
+                    .set_coefficient(LocalSpaceDim::Set, i, ctx.val(1));
                 point = point.add_constraint(eq);
             }
             points = points.union(Set::from_basic_set(point))?;
@@ -308,11 +312,16 @@ impl NncPoly {
             .set_rational(true)
             .insert_set_dims(dim, 1);
         let bounds = slack_bounds(hull.set_space());
-        Ok(Self {
+        let mut poly = Self {
             space,
             param_names: Vec::new(),
             set: Set::from_basic_set(hull.intersect(bounds)?),
-        })
+        };
+        let inv = Rat::new(1, lcm);
+        if !inv.is_one() {
+            poly = poly.scale(&inv)?;
+        }
+        Ok(poly)
     }
 
     fn box_impl(
@@ -1143,6 +1152,18 @@ mod tests {
                     .unwrap();
             assert_eq!(poly.coord_volume().unwrap(), expected);
         }
+        let half_tri = NncPoly::from_vertices(
+            &ctx,
+            AmbientSpace::euclidean(2),
+            &[
+                RatVec::zeros(2),
+                RatVec::new(vec![Rat::new(1, 2), Rat::zero()]),
+                RatVec::new(vec![Rat::zero(), Rat::new(1, 2)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(half_tri.coord_volume().unwrap(), Rat::new(1, 8));
+        assert_eq!(half_tri.oriented_facets().unwrap().len(), 3);
         let mut vertices = Vec::new();
         for zero in 0..3 {
             for a in [-1, 1] {

@@ -582,3 +582,65 @@ fn v1_1_stabilization_rejections() {
     fs::write(&dup_fn, "fn f() -> Int { 1 }\nfn f() -> Float { 2.0 }").unwrap();
     assert!(!cli("check", &dup_fn, &[]).status.success());
 }
+
+#[test]
+fn inspect_and_explain_cli() {
+    let ehrhart = success(cli("inspect", &example(2), &["--item", "Tri"]));
+    assert!(
+        ehrhart.contains("t % 2 == 0 => (8 + 6*t + t^2) / 8"),
+        "{ehrhart}"
+    );
+    assert!(
+        ehrhart.contains("t % 2 == 1 => (3 + 4*t + t^2) / 8"),
+        "{ehrhart}"
+    );
+
+    let moment = success(cli("inspect", &example(6), &["--item", "triangle_moment"]));
+    assert!(moment.contains("(2*t + 3*t^2 + t^3) / 3"), "{moment}");
+
+    let layouts = success(cli("inspect", &example(3), &[]));
+    assert!(layouts.contains("PackedEhrhart, 1 buffer"), "{layouts}");
+    assert!(layouts.contains("100% dense"), "{layouts}");
+    assert!(layouts.contains("schedule:"), "{layouts}");
+    assert!(layouts.contains("tile(4, 4)"), "{layouts}");
+
+    let named_field = run(1, &["--fn", "make"]);
+    assert!(named_field.contains("Bandlimited (Dual)"), "{named_field}");
+
+    let scratch = Scratch::new();
+    let explained = scratch.0.join("explained.poly");
+    fs::write(
+        &explained,
+        "poly BaseTri = conv([0,0],[1/2,0],[0,1/2]);\n#[explain] dom Tri[t: Int | t >= 1] = (t * BaseTri) @ Z^2;\n#[explain] fn s(xi: R^2) -> Float { facet_sum (F, n) in BaseTri => hausdorff_vol(F) }\n",
+    )
+    .unwrap();
+    let report = success(cli("check", &explained, &[]));
+    assert!(report.contains("Verified"), "{report}");
+    assert!(report.contains("dom Tri[t | t >= 1]"), "{report}");
+    assert!(report.contains("t % 2 == 0"), "{report}");
+    near(
+        success(cli("run", &explained, &["--fn", "s", "--arg", "[0,0]"]))
+            .parse()
+            .unwrap(),
+        1.0 + 0.5_f64.sqrt(),
+    );
+
+    let diag_file = scratch.0.join("precond_multi.poly");
+    fs::write(
+        &diag_file,
+        "fn need_two[t: Int | t >= 2]() -> Int { t }\nfn caller[n: Int | n >= 1]() -> Int { need_two[n]() }\n",
+    )
+    .unwrap();
+    let failed = cli("check", &diag_file, &[]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(stderr.contains("counterexample: n = 1"), "{stderr}");
+    assert!(
+        stderr.contains("required by precondition on `need_two` here"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("= help: refine parameter context"),
+        "{stderr}"
+    );
+}

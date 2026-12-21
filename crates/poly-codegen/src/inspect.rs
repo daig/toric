@@ -638,34 +638,9 @@ fn function_reports<'a>(
 }
 
 fn face_counts(poly: &poly_geom::NncPoly, k: isize) -> CodegenResult<(usize, usize)> {
-    use poly_geom::Rat;
-    let mut points = std::collections::HashSet::new();
-    for basic in poly.closure_rational_set()?.basic_sets() {
-        basic.compute_vertices()?.foreach_vertex(|v| {
-            let expr = v.expr()?;
-            let point = (0..poly.dim())
-                .map(|i| {
-                    let a = expr.at(i);
-                    Rat::from_isl_val(&a.coefficients().unwrap().element(0)).unwrap()
-                        / Rat::from_isl_val(&a.denominator().unwrap()).unwrap()
-                })
-                .collect::<Vec<_>>();
-            points.insert(point);
-            Ok(())
-        })?;
-    }
-    let n = points.len();
+    let n = poly.vertices()?.len();
     if k < 1 {
         return Ok((n, 0));
     }
-    // oriented_facets rebuilds hulls from points. Clear denominators to
-    // avoid integer hull wrapping on fractional faces. Incidence is unchanged.
-    let (_, scale) = RatVec::new(points.into_iter().flatten().collect()).clear_denominators();
-    let factor = Rat::from_int(scale);
-    let facets = if factor.is_one() {
-        poly.oriented_facets()?
-    } else {
-        poly.scale(&factor)?.oriented_facets()?
-    };
-    Ok((n, facets.len()))
+    Ok((n, poly.oriented_facets()?.len()))
 }

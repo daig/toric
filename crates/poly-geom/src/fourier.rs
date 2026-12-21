@@ -305,16 +305,95 @@ fn disjoint_pieces(poly: &NncPoly) -> GeomResult<Vec<BasicSet>> {
     Ok(pieces)
 }
 
+fn equality_scale(basic: &BasicSet, d: usize) -> Option<Rat> {
+    let mut rows = Vec::new();
+    for c in basic.constraints() {
+        if !c.is_equality() {
+            continue;
+        }
+        let coeffs = c.coefficients();
+        let mut row = (0..d)
+            .map(|i| rational(&coeffs.element(i + 1)))
+            .collect::<Vec<_>>();
+        row.push(-rational(&coeffs.element(0)));
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        return Some(Rat::one());
+    }
+    let mut row_idx = 0;
+    let mut pivots = Vec::new();
+    for col in 0..d {
+        let Some(p) = (row_idx..rows.len()).find(|&r| !rows[r][col].is_zero()) else {
+            continue;
+        };
+        rows.swap(row_idx, p);
+        let inv = Rat::one() / rows[row_idx][col].clone();
+        for v in &mut rows[row_idx][col..=d] {
+            *v = &*v * &inv;
+        }
+        for r in 0..rows.len() {
+            if r != row_idx && !rows[r][col].is_zero() {
+                let factor = rows[r][col].clone();
+                for c in col..=d {
+                    let sub = &factor * &rows[row_idx][c];
+                    rows[r][c] = &rows[r][c] - &sub;
+                }
+            }
+        }
+        pivots.push((row_idx, col));
+        row_idx += 1;
+    }
+    if rows[row_idx..].iter().any(|r| !r[d].is_zero()) {
+        return None;
+    }
+    let mut x0 = vec![Rat::zero(); d];
+    for (r, c) in pivots {
+        x0[c] = rows[r][d].clone();
+    }
+    let (_, lcm) = RatVec::new(x0).clear_denominators();
+    Some(Rat::from(lcm))
+}
+
+fn scale_basic(basic: &BasicSet, d: usize, scale: &Rat) -> GeomResult<BasicSet> {
+    let space = basic.set_space();
+    let ctx = basic.ctx();
+    let mut out = BasicSet::universe(space.clone()).set_rational(true);
+    for c in basic.constraints() {
+        let coeffs = c.coefficients();
+        let c0 = (&rational(&coeffs.element(0)) * scale).to_isl_val(ctx)?;
+        let mut built = if c.is_equality() {
+            isl::Constraint::equality_zero(space.clone())
+        } else {
+            isl::Constraint::inequality_zero(space.clone())
+        }
+        .set_constant(c0);
+        for i in 0..d {
+            built = built.set_coefficient(isl::LocalSpaceDim::Set, i, coeffs.element(i + 1));
+        }
+        out = out.add_constraint(built);
+    }
+    Ok(out)
+}
+
 pub(crate) fn vertices(basic: &BasicSet, d: usize) -> GeomResult<Vec<RatVec>> {
+    let Some(scale) = equality_scale(basic, d) else {
+        return Ok(Vec::new());
+    };
+    let target = if scale.is_one() {
+        basic.clone()
+    } else {
+        scale_basic(basic, d, &scale)?
+    };
     let mut points = Vec::new();
-    basic.compute_vertices()?.foreach_vertex(|vertex| {
+    target.compute_vertices()?.foreach_vertex(|vertex| {
         let expr = vertex.expr()?;
         let point = RatVec::new(
             (0..d)
                 .map(|i| {
                     let aff = expr.at(i);
                     rational(&aff.coefficients().unwrap().element(0))
-                        / rational(&aff.denominator().unwrap())
+                        / (&rational(&aff.denominator().unwrap()) * &scale)
                 })
                 .collect(),
         );
@@ -594,6 +673,25 @@ fn intrinsic_pieces(poly: &NncPoly, k: isize) -> GeomResult<Vec<Incidence>> {
 }
 
 impl NncPoly {
+    /// Distinct rational vertices of the closure of a non-parametric bounded polyhedron.
+    pub fn vertices(&self) -> GeomResult<Vec<RatVec>> {
+        if self.n_params() != 0 {
+            return Err(GeomError::ParametricNotSupported("vertices"));
+        }
+        if !self.is_bounded()? {
+            return Err(GeomError::UnboundedPolytope);
+        }
+        let mut all = Vec::new();
+        for basic in self.closure_rational_set()?.basic_sets() {
+            for v in vertices(&basic, self.dim())? {
+                if !all.contains(&v) {
+                    all.push(v);
+                }
+            }
+        }
+        Ok(all)
+    }
+
     /// Exterior facets with outward metric unit normals tangent to each piece.
     pub fn oriented_facets(&self) -> GeomResult<Vec<(Self, Vec<f64>)>> {
         if self.n_params() != 0 {

@@ -102,3 +102,16 @@ Stress-testing `poly` across all 15 chapters of Sinai Robins' *Fourier Analysis 
 
 4. **Exact Stage-0 Fincke–Pohst Lattice Invariants (`poly-geom`, `poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
    - Implemented exact rational Gram-metric LLL reduction + Cholesky/Fincke–Pohst shortest-vector enumeration in `poly_geom::Lattice` (`shortest_vectors`, `shortest_norm_sq`, `lambda1`, `packing_radius`, `kissing_number`, `packing_density`), exposed as Stage-0 builtins and lattice methods (`min_norm_sq`, `lambda1`, `packing_radius`, `kissing_number`, `packing_density`) verified from 1D $\mathbb{Z}^1$ and 2D $A_2$ through 3D FCC/BCC, 4D $D_4$, 5D $D_5$, and all 240 minimal vectors + $\Delta(E_8) = \pi^4 / 384$ of 8D $E_8$, showcased in `examples/07_poisson_hilbert_e8.poly`.
+
+---
+
+## 7. v2.1 Pass A — "Glass-Box" Introspection (`poly inspect` & `#[explain]`), Source-Named Pretty-Printing, & Multi-Span Diagnostics (Completed)
+
+1. **`poly inspect` & `#[explain]` Glass-Box Introspection (`poly-ir`, `poly-codegen`, `poly-syntax`, `poly-cli`):**
+   - Added human-readable symbolic math rendering (`IntegerExpr::display_math` and `Predicate::display_math`, expanding small-period floor expressions into explicit modular chambers `t % m == r`) and `poly inspect <file.poly> [--item <name>]` + top-level `#[explain]` declaration attributes.
+   - Surfaces synthesized chamber-wise Ehrhart quasi-polynomials (`card`), closed-form symbolic `closed_sum` polynomials and unimodular oscillatory Brion cone plans, physical table layouts (`AffineBox`, `PackedEhrhart`, `CosetSplit`, `CustomAffine`) with symbolic buffer sizes, storage density %, and index formulas, causal recurrence schedules & tiling hints, compiled Fourier kernel summaries, and polytope/lattice/coset invariants (also scaling fractional-offset lower-dimensional equality flats before `BasicSet::compute_vertices` so `vertices()`, `oriented_facets()`, and `facet_sum` work on arbitrary rational-offset hyperplanes like $2x + 2y = 1$).
+
+2. **Source-Named Types, Multi-Span Context-Aware Diagnostics, & Multi-Error Parser Recovery (`poly-ir`, `poly-typeck`, `poly-syntax`, `poly-cli`):**
+   - Added `Program::format_{space,lattice,coset,poly,dom,ty,param_aff,param_constraint}` resolving internal arena IDs back to declared source names (`Hex2`, `Bandlimited<Band | (Band + [1]), Fine, Win>`, `Dual`).
+   - Upgraded `TypeError` and `poly-syntax` to a multi-span `Diagnostic` renderer (`^` primary span, `-` secondary spans, `= note:`, `= help:`): `PreconditionFailed` samples concrete failing parameter counterexamples from `active_context \ required`, displays the active Presburger proof context, points a secondary span at the declaration precondition, and suggests `if` guards; `PackingFailed` adds context-specific Nyquist and cross-band resampling guidance; `NotAnalyticIntegrand` pinpoints the offending inner subexpression span inside `closed_sum`.
+   - Added lexer, declaration, and block-statement synchronization in `poly-syntax` so `parse_program` recovers and reports multiple syntax errors per pass.
