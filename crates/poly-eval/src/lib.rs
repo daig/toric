@@ -700,6 +700,7 @@ impl<'a> Evaluator<'a> {
                 let value = self.eval(vec, params, env)?;
                 self.vector_coordinate(value, *axis)?
             }
+            Assert(_) => Value::Tuple(Vec::new()),
             Call {
                 func,
                 param_args,

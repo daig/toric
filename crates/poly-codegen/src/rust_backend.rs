@@ -1149,6 +1149,7 @@ impl Compiler<'_> {
                 };
                 (format!("({v})[{axis}]"), Ty::Float)
             }
+            Assert(_) => ("()".into(), Ty::Tuple(Vec::new())),
             Call {
                 func,
                 param_args,

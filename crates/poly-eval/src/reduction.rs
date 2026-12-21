@@ -477,6 +477,7 @@ impl Evaluator<'_> {
                     .map(|e| self.expr_ty(e, env))
                     .collect::<Option<_>>()?,
             ),
+            Assert(_) => Ty::Tuple(Vec::new()),
             TupleField(e, i) => {
                 let Ty::Tuple(items) = self.expr_ty(e, env)? else {
                     return None;

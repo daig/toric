@@ -1909,6 +1909,7 @@ impl Lower {
             | ExprKind::BandlimitedInner { .. }
             | ExprKind::BandlimitedEval { .. } => Some(Ty::Complex),
             ExprKind::BoolLit(_) => Some(Ty::Bool),
+            ExprKind::Assert(_) => Some(Ty::Tuple(Vec::new())),
             ExprKind::VecLit { space, elements } => Some(Ty::VecR {
                 space: *space,
                 dim: elements.len(),

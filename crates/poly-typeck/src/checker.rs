@@ -1178,7 +1178,8 @@ impl Checker<'_, '_> {
             | E::If { .. }
             | E::Tuple { .. }
             | E::TupleField { .. }
-            | E::VecCoord { .. } => self.infer_control(e),
+            | E::VecCoord { .. }
+            | E::Assert(_) => self.infer_control(e),
             E::Call { .. } => self.infer_call(e),
             E::TableFor { .. } | E::TableMatch { .. } | E::RecTable { .. } | E::Index { .. } => {
                 self.infer_table(e)
@@ -1463,6 +1464,7 @@ impl Checker<'_, '_> {
                 }
                 Ty::Float
             }
+            ExprKind::Assert(_) => Ty::Tuple(Vec::new()),
             _ => unreachable!(),
         })
     }

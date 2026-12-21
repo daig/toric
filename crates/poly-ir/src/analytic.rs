@@ -89,10 +89,13 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         E::Unary(_, x)
         | E::TupleField(x, _)
         | E::VecCoord { vec: x, .. }
+        | E::Assert(crate::AssertKind::Bool(x))
         | E::CosetToVecR(x)
         | E::BandlimitedResample { field: x, .. }
         | E::BandlimitedModulate { field: x, .. }
         | E::BandlimitedSamples(x) => free(x),
+        E::Assert(crate::AssertKind::Eq(a, b)) => free(a) || free(b),
+        E::Assert(crate::AssertKind::Near { lhs, rhs, tol }) => free(lhs) || free(rhs) || free(tol),
         E::FourierEval { poly, arg, .. } | E::HausdorffFourierEval { poly, arg, .. } => {
             poly_uses(poly, target) || free(arg)
         }
@@ -479,6 +482,7 @@ impl Normalizer<'_> {
                 .ret_ty
                 .clone(),
             E::Tuple(xs) => Ty::Tuple(xs.iter().map(ty).collect::<Result<_>>()?),
+            E::Assert(_) => Ty::Tuple(Vec::new()),
             E::TupleField(x, i) => {
                 let Ty::Tuple(xs) = ty(x)? else {
                     return Err("expected tuple".into());

@@ -637,6 +637,29 @@ pub enum LatticeInvariantOp {
     PackingDensity,
 }
 
+/// Runtime assertion payload returning `()` (`Ty::Tuple(vec![])`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssertKind {
+    /// `assert!(cond)`
+    Bool(Box<Expr>),
+    /// `assert_eq!(lhs, rhs)`
+    Eq(Box<Expr>, Box<Expr>),
+    /// `assert_near!(lhs, rhs, tol)` over `Float`, `Complex`, or `VecR`.
+    Near {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        tol: Box<Expr>,
+    },
+}
+
+/// Top-level executable test block `test "name" { ... }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TestDef {
+    pub name: String,
+    pub body: Expr,
+    pub span: Span,
+}
+
 /// Expression variants in `poly-ir`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
@@ -730,6 +753,8 @@ pub enum ExprKind {
         vec: Box<Expr>,
         axis: usize,
     },
+    /// Runtime assertion (`assert!`, `assert_eq!`, `assert_near!`) evaluating to `()`.
+    Assert(AssertKind),
     Call {
         func: String,
         param_args: Vec<ParamAff>,
@@ -1608,11 +1633,21 @@ impl Substitution<'_> {
             E::Unary(_, x)
             | E::TupleField(x, _)
             | E::VecCoord { vec: x, .. }
+            | E::Assert(AssertKind::Bool(x))
             | E::CosetToVecR(x)
             | E::BandlimitedResample { field: x, .. }
             | E::BandlimitedModulate { field: x, .. }
             | E::BandlimitedSamples(x) => {
                 self.expr(x);
+            }
+            E::Assert(AssertKind::Eq(lhs, rhs)) => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            E::Assert(AssertKind::Near { lhs, rhs, tol }) => {
+                self.expr(lhs);
+                self.expr(rhs);
+                self.expr(tol);
             }
             E::CosetCharacter {
                 primal: lhs,
@@ -1759,6 +1794,7 @@ pub struct Program {
     pub static_asserts: Vec<GeoPredicate>,
     pub param_static_asserts: Vec<ParamStaticAssert>,
     pub functions: Vec<FuncDef>,
+    pub tests: Vec<TestDef>,
 }
 
 impl Program {
@@ -1909,6 +1945,10 @@ impl Program {
 
     pub fn add_function(&mut self, func: FuncDef) {
         self.functions.push(func);
+    }
+
+    pub fn add_test(&mut self, test: TestDef) {
+        self.tests.push(test);
     }
 
     pub fn space(&self, id: SpaceId) -> &SpaceDef {
