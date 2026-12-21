@@ -1,5 +1,6 @@
 mod bindings;
 mod boxes;
+mod morphisms;
 mod scalars;
 use crate::SyntaxError;
 use crate::parser::{Kind, Node, Parser, Result};
@@ -7,9 +8,9 @@ use poly_geom::{
     AmbientSpace, Complex, ConstraintRel, Lattice, ParamHalfSpace, Rat, RatMat, RatVec,
 };
 use poly_ir::{
-    ArgDecl, BinaryOp, CosetDef, CosetId, DomDef, DomExpr, DomId, ExplainTarget, Expr, ExprKind,
-    FuncDef, GeoPredicate, IndexExpr, LatticeDef, LatticeId, LatticeInvariantOp, LayoutHint,
-    ParamAff, ParamConstraint, ParamDecl, ParamStaticAssert, PolyDef, PolyExpr, PolyId,
+    AffExpr, ArgDecl, BinaryOp, CosetDef, CosetId, DomDef, DomExpr, DomId, ExplainTarget, Expr,
+    ExprKind, FuncDef, GeoPredicate, IndexExpr, LatticeDef, LatticeId, LatticeInvariantOp,
+    LayoutHint, ParamAff, ParamConstraint, ParamDecl, ParamStaticAssert, PolyDef, PolyExpr, PolyId,
     PresburgerExpr, PresburgerPred, Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
 };
 use std::collections::BTreeMap;
@@ -23,6 +24,7 @@ pub(crate) fn parse(
     let mut lower = Lower {
         serial: 0,
         reserved: parser.reserved_names(),
+        function_names: parser.function_names(),
         parser,
         errors,
         program: std::mem::take(program),
@@ -31,6 +33,7 @@ pub(crate) fn parse(
         coset_sum_vars: BTreeMap::new(),
         coords: BTreeMap::new(),
         poly_locals: BTreeMap::new(),
+        aff_locals: BTreeMap::new(),
         kernels: BTreeMap::new(),
     };
     while !lower.parser.peek().is_empty() {
@@ -56,6 +59,7 @@ pub(crate) fn parse(
 struct Lower {
     serial: usize,
     reserved: std::collections::BTreeSet<String>,
+    function_names: std::collections::BTreeSet<String>,
     errors: Vec<SyntaxError>,
     parser: Parser,
     program: Program,
@@ -64,6 +68,7 @@ struct Lower {
     coset_sum_vars: BTreeMap<String, CosetId>,
     coords: BTreeMap<String, (String, usize)>,
     poly_locals: BTreeMap<String, (SpaceId, PolyId)>,
+    aff_locals: BTreeMap<String, AffExpr>,
     kernels: BTreeMap<String, Kernel>,
 }
 
@@ -825,6 +830,12 @@ impl Lower {
         .then(|| name.to_owned())
     }
     fn dom(&mut self, n: &Node) -> Result<(LatticeId, DomExpr)> {
+        if let Kind::Call(base, args) = &n.kind
+            && let Kind::Field(recv, method) = &base.kind
+            && matches!(method.as_str(), "image" | "preimage")
+        {
+            return self.aff_domain(n, recv, method, args);
+        }
         if let Kind::Set(names, target, pred) = &n.kind {
             let lattice = self.lattice(target)?;
             if names.len() != self.program.lattice(lattice).lattice.dim() {
@@ -918,6 +929,18 @@ impl Lower {
         let (name, args) = call(n)?;
         let span = n.span;
         match (name, args) {
+            ("injective", [f]) => Ok(GeoPredicate::AffInjective {
+                aff: self.aff_expr(f)?,
+                span,
+            }),
+            ("surjective", [f]) => Ok(GeoPredicate::AffSurjective {
+                aff: self.aff_expr(f)?,
+                span,
+            }),
+            ("bijective", [f]) => Ok(GeoPredicate::AffBijective {
+                aff: self.aff_expr(f)?,
+                span,
+            }),
             ("packs", [p, l]) => Ok(GeoPredicate::Packs {
                 poly: self.poly(p)?.1,
                 lattice: self.lattice(l)?,
@@ -1002,6 +1025,13 @@ impl Lower {
                             .iter()
                             .find(|p| p.name == *name)
                             .map(|p| &p.params)
+                    })
+                    .or_else(|| {
+                        self.program
+                            .affs
+                            .iter()
+                            .find(|a| a.name == *name)
+                            .map(|a| &a.params)
                     });
                 if let Some(declarations) = declarations {
                     for param in declarations {
@@ -1033,6 +1063,9 @@ impl Lower {
                 }
             }
             Kind::Call(_, args) | Kind::List(args) | Kind::Tuple(args) => {
+                if let Kind::Call(callee, _) = &node.kind {
+                    self.assertion_params(callee, names)?;
+                }
                 for arg in args {
                     self.assertion_params(arg, names)?;
                 }
@@ -1082,6 +1115,7 @@ impl Lower {
         self.locals.clear();
         self.coords.clear();
         self.poly_locals.clear();
+        self.aff_locals.clear();
         self.kernels.clear();
     }
 
@@ -1170,7 +1204,7 @@ impl Lower {
         }
         if self.parser.peek() == "static_assert" {
             if explain {
-                return Err(self.parser.error("#[explain] is only valid on declarations (`space`, `lattice`, `coset`, `poly`, `dom`, `fn`)"));
+                return Err(self.parser.error("#[explain] is only valid on declarations (`space`, `lattice`, `coset`, `poly`, `dom`, `aff`, `fn`)"));
             }
             let start = self.parser.span().start;
             self.parser.take()?;
@@ -1230,6 +1264,9 @@ impl Lower {
         if kind == "fn" {
             self.function(name.clone(), constraints, start)?;
             return Ok(ExplainTarget::Func(name));
+        }
+        if kind == "aff" {
+            return self.named_aff(name, constraints, start);
         }
         self.parser.expect("=")?;
         let n = self.parser.expr(0)?;
@@ -1354,6 +1391,13 @@ impl Lower {
             "Bool" => {
                 self.parser.take()?;
                 return Ok(Ty::Bool);
+            }
+            "Index" => {
+                self.parser.take()?;
+                self.parser.expect("<")?;
+                let arg = self.parser.type_arg()?;
+                self.parser.expect(">")?;
+                return Ok(Ty::Index(self.dom(&arg)?.1));
             }
             "Bandlimited" => {
                 self.parser.take()?;
@@ -1555,6 +1599,14 @@ impl Lower {
         let has_let = self.parser.eat("let");
         if param && !has_let {
             return Err(self.parser.error("#[param] requires a `let` binding"));
+        }
+        if !has_let && self.parser.eat("aff") {
+            if leading {
+                return Err(self
+                    .parser
+                    .error("layout and tile attributes cannot annotate a local `aff`"));
+            }
+            return self.local_aff(expected);
         }
         if has_let {
             let trailing = self.parser.peek() == "#";
@@ -2376,29 +2428,37 @@ impl Lower {
     fn runtime(&mut self, n: &Node, expected: Option<&Ty>) -> Result<Expr> {
         self.runtime_with_layout(n, expected, None)
     }
+    fn index_coordinate(&mut self, value: Expr, axis: usize, span: Span) -> ExprKind {
+        if let ExprKind::Var(var) = value.kind {
+            return ExprKind::LatticeCoord { var, axis };
+        }
+        // LatticeCoord needs a variable, even for the result of an application.
+        let name = self.fresh("index");
+        let coord = ExprKind::LatticeCoord {
+            var: name.clone(),
+            axis,
+        };
+        ExprKind::Let {
+            name,
+            ty: None,
+            value: Box::new(value),
+            body: Box::new(Expr::with_span(coord, span)),
+        }
+    }
     fn field(&mut self, n: &Node, base: &Node, field: &str) -> Result<ExprKind> {
         let axis =
             coordinate_axis(field).ok_or_else(|| n.error("expected coordinate or tuple field"))?;
         let value = self.runtime(base, None)?;
-        Ok(
-            if let ExprKind::Var(var) = &value.kind
-                && matches!(self.locals.get(var), Some(Ty::Index(_)))
-            {
-                ExprKind::LatticeCoord {
-                    var: var.clone(),
-                    axis,
-                }
-            } else if field.parse::<usize>().is_ok()
-                && matches!(self.expr_ty(&value), Some(Ty::Tuple(_)))
-            {
+        Ok(match self.expr_ty(&value) {
+            Some(Ty::Index(_)) => self.index_coordinate(value, axis, n.span),
+            Some(Ty::Tuple(_)) if field.parse::<usize>().is_ok() => {
                 ExprKind::TupleField(Box::new(value), axis)
-            } else {
-                ExprKind::VecCoord {
-                    vec: Box::new(self.promote(value)),
-                    axis,
-                }
+            }
+            _ => ExprKind::VecCoord {
+                vec: Box::new(self.promote(value)),
+                axis,
             },
-        )
+        })
     }
     fn phase(&mut self, name: &str, a: &Node) -> Result<ExprKind> {
         let mut angle = self.runtime(a, Some(&Ty::Float))?;
@@ -2460,7 +2520,13 @@ impl Lower {
             ),
             Kind::Field(base, field) => self.field(n, base, field)?,
             Kind::Index(base, args) => self.runtime_index(n, base, args)?,
-            Kind::Call(base, args) => return self.runtime_call(n, base, args),
+            Kind::Call(base, args) => {
+                if let Some((aff, inputs)) = self.try_aff_call(n)? {
+                    self.apply_aff(aff, inputs, n.span, None)?
+                } else {
+                    return self.runtime_call(n, base, args);
+                }
+            }
             Kind::FacetSum(facet, normal, source, body) => {
                 self.facet_sum(n, facet, normal, source, body, expected)?
             }
@@ -2622,8 +2688,8 @@ impl Lower {
     }
     fn runtime_index(&mut self, n: &Node, base: &Node, args: &[Node]) -> Result<ExprKind> {
         let table = self.runtime(base, None)?;
-        Ok(
-            if let Some(Ty::CosetTable { coset, .. }) = self.expr_ty(&table) {
+        Ok(match self.expr_ty(&table) {
+            Some(Ty::CosetTable { coset, .. }) => {
                 let [arg] = args else {
                     return Err(n.error("expected one coset index"));
                 };
@@ -2631,38 +2697,36 @@ impl Lower {
                     table: Box::new(table),
                     index: Box::new(self.runtime(arg, Some(&Ty::Coset(coset)))?),
                 }
-            } else if let Some(Ty::VecR { .. }) = self.expr_ty(&table) {
+            }
+            Some(ty @ (Ty::VecR { .. } | Ty::Index(_))) => {
                 let [axis] = args else {
                     return Err(n.error("expected coordinate axis"));
                 };
-                ExprKind::VecCoord {
-                    vec: Box::new(table),
-                    axis: usize::try_from(integer(&constant(axis)?, axis)?)
-                        .map_err(|_| axis.error("invalid axis"))?,
+                let axis = usize::try_from(integer(&constant(axis)?, axis)?)
+                    .map_err(|_| axis.error("invalid axis"))?;
+                if matches!(ty, Ty::Index(_)) {
+                    self.index_coordinate(table, axis, n.span)
+                } else {
+                    ExprKind::VecCoord {
+                        vec: Box::new(table),
+                        axis,
+                    }
                 }
-            } else if let Some(Ty::Index(_)) = self.expr_ty(&table) {
-                let [axis] = args else {
-                    return Err(n.error("expected coordinate axis"));
-                };
-                ExprKind::LatticeCoord {
-                    var: base
-                        .atom()
-                        .ok_or_else(|| n.error("expected index variable"))?
-                        .into(),
-                    axis: usize::try_from(integer(&constant(axis)?, axis)?)
-                        .map_err(|_| axis.error("invalid axis"))?,
+            }
+            Some(Ty::Table { dom, .. }) => {
+                if let [single] = args
+                    && let Some((aff, inputs)) = self.try_aff_call(single)?
+                {
+                    return self.apply_aff(aff, inputs, n.span, Some(table));
                 }
-            } else {
-                let Some(Ty::Table { dom, .. }) = self.expr_ty(&table) else {
-                    return Err(n.error("expected table"));
-                };
                 let target_lattice = &self.program.lattice(self.dom_lattice(&dom)).lattice;
                 ExprKind::Index {
                     table: Box::new(table),
                     index: self.index(args, target_lattice, n.span)?,
                 }
-            },
-        )
+            }
+            _ => return Err(n.error("expected table")),
+        })
     }
     fn facet_sum(
         &mut self,
