@@ -289,6 +289,19 @@ impl Div for Rat {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RatVec(Vec<Rat>);
 
+impl fmt::Display for RatVec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[")?;
+        for (i, coordinate) in self.0.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{coordinate}")?;
+        }
+        write!(f, "]")
+    }
+}
+
 impl RatVec {
     pub fn new(entries: Vec<Rat>) -> Self {
         Self(entries)

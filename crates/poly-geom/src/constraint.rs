@@ -115,7 +115,8 @@ impl ParamHalfSpace {
     }
 }
 
-/// Quasi-affine expression over ambient lattice coordinates `x_0..x_{d-1}` and integer parameters.
+/// Quasi-affine expression over coordinates and integer parameters.
+/// Domains use ambient coordinates. Morphisms select a [`crate::AffCoordMode`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PresburgerExpr {
     Const(Rat),

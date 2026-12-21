@@ -3,7 +3,8 @@
 use std::fmt;
 
 use isl::{
-    Aff, Context, LocalSpace, Map, MapSpace, MultiAff, Point, ScanError, Set, SetDim, SetSpace, Val,
+    Aff, Context, LocalSpace, Map, MapSpace, MultiAff, Point, ScanError, Set, SetDim, SetSpace,
+    SpaceDim, Val,
 };
 use num_bigint::BigInt;
 use num_traits::One;
@@ -31,11 +32,11 @@ pub enum CoverageError {
 impl fmt::Display for CoverageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Uncovered { point } => write!(f, "uncovered point {point:?}"),
+            Self::Uncovered { point } => write!(f, "uncovered point {point}"),
             Self::OutOfDomain { piece_index, point } => {
                 write!(
                     f,
-                    "piece {piece_index} contains out-of-domain point {point:?}"
+                    "piece {piece_index} contains out-of-domain point {point}"
                 )
             }
             Self::Overlap {
@@ -45,7 +46,7 @@ impl fmt::Display for CoverageError {
             } => {
                 write!(
                     f,
-                    "pieces {first_piece} and {second_piece} overlap at {point:?}"
+                    "pieces {first_piece} and {second_piece} overlap at {point}"
                 )
             }
         }
@@ -76,17 +77,72 @@ fn linear_form(local: &LocalSpace, coeffs: impl IntoIterator<Item = BigInt>) -> 
     Ok(aff)
 }
 
-struct Comprehension<'a> {
-    ctx: &'a Context,
+/// Coordinate interpretation for quasi-affine morphism expressions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AffCoordMode {
+    /// `Coord(i)` reads source lattice component `k_i`. Each output specifies
+    /// an integer component of the target lattice.
+    Component,
+    /// `Coord(i)` reads `(B_source * k)_i`. Convert the physical outputs
+    /// to target components with `B_target^-1` after evaluating all expressions.
+    Ambient,
+}
+
+pub(crate) struct AffBuilder<'a> {
+    mode: AffCoordMode,
     space: SetSpace,
     local: LocalSpace,
     names: &'a [String],
     basis: &'a RatMat,
 }
 
-impl Comprehension<'_> {
+impl<'a> AffBuilder<'a> {
+    pub(crate) fn new(
+        space: SetSpace,
+        names: &'a [String],
+        basis: &'a RatMat,
+        mode: AffCoordMode,
+    ) -> Self {
+        let local = LocalSpace::from(space.clone().into_space());
+        Self {
+            mode,
+            space,
+            local,
+            names,
+            basis,
+        }
+    }
+
+    pub(crate) fn outputs(&self, exprs: &[Expr], target: &Lattice) -> GeomResult<Vec<Aff>> {
+        let values = exprs
+            .iter()
+            .map(|expr| {
+                let (num, den) = self.expr(expr)?;
+                Ok(num.scale_down_val(self.val(&den)?))
+            })
+            .collect::<GeomResult<Vec<_>>>()?;
+        if self.mode == AffCoordMode::Component {
+            return Ok(values);
+        }
+        // Apply the inverse basis to the finished expressions. In particular,
+        // no coefficient from the target basis may enter a local floor.
+        (0..target.dim())
+            .map(|j| {
+                let mut component = Aff::zero_on_domain(self.local.clone());
+                for (r, value) in values.iter().enumerate() {
+                    let coeff = target.basis_inv().get(j, r);
+                    if !coeff.is_zero() {
+                        component = component
+                            .add(value.clone().scale_val(coeff.to_isl_val(self.local.ctx())?));
+                    }
+                }
+                Ok(component)
+            })
+            .collect()
+    }
+
     fn val(&self, n: &BigInt) -> GeomResult<Val> {
-        Rat::from_int(n.clone()).to_isl_val(self.ctx)
+        Rat::from_int(n.clone()).to_isl_val(self.local.ctx())
     }
 
     // ISL normalizes scaling by the gcd of the denominator and the complete
@@ -132,6 +188,12 @@ impl Comprehension<'_> {
                         actual: i.saturating_add(1),
                     });
                 }
+                if self.mode == AffCoordMode::Component {
+                    return Ok((
+                        Aff::var_on_domain(self.local.clone(), SetDim::Set, *i),
+                        BigInt::one(),
+                    ));
+                }
                 let (row, den) = self.basis.row(*i).clear_denominators();
                 Ok((linear_form(&self.local, row)?, den))
             }
@@ -162,22 +224,17 @@ impl Comprehension<'_> {
                 let (aff, den) = self.expr(e)?;
                 if !den.is_one() {
                     return Err(GeomError::InvalidInput(
-                        concat!(
-                            "integer division or modulo in domain comprehension requires ",
-                            "an integer-valued expression on the target lattice; ",
-                            "scale fractional coordinates first"
-                        )
-                        .into(),
+                        "division or modulo requires an integer-valued operand".into(),
                     ));
                 }
-                let magnitude = Rat::from_int(i128::from(*m).abs()).to_isl_val(self.ctx)?;
+                let magnitude = Rat::from_int(i128::from(*m).abs()).to_isl_val(self.local.ctx())?;
                 let quotient = aff.clone().scale_down_val(magnitude).floor();
                 let quotient = if *m > 0 { quotient } else { quotient.neg() };
                 Ok((
                     if matches!(expr, Expr::Div(..)) {
                         quotient
                     } else {
-                        aff.sub(quotient.scale_val(self.ctx.val(*m)))
+                        aff.sub(quotient.scale_val(self.local.ctx().val(*m)))
                     },
                     den,
                 ))
@@ -235,14 +292,8 @@ impl Dom {
             }
             space = space.set_dim_name(SetDim::Param, i, name.as_str());
         }
-        let coords = Comprehension {
-            ctx,
-            local: LocalSpace::from(space.clone().into_space()),
-            space,
-            names: &param_names,
-            basis: lattice.basis(),
-        }
-        .pred(pred)?;
+        let coords = AffBuilder::new(space, &param_names, lattice.basis(), AffCoordMode::Ambient)
+            .pred(pred)?;
         Self::from_lattice_coords(lattice, param_names, coords)
     }
 
@@ -365,7 +416,7 @@ impl Dom {
         &self.coords
     }
 
-    fn with_coords(&self, coords: Set) -> Self {
+    pub(crate) fn with_coords(&self, coords: Set) -> Self {
         Self {
             lattice: self.lattice.clone(),
             param_names: self.param_names.clone(),
@@ -373,7 +424,7 @@ impl Dom {
         }
     }
 
-    fn compatible(&self, other: &Self) -> GeomResult<()> {
+    pub(crate) fn compatible(&self, other: &Self) -> GeomResult<()> {
         if !self.ctx().same_context(other.ctx()) {
             return Err(GeomError::ContextMismatch);
         }
@@ -403,7 +454,7 @@ impl Dom {
         Ok(coords)
     }
 
-    fn ambient_point(&self, point: &Point) -> GeomResult<RatVec> {
+    pub(crate) fn ambient_point(&self, point: &Point) -> GeomResult<RatVec> {
         let k = (0..self.dim())
             .map(|i| {
                 Rat::from_isl_val(&point.coordinate(SetDim::Set, i))
@@ -469,6 +520,36 @@ impl Dom {
     pub fn intersect(&self, other: &Self) -> GeomResult<Self> {
         self.compatible(other)?;
         Ok(self.with_coords(self.coords.clone().intersect(&other.coords)?))
+    }
+
+    /// Restrict the domain to a parameter set or zero-dimensional set tuple.
+    /// Named parameters can be supplied in a different order.
+    pub fn intersect_params(&self, params: &Set) -> GeomResult<Self> {
+        if !self.ctx().same_context(params.ctx()) {
+            return Err(GeomError::ContextMismatch);
+        }
+        if params.set_space().n_set() != 0 || params.basic_sets().any(|b| b.is_rational()) {
+            return Err(GeomError::InvalidInput(
+                "expected integer parameter constraints".into(),
+            ));
+        }
+        let model = self.coords.space();
+        let mut aligned = params.clone();
+        if !model.has_equal_params(params.space()) {
+            if model.n_param() != params.space().n_param()
+                || (0..self.n_params()).any(|i| {
+                    !model.has_dim_name(SpaceDim::Param, i)
+                        || !params.space().has_dim_name(SpaceDim::Param, i)
+                })
+            {
+                return Err(GeomError::SpaceMismatch);
+            }
+            aligned = aligned.align_params(model);
+            if !model.has_equal_params(aligned.space()) {
+                return Err(GeomError::SpaceMismatch);
+            }
+        }
+        Ok(self.with_coords(self.coords.clone().intersect_params(aligned)?))
     }
 
     pub fn union(&self, other: &Self) -> GeomResult<Self> {
@@ -541,19 +622,37 @@ impl Dom {
             self.compatible(piece)?;
         }
         self.nonparametric("verify_partition")?;
+        Ok(self
+            .partition_failure(pieces)?
+            .map_or(Ok(()), |(err, _)| Err(err)))
+    }
+
+    // Keep the raw sample so parametric callers can also decode the parameters.
+    pub(crate) fn partition_failure(
+        &self,
+        pieces: &[&Self],
+    ) -> GeomResult<Option<(CoverageError, Point)>> {
         for (piece_index, piece) in pieces.iter().enumerate() {
-            if let Some(point) = piece.subtract(self)?.sample_point()? {
-                return Ok(Err(CoverageError::OutOfDomain { piece_index, point }));
+            if let Some(sample) = piece.subtract(self)?.coords.sample_point()? {
+                let point = self.ambient_point(&sample)?;
+                return Ok(Some((
+                    CoverageError::OutOfDomain { piece_index, point },
+                    sample,
+                )));
             }
         }
         for (first_piece, first) in pieces.iter().enumerate() {
             for (second_piece, second) in pieces.iter().enumerate().skip(first_piece + 1) {
-                if let Some(point) = first.intersect(second)?.sample_point()? {
-                    return Ok(Err(CoverageError::Overlap {
-                        first_piece,
-                        second_piece,
-                        point,
-                    }));
+                if let Some(sample) = first.intersect(second)?.coords.sample_point()? {
+                    let point = self.ambient_point(&sample)?;
+                    return Ok(Some((
+                        CoverageError::Overlap {
+                            first_piece,
+                            second_piece,
+                            point,
+                        },
+                        sample,
+                    )));
                 }
             }
         }
@@ -561,9 +660,10 @@ impl Dom {
         for piece in pieces {
             covered = covered.union(piece)?;
         }
-        if let Some(point) = self.subtract(&covered)?.sample_point()? {
-            return Ok(Err(CoverageError::Uncovered { point }));
+        if let Some(sample) = self.subtract(&covered)?.coords.sample_point()? {
+            let point = self.ambient_point(&sample)?;
+            return Ok(Some((CoverageError::Uncovered { point }, sample)));
         }
-        Ok(Ok(()))
+        Ok(None)
     }
 }

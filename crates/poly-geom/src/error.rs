@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::{BijectivityFailure, MorphismFailure};
+
 /// Errors returned by geometric and lattice operations in `poly-geom`.
 #[derive(Debug)]
 pub enum GeomError {
@@ -27,6 +29,10 @@ pub enum GeomError {
     UnboundedPolytope,
     /// Operation requires a non-parametric polyhedron or domain.
     ParametricNotSupported(&'static str),
+    /// A proposed graph or partition failed validation.
+    Morphism(Box<MorphismFailure>),
+    /// The morphism has no inverse on its declared target.
+    NotBijective(Box<BijectivityFailure>),
     /// Invalid rational or geometric input (e.g., division by zero or zero scale factor).
     InvalidInput(String),
 }
@@ -59,12 +65,26 @@ impl fmt::Display for GeomError {
             Self::ParametricNotSupported(op) => {
                 write!(f, "parametric polyhedra are not supported by `{op}`")
             }
+            Self::Morphism(failure) => failure.fmt(f),
+            Self::NotBijective(failure) => failure.fmt(f),
             Self::InvalidInput(msg) => write!(f, "invalid geometric input: {msg}"),
         }
     }
 }
 
 impl std::error::Error for GeomError {}
+
+impl From<MorphismFailure> for GeomError {
+    fn from(failure: MorphismFailure) -> Self {
+        Self::Morphism(Box::new(failure))
+    }
+}
+
+impl From<BijectivityFailure> for GeomError {
+    fn from(failure: BijectivityFailure) -> Self {
+        Self::NotBijective(Box::new(failure))
+    }
+}
 
 impl From<isl::IslError> for GeomError {
     fn from(err: isl::IslError) -> Self {
