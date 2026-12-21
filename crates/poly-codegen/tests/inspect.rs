@@ -354,3 +354,209 @@ fn piecewise_aff_guards_and_declared_ranges() {
     assert!(report("embed").contains("injective: true, surjective: false, bijective: false"));
     assert!(report("collapse").contains("injective: false, surjective: true, bijective: false"));
 }
+
+fn fiber_program() -> Program {
+    use PresburgerExpr::{Add, Coord};
+    use poly_ir::{
+        ArgDecl, BinaryOp, Expr, ExprKind as E, FuncDef, LayoutHint, Span, Ty, format_fiber_param,
+    };
+    let mut p = poly_syntax::parse_program(
+        "dom Grid[N: Int] = { [i,j]: R^2 | 0 <= i < N and 0 <= j < N } @ Z^2;
+         dom SumDom[N: Int] = { [y]: R^1 | 0 <= y < 2*N-1 } @ Z^1;",
+    )
+    .unwrap();
+    let [grid, sums] = [0, 1].map(|i| DomExpr::Ref {
+        id: poly_ir::DomId(i),
+        param_args: vec![ParamAff::var("N")],
+    });
+    let params = vec![ParamDecl::new("N")];
+    let constraints = vec![ParamConstraint::ge("N", 1)];
+    let id = p.add_aff_constrained(
+        "add",
+        params.clone(),
+        constraints.clone(),
+        grid.clone(),
+        sums.clone(),
+        line_map(&grid, &sums, Add(Coord(0).into(), Coord(1).into())),
+    );
+    let add = AffExpr::Ref {
+        id,
+        param_args: vec![ParamAff::var("N")],
+    };
+    let fiber = |point| DomExpr::Fiber {
+        aff: add.clone().into(),
+        point: vec![point],
+    };
+    p.add_dom_constrained(
+        "Diag",
+        p.doms[0].lattice,
+        params.clone(),
+        constraints.clone(),
+        fiber(ParamAff::new(vec![("N".into(), 1)], -1)),
+    );
+    let param = format_fiber_param("y", 0, 0);
+    let slice = fiber(ParamAff::var(&param));
+    let coord = |var: &str| {
+        Expr::new(E::LatticeCoord {
+            var: var.into(),
+            axis: 0,
+        })
+    };
+    let promoted = |body: Expr| {
+        Expr::new(E::WithIndexParams {
+            index: "y".into(),
+            dom: sums.clone().into(),
+            param_names: vec![param.clone()],
+            body: body.into(),
+        })
+    };
+    let table = |dom| Ty::Table {
+        dom,
+        elem: Ty::Int.into(),
+        layout: LayoutHint::Affine,
+    };
+    let mut function = |name: &str, args, ret_ty, body| {
+        p.add_function(FuncDef {
+            name: name.into(),
+            params: params.clone(),
+            param_constraints: constraints.clone(),
+            geo_obligations: vec![],
+            args,
+            ret_ty,
+            body,
+            span: Span::default(),
+        });
+    };
+    let y = ArgDecl::new("y", Ty::Index(sums.clone()));
+    function(
+        "count",
+        vec![y.clone()],
+        Ty::Int,
+        promoted(Expr::new(E::Card(slice.clone()))),
+    );
+    let moment = Expr::new(E::ClosedSum {
+        var: "x".into(),
+        dom: slice,
+        body: Expr::binary(BinaryOp::Add, coord("x"), coord("y")).into(),
+    });
+    function("moment", vec![y], Ty::Int, promoted(moment));
+    function(
+        "fold",
+        vec![ArgDecl::new("t", table(grid))],
+        table(sums),
+        Expr::new(E::PushAdd {
+            table: Expr::var("t").into(),
+            aff: add.into(),
+            layout: LayoutHint::Affine,
+        }),
+    );
+    p
+}
+
+#[test]
+fn fiber_domain_and_vector_partition_cardinality() {
+    let ctx = Context::new();
+    let p = fiber_program();
+    let options = TypeckOptions::default();
+    let checked = check_program(&ctx, &p, options).unwrap();
+    let report = |name| inspect_program(&ctx, &p, &checked, Some(name), options).unwrap();
+    let diag = report("Diag");
+    assert!(
+        diag.contains("bounded: true") && diag.contains("card: N"),
+        "{diag}"
+    );
+    let out = report("count");
+    assert!(out.contains("- card add[N].fiber(y)"), "{out}");
+    assert!(
+        out.contains("=> 1 + y.0") && out.contains("=> -1 + 2*N - y.0"),
+        "{out}"
+    );
+    assert!(!out.contains("__fib_"), "{out}");
+}
+
+#[test]
+fn fiber_polynomial_and_push_add_plan() {
+    let ctx = Context::new();
+    let p = fiber_program();
+    let options = TypeckOptions::default();
+    let checked = check_program(&ctx, &p, options).unwrap();
+    let report = |name| inspect_program(&ctx, &p, &checked, Some(name), options).unwrap();
+    let out = report("moment");
+    assert!(
+        out.contains("- closed_sum add[N].fiber(y)") && out.contains("mode: polynomial"),
+        "{out}"
+    );
+    assert!(out.contains("N*y.0") && out.contains("y.0^2"), "{out}");
+    assert!(!out.contains("__fib_"), "{out}");
+    let out = report("fold");
+    assert!(
+        out.contains("- table SumDom[N]:") && out.contains("1 buffer"),
+        "{out}"
+    );
+    assert!(!out.contains("__fib_") && !out.contains("__poly_"), "{out}");
+}
+
+#[test]
+fn empty_fibers_keep_guards_and_filtered_inspection_keeps_analysis_order() {
+    use PresburgerExpr::{Coord, Scale};
+    use poly_ir::{Expr, ExprKind as E, FuncDef, Span, Ty};
+    let ctx = Context::new();
+    let mut p = fiber_program();
+    let line = DomExpr::Ref {
+        id: poly_ir::DomId(1),
+        param_args: vec![ParamAff::constant(4)],
+    };
+    // 0..=6 maps to the even points of 0..=12.
+    let target = DomExpr::Ref {
+        id: poly_ir::DomId(1),
+        param_args: vec![ParamAff::constant(7)],
+    };
+    let double = line_map(&line, &target, Scale(2.into(), Coord(0).into()));
+    let half = DomExpr::Fiber {
+        aff: double.into(),
+        point: vec![ParamAff::var("k")],
+    };
+    let params = vec![ParamDecl::new("k")];
+    let constraints = vec![ParamConstraint::ge("k", 0), ParamConstraint::le("k", 12)];
+    p.add_dom_constrained(
+        "Half",
+        p.doms[1].lattice,
+        params.clone(),
+        constraints.clone(),
+        half.clone(),
+    );
+    // Inspect this function alone, skipping the promoted closed sum in moment.
+    let nested = DomExpr::Intersect(line.clone().into(), half.into());
+    p.add_function(FuncDef {
+        name: "after".into(),
+        params,
+        param_constraints: constraints,
+        geo_obligations: vec![],
+        args: vec![],
+        ret_ty: Ty::Tuple(vec![Ty::Int; 2]),
+        body: Expr::new(E::Tuple(vec![
+            Expr::new(E::Card(nested)),
+            Expr::new(E::ClosedSum {
+                var: "i".into(),
+                dom: line,
+                body: Expr::int(1).into(),
+            }),
+        ])),
+        span: Span::default(),
+    });
+    let options = TypeckOptions::default();
+    let checked = check_program(&ctx, &p, options).unwrap();
+    let report = |name| inspect_program(&ctx, &p, &checked, Some(name), options).unwrap();
+    let out = report("Half");
+    assert!(
+        out.contains("when ")
+            && out.contains("=> 1")
+            && (out.contains("floor(k / 2)") || out.contains("k % 2 == 0")),
+        "{out}"
+    );
+    let out = report("after");
+    assert!(
+        out.contains("- card SumDom[4] &") && out.contains("=> 7"),
+        "{out}"
+    );
+}

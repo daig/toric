@@ -3038,43 +3038,512 @@ fn aff_stencil_halo_image_and_preimage_reductions() {
     execute(&ctx, &p, &compare_call(&ctx, &p, "stencil", &[]));
 }
 
+fn pullback(table: Expr, aff: &AffExpr) -> Expr {
+    Expr::new(ExprKind::Pullback {
+        table: table.into(),
+        aff: aff.clone().into(),
+    })
+}
+
+fn read_at_p(table: Expr) -> Expr {
+    Expr::new(ExprKind::Index {
+        table: table.into(),
+        index: IndexExpr::var("p", 2),
+    })
+}
+
 #[test]
 fn aff_wavefront_recurrence() {
     let (mut p, s, z) = setup(2);
     let grid = box_dom(s, z, &[(0, 5); 2]);
     let interior = box_dom(s, z, &[(1, 5); 2]);
     let boundary = DomExpr::Subtract(grid.clone().into(), interior.clone().into());
-    let mut read = |name, delta| {
+    let mut direction = |name, delta| {
         let map = neighbor(&interior, &grid, delta);
         let id = p.add_aff(name, vec![], interior.clone(), grid.clone(), map);
-        aff_index(
-            "dp",
-            &AffExpr::Ref {
-                id,
-                param_args: vec![],
-            },
-        )
+        AffExpr::Ref {
+            id,
+            param_args: vec![],
+        }
     };
-    let update = Expr::binary(BinaryOp::Add, read("west", [-1, 0]), read("south", [0, -1]));
+    let west = direction("west", [-1, 0]);
+    let south = direction("south", [0, -1]);
+    let update = Expr::binary(
+        BinaryOp::Add,
+        read_at_p(pullback(Expr::var("dp"), &west)),
+        aff_index("dp", &south),
+    );
+    for (name, layout) in [
+        ("wave", LayoutHint::Affine),
+        ("packed_wave", LayoutHint::Packed),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            Ty::Table {
+                dom: grid.clone(),
+                elem: Ty::Int.into(),
+                layout: layout.clone(),
+            },
+            Expr::new(ExprKind::RecTable {
+                name: "dp".into(),
+                elem_ty: Ty::Int.into(),
+                var: "p".into(),
+                dom: grid.clone().into(),
+                arms: vec![
+                    (boundary.clone(), Expr::int(1)),
+                    (interior.clone(), update.clone()),
+                ],
+                layout,
+                schedule_hint: None,
+            }),
+        );
+    }
+    let ctx = Context::new();
+    let module = lower_checked(&ctx, &p);
+    assert_eq!(module.layouts.len(), 2);
+    let mut driver = String::new();
+    for (i, f) in module.functions.iter().enumerate() {
+        assert!(!f.body.contains(&format!("buffer_{i}.clone()")));
+        driver.push_str(&compare_call(&ctx, &p, &f.name, &[]));
+    }
+    execute_lowered(&module, &driver);
+}
+
+fn addition_program() -> (Program, AffExpr) {
+    use PresburgerExpr::{Add, Coord};
+    let (mut p, plane, lattice) = setup(2);
+    let line = p.add_space("Line", AmbientSpace::euclidean(1));
+    let z = p.add_lattice("Z1", line, Lattice::standard(p.space(line).space.clone()));
+    let source = grid(plane, lattice, 2);
+    let params = vec![ParamDecl::new("N")];
+    let sums = p.add_dom(
+        "SumDom",
+        z,
+        params.clone(),
+        DomExpr::PolyAtLattice {
+            lattice: z,
+            poly: PolyExpr::ParamBox {
+                space: line,
+                bounds: vec![(
+                    ParamAff::constant(0),
+                    ParamAff::new(vec![("N".into(), 2)], -1),
+                )],
+                half_open: true,
+            },
+        },
+    );
+    let target = DomExpr::Ref {
+        id: sums,
+        param_args: vec![ParamAff::var("N")],
+    };
+    let add = component_map(
+        &source,
+        &target,
+        vec![Add(Coord(0).into(), Coord(1).into())],
+    );
+    let id = p.add_aff_constrained(
+        "add",
+        params,
+        vec![ParamConstraint::ge("N", 1)],
+        source,
+        target,
+        add,
+    );
+    (
+        p,
+        AffExpr::Ref {
+            id,
+            param_args: vec![ParamAff::var("N")],
+        },
+    )
+}
+
+fn over_fibers(p: &Program, aff: &AffExpr, body: impl FnOnce(DomExpr) -> Expr) -> Expr {
+    let target = p.aff_endpoints(aff).1;
+    let dim = p.lattice(p.aff_lattices(aff).1).lattice.dim();
+    let param_names: Vec<_> = (0..dim)
+        .map(|axis| format_fiber_param("y", 0, axis))
+        .collect();
+    let fiber = DomExpr::Fiber {
+        aff: aff.clone().into(),
+        point: param_names.iter().map(ParamAff::var).collect(),
+    };
+    let promoted = Expr::new(ExprKind::WithIndexParams {
+        index: "y".into(),
+        dom: target.clone().into(),
+        param_names,
+        body: body(fiber).into(),
+    });
+    Expr::new(ExprKind::TableFor {
+        var: "y".into(),
+        dom: target,
+        body: promoted.into(),
+        layout: LayoutHint::Affine,
+    })
+}
+
+fn lower_checked(ctx: &Context, p: &Program) -> poly_codegen::LoweredModule {
+    let checked =
+        poly_typeck::check_program(ctx, p, poly_typeck::TypeckOptions::default()).unwrap();
+    poly_codegen::lower_program(ctx, p, &checked).unwrap()
+}
+
+fn execute_lowered(module: &poly_codegen::LoweredModule, driver: &str) {
+    use poly_codegen::{Backend, RustBackend};
+    execute_source(&RustBackend.emit_module(module).unwrap(), driver);
+}
+
+#[test]
+fn fiber_card_and_closed_sums_use_no_inner_domain_loops() {
+    use BinaryOp::{Add, Mul, Sub};
+    let (mut p, add) = addition_program();
+    let target = p.aff_endpoints(&add).1;
+    let counts = over_fibers(&p, &add, |dom| Expr::new(ExprKind::Card(dom)));
+    let weights = over_fibers(&p, &add, |dom| {
+        let closed = |body: Expr| {
+            Expr::new(ExprKind::ClosedSum {
+                var: "x".into(),
+                dom: dom.clone(),
+                body: body.into(),
+            })
+        };
+        let polynomial = Expr::binary(Add, coord("x", 0), coord("y", 0));
+        let phase = Expr::binary(
+            Add,
+            Expr::binary(Sub, coord("x", 0), coord("x", 1)),
+            coord("y", 0),
+        );
+        let angle = Expr::binary(
+            Mul,
+            Expr::float(0.25),
+            Expr::unary(UnaryOp::IntToFloat, phase),
+        );
+        Expr::new(ExprKind::Tuple(vec![
+            closed(polynomial),
+            closed(Expr::unary(UnaryOp::ExpI, angle)),
+            Expr::param(format_fiber_param("y", 0, 0)),
+            Expr::new(ExprKind::IndexToVecR("y".into())),
+        ]))
+    });
+    let point = Ty::VecR {
+        space: p.lattice(p.aff_lattices(&add).1).space,
+        dim: 1,
+    };
+    for (name, elem, body) in [
+        ("tent", Ty::Int, counts),
+        (
+            "weights",
+            Ty::Tuple(vec![Ty::Int, Ty::Complex, Ty::Int, point]),
+            weights,
+        ),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![ParamDecl::new("N")],
+            vec![],
+            table_ty(target.clone(), elem),
+            body,
+        );
+    }
+    let ctx = Context::new();
+    let module = lower_checked(&ctx, &p);
+    // Only the output table's visitor and fill loop may iterate a domain.
+    assert_eq!(module.loops.len(), 4);
+    assert!(module.loops.iter().all(|l| l.params == ["N"]));
+    let mut eval = Evaluator::new(&ctx, &p).with_closed_sum_mode(ClosedSumMode::BruteForce);
+    let mut driver = String::new();
+    for n in [1, 2, 7] {
+        for name in ["tent", "weights"] {
+            let expected = eval.call(name, &[n], &[]).unwrap();
+            writeln!(driver, "let result = {name}({n});").unwrap();
+            compare_value(&mut driver, "result", &expected);
+        }
+    }
+    execute_lowered(&module, &driver);
+}
+
+#[test]
+fn local_fiber_layout_keeps_all_scoped_parameters() {
+    let (mut p, add) = addition_program();
+    let target = p.aff_endpoints(&add).1;
+    let body = over_fibers(&p, &add, |dom| {
+        let local = Expr::new(ExprKind::TableFor {
+            var: "x".into(),
+            dom: dom.clone(),
+            body: Expr::binary(BinaryOp::Add, coord("x", 1), Expr::param("bias")).into(),
+            layout: LayoutHint::Packed,
+        });
+        let sum = sum_x(dom, index("local", "x", &[0, 0]));
+        Expr::new(ExprKind::LetParam {
+            name: "bias".into(),
+            value: coord("y", 0).into(),
+            body: bind("local", local, sum).into(),
+        })
+    });
     function(
         &mut p,
-        "wave",
+        "local_sum",
+        vec![ParamDecl::new("N")],
+        vec![],
+        table_ty(target, Ty::Int),
+        body,
+    );
+    let ctx = Context::new();
+    let module = lower_checked(&ctx, &p);
+    assert_eq!(
+        module.layouts[0].params,
+        ["N", &format_fiber_param("y", 0, 0), "bias"]
+    );
+    assert_eq!(module.layouts[1].params, ["N"]);
+    let driver = [1, 3, 6]
+        .map(|n| compare_call(&ctx, &p, "local_sum", &[n]))
+        .join("\n");
+    execute_lowered(&module, &driver);
+}
+
+fn push_add(table: Expr, aff: &AffExpr) -> Expr {
+    Expr::new(ExprKind::PushAdd {
+        table: table.into(),
+        aff: aff.clone().into(),
+        layout: LayoutHint::Affine,
+    })
+}
+
+fn sum_x(dom: DomExpr, body: Expr) -> Expr {
+    Expr::new(ExprKind::Sum {
+        var: "x".into(),
+        dom,
+        body: body.into(),
+    })
+}
+
+#[test]
+fn fiber_stride_and_correlated_lookup_and_push_add() {
+    use PresburgerExpr::{Coord, Mod, Scale};
+    let (mut p, s, z) = setup(1);
+    let source = box_dom(s, z, &[(0, 4)]);
+    let target = box_dom(s, z, &[(0, 9)]);
+    let upsample = component_map(&source, &target, vec![Scale(2.into(), Coord(0).into())]);
+    // The bound -4 <= x - y <= 0 needs the correlation y = 2*x.
+    let offsets = box_dom(s, z, &[(-4, 0)]);
+    let tbl = tabulate(
+        &offsets,
+        Expr::binary(BinaryOp::Add, Expr::int(10), coord("p", 0)),
+    );
+    let direct = over_fibers(&p, &upsample, |dom| {
+        let mut difference = IndexExpr::var("x", 1);
+        difference.var_terms.push((
+            "y".into(),
+            poly_geom::RatMat::from_int_rows(&[&[-1]]).unwrap(),
+        ));
+        let read = Expr::new(ExprKind::Index {
+            table: Expr::var("tbl").into(),
+            index: difference,
+        });
+        sum_x(dom, read)
+    });
+    let values = tabulate(
+        &source,
+        Expr::binary(BinaryOp::Sub, Expr::int(10), coord("p", 0)),
+    );
+    for (name, body) in [
+        ("gather", bind("tbl", tbl, direct)),
+        ("upsampled", push_add(values, &upsample)),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            table_ty(target.clone(), Ty::Int),
+            body,
+        );
+    }
+    // Here the fiber itself is strided, with several points per output.
+    let residues = box_dom(s, z, &[(0, 1)]);
+    let parity = component_map(&target, &residues, vec![Mod(Coord(0).into(), 2)]);
+    let strided = over_fibers(&p, &parity, |dom| sum_x(dom, coord("x", 0)));
+    function(
+        &mut p,
+        "strided",
+        vec![],
+        vec![],
+        table_ty(residues, Ty::Int),
+        strided,
+    );
+
+    let ctx = Context::new();
+    let module = lower_checked(&ctx, &p);
+    for f in &module.functions {
+        assert!(!f.body.contains(".to_vec()") && !f.body.contains("v_tbl.clone()"));
+    }
+    let mut driver = ["gather", "upsampled", "strided"]
+        .map(|name| compare_call(&ctx, &p, name, &[]))
+        .join("\n");
+    driver.push_str(
+        "let t = upsampled();
+         for y in 0..10 {
+             assert_eq!(*t.get(&[y]), if y % 2 == 0 { 10 - y/2 } else { 0 });
+         }",
+    );
+    execute_lowered(&module, &driver);
+}
+
+#[test]
+fn fused_and_materialized_pullbacks_follow_layouts() {
+    use PresburgerExpr::Coord;
+    use poly_codegen::layout::LayoutStrategy;
+    let ctx = Context::new();
+    for (layout, strategy) in [
+        (LayoutHint::Affine, LayoutStrategy::AffineBox),
+        (LayoutHint::Packed, LayoutStrategy::PackedEhrhart),
+    ] {
+        let (mut p, s, z) = setup(2);
+        let a = box_dom(s, z, &[(1, 3), (0, 2)]);
+        let cut = DomExpr::Subtract(
+            box_dom(s, z, &[(0, 2); 2]).into(),
+            box_dom(s, z, &[(2, 2); 2]).into(),
+        );
+        let b = DomExpr::Ref {
+            id: p.add_dom_with_layout("B", z, vec![], vec![], cut, layout.clone()),
+            param_args: vec![],
+        };
+        // Transposing before translating distinguishes the composition order.
+        let f = neighbor(&b, &a, [1, 0]);
+        let g = component_map(&b, &b, vec![Coord(1), Coord(0)]);
+        let ty = |dom: &DomExpr| Ty::Table {
+            dom: dom.clone(),
+            elem: Ty::Float.into(),
+            layout: layout.clone(),
+        };
+        let tab = |dom: &DomExpr, body: Expr| {
+            Expr::new(ExprKind::TableFor {
+                var: "p".into(),
+                dom: dom.clone(),
+                body: body.into(),
+                layout: layout.clone(),
+            })
+        };
+        let tag = Expr::binary(
+            BinaryOp::Add,
+            Expr::binary(BinaryOp::Mul, Expr::int(10), coord("p", 0)),
+            coord("p", 1),
+        );
+        function(
+            &mut p,
+            "input",
+            vec![],
+            vec![],
+            ty(&a),
+            tab(&a, Expr::unary(UnaryOp::IntToFloat, tag)),
+        );
+        let view = pullback(Expr::var("t"), &f);
+        let chain = tab(&b, read_at_p(pullback(view.clone(), &g)));
+        for (name, body) in [("view", view), ("chain", chain)] {
+            function(
+                &mut p,
+                name,
+                vec![],
+                vec![ArgDecl::new("t", ty(&a))],
+                ty(&b),
+                body,
+            );
+        }
+
+        let module = lower_checked(&ctx, &p);
+        // Each function has exactly its result table. Neither read clones t.
+        assert_eq!(module.layouts.len(), 3);
+        assert!(
+            module
+                .layouts
+                .iter()
+                .all(|l| l.storage.strategy == strategy)
+        );
+        for f in &module.functions[1..] {
+            assert!(!f.body.contains("v_t.clone()") && !f.body.contains(".to_vec()"));
+        }
+        let input = eval_function(&ctx, &p, "input", &[], &[]).unwrap();
+        let mut driver = String::new();
+        for name in ["view", "chain"] {
+            let expected =
+                eval_function(&ctx, &p, name, &[], std::slice::from_ref(&input)).unwrap();
+            writeln!(driver, "let result = {name}(input());").unwrap();
+            compare_value(&mut driver, "result", &expected);
+        }
+        execute_lowered(&module, &driver);
+    }
+}
+
+fn complex_adjoint(grid: &DomExpr, clamp: &AffExpr) -> Expr {
+    use BinaryOp::{Add, Mul};
+    let field = |real, imag| {
+        let scalar = |axis| Expr::unary(UnaryOp::IntToFloat, coord("p", axis));
+        let imaginary = Expr::binary(Mul, Expr::complex(Complex::new(0.0, 1.0)), scalar(imag));
+        tabulate(grid, Expr::binary(Add, scalar(real), imaginary))
+    };
+    let inner = |left, right| {
+        Expr::new(ExprKind::Sum {
+            var: "p".into(),
+            dom: grid.clone(),
+            body: Expr::binary(Mul, left, Expr::unary(UnaryOp::Conj, right)).into(),
+        })
+    };
+    let lhs = inner(
+        read_at_p(pullback(Expr::var("u"), clamp)),
+        read_at_p(Expr::var("v")),
+    );
+    let rhs = inner(read_at_p(Expr::var("u")), read_at_p(Expr::var("pushed")));
+    let products = Expr::new(ExprKind::Tuple(vec![lhs, rhs]));
+    let pushed = bind("pushed", push_add(Expr::var("v"), clamp), products);
+    bind("u", field(0, 1), bind("v", field(1, 0), pushed))
+}
+
+#[test]
+fn push_add_folds_clamped_boundary_and_is_complex_adjoint() {
+    let (mut p, s, z) = setup(2);
+    let grid = box_dom(s, z, &[(0, 3); 2]);
+    let edge = box_dom(s, z, &[(0, 0), (0, 3)]);
+    let rest = box_dom(s, z, &[(1, 3), (0, 3)]);
+    let clamp = AffExpr::Piecewise {
+        source: grid.clone().into(),
+        target: grid.clone().into(),
+        arms: vec![
+            (edge.clone(), neighbor(&edge, &grid, [0, 0])),
+            (rest.clone(), neighbor(&rest, &grid, [-1, 0])),
+        ],
+    };
+    function(
+        &mut p,
+        "fold",
         vec![],
         vec![],
         table_ty(grid.clone(), Ty::Int),
-        Expr::new(ExprKind::RecTable {
-            name: "dp".into(),
-            elem_ty: Ty::Int.into(),
-            var: "p".into(),
-            dom: grid.into(),
-            arms: vec![(boundary, Expr::int(1)), (interior, update)],
-            layout: LayoutHint::Affine,
-            schedule_hint: None,
-        }),
+        bind("tbl", tags(&grid), push_add(Expr::var("tbl"), &clamp)),
+    );
+    function(
+        &mut p,
+        "adjoint",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![Ty::Complex; 2]),
+        complex_adjoint(&grid, &clamp),
     );
     let ctx = Context::new();
-    let source =
-        poly_codegen::emit_rust(&ctx, &p, poly_codegen::CodegenOptions::default()).unwrap();
-    assert!(!source.contains("buffer_0.clone()"));
-    execute_source(&source, &compare_call(&ctx, &p, "wave", &[]));
+    let module = lower_checked(&ctx, &p);
+    let mut driver = compare_call(&ctx, &p, "fold", &[]);
+    driver.push_str(&compare_call(&ctx, &p, "adjoint", &[]));
+    driver.push_str(
+        "let t = fold();
+         for j in 0..4 {
+             assert_eq!(*t.get(&[0,j]), 100 + 2*j);
+             assert_eq!(*t.get(&[3,j]), 0);
+         }
+         let (lhs, rhs) = adjoint();
+         assert!((lhs - rhs).norm() < 1e-10);",
+    );
+    execute_lowered(&module, &driver);
 }
