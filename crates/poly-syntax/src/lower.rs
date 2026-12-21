@@ -1,3 +1,6 @@
+mod bindings;
+mod boxes;
+mod scalars;
 use crate::SyntaxError;
 use crate::parser::{Kind, Node, Parser, Result};
 use poly_geom::{
@@ -16,6 +19,8 @@ pub(crate) fn parse(
     errors: Vec<SyntaxError>,
 ) -> std::result::Result<Program, Vec<SyntaxError>> {
     let mut lower = Lower {
+        serial: 0,
+        reserved: parser.reserved_names(),
         parser,
         errors,
         program: Program::new(),
@@ -43,6 +48,8 @@ pub(crate) fn parse(
 }
 
 struct Lower {
+    serial: usize,
+    reserved: std::collections::BTreeSet<String>,
     errors: Vec<SyntaxError>,
     parser: Parser,
     program: Program,
@@ -214,6 +221,16 @@ impl Presburger<'_> {
         }
     }
 }
+fn coordinate_axis(field: &str) -> Option<usize> {
+    match field {
+        "x" => Some(0),
+        "y" => Some(1),
+        "z" => Some(2),
+        "w" => Some(3),
+        _ => field.parse().ok(),
+    }
+}
+
 type Aff = (BTreeMap<String, Rat>, Rat);
 fn constant(n: &Node) -> Result<Rat> {
     let (terms, value) = affine(n)?;
@@ -242,9 +259,7 @@ fn affine(n: &Node) -> Result<Aff> {
         }
         Kind::Field(base, axis) => {
             let name = base.atom().ok_or_else(|| n.error("expected index name"))?;
-            let axis = axis
-                .parse::<usize>()
-                .map_err(|_| n.error("expected coordinate axis"))?;
+            let axis = coordinate_axis(axis).ok_or_else(|| n.error("expected coordinate axis"))?;
             Ok((
                 BTreeMap::from([(format!("{name}.{axis}"), Rat::one())]),
                 Rat::zero(),
@@ -588,12 +603,12 @@ impl Lower {
         params: &[ParamDecl],
         node: &Node,
     ) -> Result<Vec<ParamAff>> {
-        if node.atom().is_some()
-            && params
-                .iter()
-                .all(|p| self.params.iter().any(|decl| decl.name == p.name))
+        if (node.atom().is_some()
+            || matches!(&node.kind, Kind::Call(base,_) if base.atom().is_some()))
+            && args.is_empty()
+            && let Some(implicit) = self.implicit_args(params)
         {
-            return Ok(params.iter().map(|p| ParamAff::var(&p.name)).collect());
+            return Ok(implicit);
         }
         if args.len() != params.len() {
             return Err(node.error("incorrect parameter arity"));
@@ -602,6 +617,11 @@ impl Lower {
     }
     #[allow(clippy::many_single_char_names)]
     fn poly(&mut self, n: &Node) -> Result<(SpaceId, PolyExpr)> {
+        if matches!(&n.kind, Kind::List(_))
+            || matches!(&n.kind, Kind::Binary(op, _, _) if op == "in" || op == "^")
+        {
+            return self.box_literal(n);
+        }
         let (base, args) = match &n.kind {
             Kind::Index(base, args) => (base.as_ref(), args.as_slice()),
             _ => (n, &[][..]),
@@ -1059,12 +1079,47 @@ impl Lower {
         self.kernels.clear();
     }
 
+    fn layout_hint(&mut self, hint: &Node) -> Result<LayoutHint> {
+        Ok(match hint.atom() {
+            Some("affine") => LayoutHint::Affine,
+            Some("packed") => LayoutHint::Packed,
+            _ => match call(hint)? {
+                ("coset", [target]) => LayoutHint::Coset {
+                    sublattice: if let Some(cid) = self.try_coset(target)? {
+                        self.program.coset(cid).sublattice
+                    } else {
+                        self.lattice(target)?
+                    },
+                },
+                ("custom", [m, v]) => LayoutHint::Custom {
+                    matrix: matrix(m, false)?,
+                    offset: vector(v)?,
+                },
+                _ => return Err(hint.error("invalid layout")),
+            },
+        })
+    }
+    fn default_dom_layout(&self, dom: &DomExpr) -> LayoutHint {
+        if let DomExpr::Ref { id, .. } = dom {
+            self.program.dom(*id).default_layout.clone()
+        } else {
+            LayoutHint::Affine
+        }
+    }
     fn declaration(&mut self) -> Result<()> {
         let mut explain = false;
+        let mut layout = None;
         while self.parser.eat("#") {
             self.parser.expect("[")?;
             let n = self.parser.expr(0)?;
             self.parser.expect("]")?;
+            if let Ok(("layout", [hint])) = call(&n) {
+                if layout.is_some() {
+                    return Err(n.error("duplicate layout attribute"));
+                }
+                layout = Some(self.layout_hint(hint)?);
+                continue;
+            }
             if n.atom() != Some("explain") {
                 return Err(n.error("unsupported top-level attribute"));
             }
@@ -1072,6 +1127,11 @@ impl Lower {
                 return Err(n.error("duplicate #[explain] attribute"));
             }
             explain = true;
+        }
+        if layout.is_some() && self.parser.peek() != "dom" {
+            return Err(self
+                .parser
+                .error("layout attributes on declarations are only valid on `dom`"));
         }
         if self.parser.peek() == "static_assert" {
             if explain {
@@ -1081,7 +1141,7 @@ impl Lower {
             self.parser.take()?;
             return self.static_assertion(start);
         }
-        let target = self.named_declaration()?;
+        let target = self.named_declaration(layout.unwrap_or(LayoutHint::Affine))?;
         if explain {
             self.program.add_explain(target);
         }
@@ -1119,7 +1179,7 @@ impl Lower {
         };
         Ok(space)
     }
-    fn named_declaration(&mut self) -> Result<ExplainTarget> {
+    fn named_declaration(&mut self, default_layout: LayoutHint) -> Result<ExplainTarget> {
         let start = self.parser.span().start;
         let kind = self.parser.take()?;
         let name = self.parser.name()?;
@@ -1187,7 +1247,7 @@ impl Lower {
                     params: self.params.clone(),
                     param_constraints: constraints,
                     expr,
-                    default_layout: LayoutHint::Affine,
+                    default_layout,
                     span,
                 });
                 ExplainTarget::Dom(DomId(self.program.doms.len() - 1))
@@ -1195,7 +1255,7 @@ impl Lower {
             _ => return Err(n.error("unknown declaration")),
         })
     }
-    fn attributes(&mut self) -> Result<(LayoutHint, Option<ScheduleHint>)> {
+    fn attributes(&mut self) -> Result<(Option<LayoutHint>, Option<ScheduleHint>)> {
         let (layout, schedule, param) = self.block_attributes()?;
         if param {
             return Err(self
@@ -1204,8 +1264,8 @@ impl Lower {
         }
         Ok((layout, schedule))
     }
-    fn block_attributes(&mut self) -> Result<(LayoutHint, Option<ScheduleHint>, bool)> {
-        let mut layout = LayoutHint::Affine;
+    fn block_attributes(&mut self) -> Result<(Option<LayoutHint>, Option<ScheduleHint>, bool)> {
+        let mut layout = None;
         let mut schedule = None;
         let mut has_hint = false;
         while self.parser.eat("#") {
@@ -1224,24 +1284,7 @@ impl Lower {
             has_hint = true;
             match call(&n)? {
                 ("layout", [hint]) => {
-                    layout = match hint.atom() {
-                        Some("affine") => LayoutHint::Affine,
-                        Some("packed") => LayoutHint::Packed,
-                        _ => match call(hint)? {
-                            ("coset", [target]) => LayoutHint::Coset {
-                                sublattice: if let Some(cid) = self.try_coset(target)? {
-                                    self.program.coset(cid).sublattice
-                                } else {
-                                    self.lattice(target)?
-                                },
-                            },
-                            ("custom", [m, v]) => LayoutHint::Custom {
-                                matrix: matrix(m, false)?,
-                                offset: vector(v)?,
-                            },
-                            _ => return Err(hint.error("invalid layout")),
-                        },
-                    };
+                    layout = Some(self.layout_hint(hint)?);
                 }
                 ("tile", args) => {
                     schedule = Some(ScheduleHint::Tile(
@@ -1321,7 +1364,7 @@ impl Lower {
         let n = self.parser.expr(0)?;
         if let Some(coset) = self.try_coset(&n)? {
             if self.parser.eat("=>") {
-                if layout != LayoutHint::Affine {
+                if layout.is_some_and(|l| l != LayoutHint::Affine) {
                     return Err(n.error("layout attributes only apply to lattice domain tables"));
                 }
                 return Ok(Ty::CosetTable {
@@ -1332,8 +1375,10 @@ impl Lower {
             return Ok(Ty::Coset(coset));
         }
         if self.parser.eat("=>") {
+            let dom = self.dom(&n)?.1;
+            let layout = layout.unwrap_or_else(|| self.default_dom_layout(&dom));
             return Ok(Ty::Table {
-                dom: self.dom(&n)?.1,
+                dom,
                 elem: Box::new(self.ty()?),
                 layout,
             });
@@ -1483,6 +1528,9 @@ impl Lower {
             if param || after_param {
                 return self.let_param(expected, start);
             }
+            if matches!(self.parser.peek(), "(" | "[" | "_") {
+                return self.pattern_let(expected, start);
+            }
             let name = self.parser.name()?;
             let ty = if self.parser.eat(":") {
                 Some(self.ty()?)
@@ -1544,13 +1592,9 @@ impl Lower {
                     var,
                     dom: Box::new(match_dom),
                     arms: arms?,
-                    layout: if match_layout != LayoutHint::Affine {
-                        match_layout
-                    } else if layout != LayoutHint::Affine {
-                        layout
-                    } else {
-                        type_layout.clone()
-                    },
+                    layout: match_layout
+                        .or(layout)
+                        .unwrap_or_else(|| type_layout.clone()),
                     schedule_hint: match_schedule.or(schedule),
                 },
                 self.parser.since(start),
@@ -1649,7 +1693,11 @@ impl Lower {
         let (layout, _) = self.attributes()?;
         self.value_with_layout(expected, layout)
     }
-    fn value_with_layout(&mut self, expected: Option<&Ty>, layout: LayoutHint) -> Result<Expr> {
+    fn value_with_layout(
+        &mut self,
+        expected: Option<&Ty>,
+        layout: Option<LayoutHint>,
+    ) -> Result<Expr> {
         if matches!(
             self.parser.peek(),
             "for" | "sum" | "closed_sum" | "coset_sum"
@@ -1672,7 +1720,7 @@ impl Lower {
         (var, names, domain): (&str, &[String], &Node),
         body: Option<&Node>,
         expected: Option<&Ty>,
-        layout: LayoutHint,
+        layout: Option<LayoutHint>,
     ) -> Result<ExprKind> {
         let coset = self.try_coset(domain)?;
         let saved = (
@@ -1682,6 +1730,7 @@ impl Lower {
         );
 
         let var = var.to_owned();
+        let layout = layout.or_else(|| expected_layout(expected));
         let expected = match (op, expected) {
             ("for", Some(Ty::Table { elem, .. } | Ty::CosetTable { elem, .. })) => {
                 Some(elem.as_ref())
@@ -1700,7 +1749,7 @@ impl Lower {
             if op == "closed_sum" {
                 return Err(domain.error("use `sum` or `coset_sum` over finite coset quotients"));
             }
-            if op == "for" && layout != LayoutHint::Affine {
+            if op == "for" && layout.is_some_and(|l| l != LayoutHint::Affine) {
                 return Err(domain.error("layout attributes only apply to lattice domain tables"));
             }
             self.coords.remove(&var);
@@ -1729,10 +1778,10 @@ impl Lower {
             let body = Box::new(body?);
             match op {
                 "for" => ExprKind::TableFor {
+                    layout: layout.unwrap_or_else(|| self.default_dom_layout(&dom)),
                     var,
                     dom,
                     body,
-                    layout,
                 },
                 "sum" => ExprKind::Sum { var, dom, body },
                 _ => ExprKind::ClosedSum { var, dom, body },
@@ -1782,6 +1831,38 @@ impl Lower {
         result
     }
 
+    fn implicit_args(&self, params: &[ParamDecl]) -> Option<Vec<ParamAff>> {
+        params
+            .iter()
+            .map(|p| {
+                self.params
+                    .iter()
+                    .find(|d| d.name == p.name)
+                    .map(|_| ParamAff::var(&p.name))
+            })
+            .collect()
+    }
+    fn call_ty(&self, func: &str, param_args: &[ParamAff]) -> Option<Ty> {
+        let f = self.program.function(func)?;
+        let implicit = if param_args.is_empty() && !f.params.is_empty() {
+            self.implicit_args(&f.params)
+        } else {
+            None
+        };
+        Some(
+            f.ret_ty
+                .substitute_params(&f.params, implicit.as_deref().unwrap_or(param_args)),
+        )
+    }
+    fn unary_ty(&mut self, op: UnaryOp, arg: &Expr) -> Option<Ty> {
+        match op {
+            UnaryOp::IntToFloat | UnaryOp::Re | UnaryOp::Im | UnaryOp::Norm | UnaryOp::NormSq => {
+                Some(Ty::Float)
+            }
+            UnaryOp::FloatToComplex | UnaryOp::ExpI => Some(Ty::Complex),
+            _ => self.expr_ty(arg),
+        }
+    }
     fn expr_ty(&mut self, e: &Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::Let {
@@ -1819,7 +1900,8 @@ impl Lower {
             ExprKind::FloatLit(_)
             | ExprKind::HausdorffVol(_)
             | ExprKind::Vol(_)
-            | ExprKind::LatticeDet(_) => Some(Ty::Float),
+            | ExprKind::LatticeDet(_)
+            | ExprKind::VecCoord { .. } => Some(Ty::Float),
             ExprKind::CosetCharacter { .. }
             | ExprKind::ComplexLit(_)
             | ExprKind::HausdorffFourierEval { .. }
@@ -1831,17 +1913,11 @@ impl Lower {
                 space: *space,
                 dim: elements.len(),
             }),
-            ExprKind::Unary(op, a) => match op {
-                UnaryOp::IntToFloat
-                | UnaryOp::Re
-                | UnaryOp::Im
-                | UnaryOp::Norm
-                | UnaryOp::NormSq => Some(Ty::Float),
-                UnaryOp::FloatToComplex | UnaryOp::ExpI => Some(Ty::Complex),
-                _ => self.expr_ty(a),
-            },
+            ExprKind::Unary(op, a) => self.unary_ty(*op, a),
             ExprKind::Binary(op, a, b) => self.binary_ty(*op, a, b),
-            ExprKind::If { then_br, .. } => self.expr_ty(then_br),
+            ExprKind::If {
+                then_br, else_br, ..
+            } => Some(numeric_join(self.expr_ty(then_br)?, self.expr_ty(else_br)?)),
             ExprKind::LetParam { body, .. }
             | ExprKind::Sum { body, .. }
             | ExprKind::ClosedSum { body, .. } => self.expr_ty(body),
@@ -1855,8 +1931,9 @@ impl Lower {
                 Ty::Tuple(items) => items.get(*axis).cloned(),
                 _ => None,
             },
-            ExprKind::VecCoord { .. } => Some(Ty::Float),
-            ExprKind::Call { func, .. } => self.program.function(func).map(|f| f.ret_ty.clone()),
+            ExprKind::Call {
+                func, param_args, ..
+            } => self.call_ty(func, param_args),
             ExprKind::RecTable { .. }
             | ExprKind::TableMatch { .. }
             | ExprKind::TableFor { .. }
@@ -1926,17 +2003,27 @@ impl Lower {
                 layout: layout.clone(),
             }),
             ExprKind::TableMatch {
-                dom, arms, layout, ..
+                dom,
+                arms,
+                layout,
+                var,
             } => Some(Ty::Table {
                 dom: dom.clone(),
-                elem: Box::new(self.expr_ty(&arms.first()?.1)?),
+                elem: Box::new(
+                    arms.iter()
+                        .map(|(_, arm)| self.body_ty(var, Ty::Index(dom.clone()), arm))
+                        .reduce(|a, b| Some(numeric_join(a?, b?)))??,
+                ),
                 layout: layout.clone(),
             }),
             ExprKind::TableFor {
-                dom, body, layout, ..
+                dom,
+                body,
+                layout,
+                var,
             } => Some(Ty::Table {
                 dom: dom.clone(),
-                elem: Box::new(self.expr_ty(body)?),
+                elem: Box::new(self.body_ty(var, Ty::Index(dom.clone()), body)?),
                 layout: layout.clone(),
             }),
             ExprKind::CosetIndex { table, .. } | ExprKind::Index { table, .. } => {
@@ -2068,7 +2155,11 @@ impl Lower {
                     _ => None,
                 };
             }
-            if a == Ty::Complex || b == Ty::Complex {
+            if matches!(a, Ty::VecR { .. }) {
+                Some(a)
+            } else if matches!(b, Ty::VecR { .. }) {
+                Some(b)
+            } else if a == Ty::Complex || b == Ty::Complex {
                 Some(Ty::Complex)
             } else if a == Ty::Float || b == Ty::Float {
                 Some(Ty::Float)
@@ -2238,13 +2329,58 @@ impl Lower {
         Ok(index)
     }
     fn runtime(&mut self, n: &Node, expected: Option<&Ty>) -> Result<Expr> {
-        self.runtime_with_layout(n, expected, LayoutHint::Affine)
+        self.runtime_with_layout(n, expected, None)
+    }
+    fn field(&mut self, n: &Node, base: &Node, field: &str) -> Result<ExprKind> {
+        let axis =
+            coordinate_axis(field).ok_or_else(|| n.error("expected coordinate or tuple field"))?;
+        let value = self.runtime(base, None)?;
+        Ok(
+            if let ExprKind::Var(var) = &value.kind
+                && matches!(self.locals.get(var), Some(Ty::Index(_)))
+            {
+                ExprKind::LatticeCoord {
+                    var: var.clone(),
+                    axis,
+                }
+            } else if field.parse::<usize>().is_ok()
+                && matches!(self.expr_ty(&value), Some(Ty::Tuple(_)))
+            {
+                ExprKind::TupleField(Box::new(value), axis)
+            } else {
+                ExprKind::VecCoord {
+                    vec: Box::new(self.promote(value)),
+                    axis,
+                }
+            },
+        )
+    }
+    fn phase(&mut self, name: &str, a: &Node) -> Result<ExprKind> {
+        let mut angle = self.runtime(a, Some(&Ty::Float))?;
+        if self.expr_ty(&angle) == Some(Ty::Int) {
+            angle = Expr::with_span(
+                ExprKind::Unary(UnaryOp::IntToFloat, Box::new(angle)),
+                a.span,
+            );
+        }
+        if let ExprKind::Unary(UnaryOp::IntToFloat, inner) = &angle.kind {
+            angle.span = inner.span;
+        }
+        let scale = if name == "e2pi" {
+            std::f64::consts::TAU
+        } else {
+            -std::f64::consts::TAU
+        };
+        let span = angle.span;
+        let mut scaled = Expr::binary(BinaryOp::Mul, Expr::float(scale), angle);
+        scaled.span = span;
+        Ok(ExprKind::Unary(UnaryOp::ExpI, Box::new(scaled)))
     }
     fn runtime_with_layout(
         &mut self,
         n: &Node,
         expected: Option<&Ty>,
-        layout: LayoutHint,
+        layout: Option<LayoutHint>,
     ) -> Result<Expr> {
         let kind = match &n.kind {
             Kind::Atom(s) => self.runtime_atom(n, s, expected)?,
@@ -2277,22 +2413,7 @@ impl Lower {
                     .map(|a| self.runtime(a, None))
                     .collect::<Result<_>>()?,
             ),
-            Kind::Field(base, axis) => {
-                let axis = axis
-                    .parse::<usize>()
-                    .map_err(|_| n.error("expected tuple field"))?;
-                if let Some(var) = base
-                    .atom()
-                    .filter(|v| matches!(self.locals.get(*v), Some(Ty::Index(_))))
-                {
-                    ExprKind::LatticeCoord {
-                        var: var.into(),
-                        axis,
-                    }
-                } else {
-                    ExprKind::TupleField(Box::new(self.runtime(base, None)?), axis)
-                }
-            }
+            Kind::Field(base, field) => self.field(n, base, field)?,
             Kind::Index(base, args) => self.runtime_index(n, base, args)?,
             Kind::Call(base, args) => return self.runtime_call(n, base, args),
             Kind::FacetSum(facet, normal, source, body) => {
@@ -2317,10 +2438,12 @@ impl Lower {
                 let arms = self.match_arms(var, names, &dom, elem)?;
                 self.parser.seek(saved);
                 ExprKind::TableMatch {
+                    layout: layout
+                        .or_else(|| expected_layout(expected))
+                        .unwrap_or_else(|| self.default_dom_layout(&dom)),
                     var: var.clone(),
                     dom,
                     arms,
-                    layout,
                 }
             }
             Kind::Set(..) => return Err(n.error("unexpected set in scalar expression")),
@@ -2346,6 +2469,8 @@ impl Lower {
             ExprKind::ParamRef(s.into())
         } else if s == "true" || s == "false" {
             ExprKind::BoolLit(s == "true")
+        } else if s == "tau" {
+            ExprKind::FloatLit(std::f64::consts::TAU)
         } else if s == "pi" {
             ExprKind::FloatLit(std::f64::consts::PI)
         } else if s == "i" {
@@ -2374,6 +2499,14 @@ impl Lower {
         b: &Node,
         expected: Option<&Ty>,
     ) -> Result<ExprKind> {
+        if op == "^" {
+            return self.power(a, b, expected);
+        }
+        if scalars::comparison(op)
+            && matches!(&a.kind, Kind::Binary(prev, _, _) if scalars::comparison(prev))
+        {
+            return self.chain(n);
+        }
         let scalar_expected = expected.filter(|t| matches!(t, Ty::Float | Ty::Complex));
         let lhs = self.runtime(
             a,
@@ -2390,7 +2523,17 @@ impl Lower {
             _ => None,
         };
         let rhs = self.runtime(b, rhs_hint.as_ref().or(scalar_expected))?;
-        let (mut a, mut b) = if matches!(lhs_ty, Some(Ty::Coset(_)))
+        self.binary_pair(n, op, lhs, rhs, expected)
+    }
+    fn binary_pair(
+        &mut self,
+        n: &Node,
+        op: &str,
+        lhs: Expr,
+        rhs: Expr,
+        expected: Option<&Ty>,
+    ) -> Result<ExprKind> {
+        let (mut a, mut b) = if matches!(self.expr_ty(&lhs), Some(Ty::Coset(_)))
             && matches!(self.expr_ty(&rhs), Some(Ty::Coset(_)))
             && !matches!(expected, Some(Ty::VecR { .. }))
         {
@@ -2442,6 +2585,15 @@ impl Lower {
                 ExprKind::CosetIndex {
                     table: Box::new(table),
                     index: Box::new(self.runtime(arg, Some(&Ty::Coset(coset)))?),
+                }
+            } else if let Some(Ty::VecR { .. }) = self.expr_ty(&table) {
+                let [axis] = args else {
+                    return Err(n.error("expected coordinate axis"));
+                };
+                ExprKind::VecCoord {
+                    vec: Box::new(table),
+                    axis: usize::try_from(integer(&constant(axis)?, axis)?)
+                        .map_err(|_| axis.error("invalid axis"))?,
                 }
             } else if let Some(Ty::Index(_)) = self.expr_ty(&table) {
                 let [axis] = args else {
@@ -2623,6 +2775,17 @@ impl Lower {
                 field: Box::new(self.runtime(f, None)?),
                 shift: vector(shift)?,
             },
+            ("bandlimited", [p, s]) => {
+                let poly = self.poly(p)?.1;
+                let samples = self.runtime(s, None)?;
+                let (lattice,window)=self.infer_sample_window(&samples).ok_or_else(||s.error("cannot infer continuous reconstruction window `W` from samples; pass `bandlimited(P, L, W, samples)` explicitly"))?;
+                ExprKind::BandlimitedMake {
+                    poly,
+                    lattice,
+                    window,
+                    samples: Box::new(samples),
+                }
+            }
             ("bandlimited", [p, l, w, s]) => ExprKind::BandlimitedMake {
                 poly: self.poly(p)?.1,
                 lattice: self.lattice(l)?,
@@ -2656,6 +2819,23 @@ impl Lower {
         };
         Ok(Expr::with_span(kind, n.span))
     }
+    fn infer_sample_window(&mut self, samples: &Expr) -> Option<(LatticeId, PolyExpr)> {
+        let Ty::Table { mut dom, .. } = self.expr_ty(samples)? else {
+            return None;
+        };
+        for _ in 0..32 {
+            let DomExpr::Ref { id, param_args } = dom else {
+                break;
+            };
+            let def = self.program.dom(id);
+            dom = def.expr.substitute_params(&def.params, &param_args);
+        }
+        if let DomExpr::PolyAtLattice { poly, lattice } = dom {
+            Some((lattice, poly))
+        } else {
+            None
+        }
+    }
     fn scalar_call(
         &mut self,
         n: &Node,
@@ -2664,6 +2844,7 @@ impl Lower {
         args: &[Node],
     ) -> Result<Expr> {
         let kind = match (name, args) {
+            ("e2pi" | "inv_e2pi", [a]) => self.phase(name, a)?,
             ("dot", [a, b]) => {
                 let (a, b) = if matches!(a.kind, Kind::List(_)) && !matches!(b.kind, Kind::List(_))
                 {
@@ -2712,6 +2893,7 @@ impl Lower {
                         | "re"
                         | "im"
                         | "norm"
+                        | "norm_sq"
                         | "float"
                         | "complex"
                 ) =>
@@ -2723,7 +2905,11 @@ impl Lower {
             }
             _ => ExprKind::Call {
                 func: name.into(),
-                param_args,
+                param_args: if let Some(f) = self.program.function(name) {
+                    self.reference_args(param_args, &f.params, n)?
+                } else {
+                    param_args
+                },
                 args: args
                     .iter()
                     .map(|a| self.runtime(a, None))
@@ -2743,6 +2929,7 @@ impl Lower {
             "re" => UnaryOp::Re,
             "im" => UnaryOp::Im,
             "norm" => UnaryOp::Norm,
+            "norm_sq" => UnaryOp::NormSq,
             "float" => UnaryOp::IntToFloat,
             _ => UnaryOp::FloatToComplex,
         };
@@ -2825,5 +3012,19 @@ fn constraint_text(n: &Node) -> Result<String> {
             constraint_text(b)?
         )),
         _ => Err(n.error("invalid congruence constraint")),
+    }
+}
+
+fn expected_layout(ty: Option<&Ty>) -> Option<LayoutHint> {
+    if let Some(Ty::Table { layout, .. }) = ty {
+        Some(layout.clone())
+    } else {
+        None
+    }
+}
+fn numeric_join(a: Ty, b: Ty) -> Ty {
+    match (&a, &b) {
+        (Ty::Int | Ty::Float, Ty::Complex) | (Ty::Int, Ty::Float) => b,
+        _ => a,
     }
 }

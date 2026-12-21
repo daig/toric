@@ -7,8 +7,8 @@ use poly_typeck::{TypeErrorKind, TypeckOptions, check_program};
 fn checked(source: &str) -> Program {
     let p = parse_program(source).unwrap_or_else(|errors| panic!("{errors:?}"));
     check_program(&isl::Context::new(), &p, TypeckOptions::default())
-        .unwrap_or_else(|errors| panic!("{errors:?}"));
-    p
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .elaborated
 }
 
 fn complex(value: &Value) -> Complex {
@@ -1184,5 +1184,269 @@ fn rich_diagnostic_aligns_gutter_to_last_label() {
     = note: detail
     = help: suggestion
 "
+    );
+}
+
+#[test]
+fn comparison_chains_and_refinement() {
+    use poly_ir::{BinaryOp, ExprKind};
+    let p = checked(
+        r"
+    fn bounded[n:Int | n >= 2 and n < 5]() -> Int { n }
+    fn guard[n:Int]() -> Int { if 2 <= n < 5 { bounded() } else { 0 } }
+    fn side_effect_expr() -> Float { 0.5 }
+    fn once() -> Bool { 0 <= side_effect_expr() <= 10 }
+    fn indicator(n:Int) -> Complex { if 0 <= n <= 1 { 1 } else { 0 } }
+    fn real(n:Int) -> Float { if 0 <= n <= 1 { 1 } else { 0 } }
+    ",
+    );
+    let ctx = isl::Context::new();
+    for n in 0..7 {
+        assert_eq!(
+            eval_function(&ctx, &p, "guard", &[n], &[]).unwrap(),
+            Value::Int(if (2..5).contains(&n) { n } else { 0 })
+        );
+        let arg = [Value::Int(n)];
+        let v = if n <= 1 { 1. } else { 0. };
+        assert_eq!(
+            eval_function(&ctx, &p, "indicator", &[], &arg).unwrap(),
+            Value::Complex(Complex::from_real(v))
+        );
+        assert_eq!(
+            eval_function(&ctx, &p, "real", &[], &arg).unwrap(),
+            Value::Float(v)
+        );
+    }
+    let ExprKind::Let {
+        name, value, body, ..
+    } = &p.function("once").unwrap().body.kind
+    else {
+        panic!("expected a shared comparison operand")
+    };
+    assert!(matches!(&value.kind,ExprKind::Call{func,..} if func=="side_effect_expr"));
+    let ExprKind::Binary(BinaryOp::And, left, right) = &body.kind else {
+        panic!("expected conjunction")
+    };
+    let (ExprKind::Binary(BinaryOp::Le, _, lhs), ExprKind::Binary(BinaryOp::Le, rhs, _)) =
+        (&left.kind, &right.kind)
+    else {
+        panic!("expected pairwise comparisons")
+    };
+    for operand in [lhs, rhs] {
+        assert!(matches!(&operand.kind,ExprKind::Var(var) if var==name));
+    }
+    assert_eq!(
+        eval_function(&ctx, &p, "once", &[], &[]).unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn powers_and_phases() {
+    let p = checked(
+        r"
+    fn squares[N:Int | N >= 1]() -> Int { closed_sum [i] in [0..N] @ Z^1 => i^2 }
+    fn powers(a:Int,b:Int) -> Int { -a^2 + (a+b)^5 }
+    fn large(x:Float) -> Float { x^64 }
+    fn phase(x:Float) -> Complex { e2pi(x) * x.inv_e2pi() }
+    fn constants() -> Float { tau + 0.5 + 1.25e-3 }
+    fn energy() -> Float { complex(3,4).norm_sq() }
+    fn unit(x:Complex) -> Complex { x^0 }
+    ",
+    );
+    let ctx = isl::Context::new();
+    assert_eq!(
+        eval_function(&ctx, &p, "squares", &[10], &[]).unwrap(),
+        Value::Int(285)
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "powers", &[], &[Value::Int(2), Value::Int(1)]).unwrap(),
+        Value::Int(239)
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "large", &[], &[Value::Float(2.)]).unwrap(),
+        Value::Float(2_f64.powi(64))
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "phase", &[], &[Value::Float(0.25)]).unwrap(),
+        Value::Complex(Complex::ONE)
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "constants", &[], &[]).unwrap(),
+        Value::Float(std::f64::consts::TAU + 0.5 + 1.25e-3)
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "energy", &[], &[]).unwrap(),
+        Value::Float(25.)
+    );
+}
+
+#[test]
+fn interval_geometry() {
+    let p = checked(
+        r"
+    space Hex2 = Space<2>::with_gram([[1,1/2],[1/2,1]]);
+    lattice H = Lattice::standard(Hex2);
+    poly HexBox = [-2..=2]^2 in Hex2;
+    poly Band = [-1/4..=1/4];
+    fn cube() -> Int { card([-1..=1]^3 @ Z^3) }
+    fn grid[N:Int]() -> Int { card([0..N]^2 @ Z^2) }
+    fn mixed[N:Int]() -> Int { card([0..N,-1..=1] @ Z^2) }
+    fn rational[t:Int]() -> Int { card([-t/2..=t/2] @ Z^1) }
+    fn energy() -> Float { closed_sum n in HexBox @ H => norm_sq(n) }
+    fn metric(v:Hex2) -> Float { norm_sq(v) }
+    fn moment(dir:Hex2) -> Float { closed_sum n in HexBox @ H => dot(n,dir)^2 }
+    ",
+    );
+    let ctx = isl::Context::new();
+    for (name, args, result) in [
+        ("cube", vec![], 27),
+        ("grid", vec![4], 16),
+        ("mixed", vec![4], 12),
+        ("rational", vec![5], 5),
+    ] {
+        assert_eq!(
+            eval_function(&ctx, &p, name, &args, &[]).unwrap(),
+            Value::Int(result)
+        );
+    }
+    assert_eq!(
+        eval_function(&ctx, &p, "energy", &[], &[]).unwrap(),
+        Value::Float(100.)
+    );
+}
+
+#[test]
+fn layouts_and_patterns() {
+    let p = checked(
+        r"
+    #[explain] #[layout(packed)] dom LowerTri[N:Int] = { [i,j]: Z^2 | 0 <= j <= i < N };
+    fn packed[N:Int | N>=1]() -> LowerTri => Int { for [i,j] in LowerTri => i+j }
+    fn packed_sum[N:Int | N>=1]() -> Int { let t=packed(); sum n in LowerTri => t[n.x,n.y] }
+    fn override[N:Int]() -> #[layout(affine)] LowerTri => Int { match n in LowerTri { | LowerTri => n.x, } }
+    fn nested() -> Int {
+        let _ = 12;
+        let (a,(b,_)) = (2,(3,4));
+        a+b
+    }
+    fn parts() -> Float {
+        let v = [3,6] / 3;
+        let [x,y] = v;
+        (x+y)+(v.x+v[1])
+    }
+    fn coords() -> Int { sum n in [0..3]^2 @ Z^2 => { let [x,_] = n; x+n.y } }
+    ",
+    );
+    let ctx = isl::Context::new();
+    assert_eq!(
+        eval_function(&ctx, &p, "packed_sum", &[3], &[]).unwrap(),
+        Value::Int(12)
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "parts", &[], &[]).unwrap(),
+        Value::Float(6.)
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "nested", &[], &[]).unwrap(),
+        Value::Int(5)
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "coords", &[], &[]).unwrap(),
+        Value::Int(18)
+    );
+}
+
+#[test]
+fn inferred_windows() {
+    let p = checked(
+        r"
+    poly Band = [-1/2..=1/2];
+    poly W = [-2..=2];
+    dom D = W @ Z^1;
+    dom Alias = D;
+    fn inline() -> Float { norm_sq(bandlimited(Band,for n in D => 1)) }
+    fn named() -> Float { let s=for n in Alias => 1; bandlimited(Band,s).norm_sq() }
+    fn joined() -> Float {
+        let s = match n in D { | [-2..0] @ Z^1 => 1, | [0..=2] @ Z^1 => 1.0, };
+        norm_sq(bandlimited(Band,s))
+    }
+    ",
+    );
+    let ctx = isl::Context::new();
+    for name in ["inline", "named", "joined"] {
+        assert_eq!(
+            eval_function(&ctx, &p, name, &[], &[]).unwrap(),
+            Value::Float(5.)
+        );
+    }
+}
+
+#[test]
+fn surface_errors() {
+    for (source, expected) in [
+        ("poly P = [0..missing];", "unknown constraint variable"),
+        ("poly P = [0..1] in R^2;", "dimension mismatch"),
+        ("poly P = [0..1]^0;", "positive dimension"),
+        ("fn bad(x:Int) -> Int { x^65 }", "power exponent"),
+        ("fn bad(x:Int) -> Int { x^-1 }", "power exponent"),
+        ("fn bad(x:Int) -> Int { x^x }", "power exponent"),
+        ("fn bad(x:Int) -> Int { x^(1/2) }", "power exponent"),
+        (
+            "#[layout(affine)] fn f() -> Int { 0 }",
+            "only valid on `dom`",
+        ),
+        (
+            "fn f() -> Float { let [x,y] = [1]; x }",
+            "pattern dimension",
+        ),
+        (
+            "fn f() -> Float { norm_sq(bandlimited([0..1], 1)) }",
+            "cannot infer continuous reconstruction window",
+        ),
+    ] {
+        let errors = parse_program(source).unwrap_err();
+        assert!(
+            errors.iter().any(|err| err.message.contains(expected)),
+            "{source} {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn phase_span() {
+    let source = "fn bad() -> Complex { closed_sum [k] in [0..4] @ Z^1 => e2pi(float(k * k)) }";
+    let rendered = rendered_failure(source);
+    let offset = source.find("k * k").unwrap();
+    assert!(
+        rendered.contains(&format!("| {}^^^^^ type error", " ".repeat(offset))),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn generated_names_and_parameter_substitution() {
+    let p = checked(
+        r"
+    fn hygiene(__let_0:Int) -> Int { let (a,b): (Int,Int) = (1,2); __let_0+a+b }
+    coset C = Z^2 / (2 * Z^2);
+    fn coset_parts() -> Float { let [a,b] = C::zero(); a+b }
+    fn shadow(tau:Float) -> Float { tau }
+    #[layout(packed)] #[explain] dom Line[N:Int] = [0..N] @ Z^1;
+    fn fill[N:Int | N>=1]() -> Line => Int { for [i] in Line => i }
+    fn last[M:Int | M>=1]() -> Int { let t=fill[M+1](); t[M] }
+    ",
+    );
+    let ctx = isl::Context::new();
+    assert_eq!(
+        eval_function(&ctx, &p, "hygiene", &[], &[Value::Int(7)]).unwrap(),
+        Value::Int(10)
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "shadow", &[], &[Value::Float(1.)]).unwrap(),
+        Value::Float(1.)
+    );
+    assert_eq!(
+        eval_function(&ctx, &p, "last", &[4], &[]).unwrap(),
+        Value::Int(4)
     );
 }

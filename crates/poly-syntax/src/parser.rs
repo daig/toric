@@ -114,7 +114,7 @@ impl Parser {
                 if bytes.get(i) == Some(&b'i') {
                     i += 1;
                 }
-            } else if let Some(op) = ["::", "=>", "->", "<=", ">=", "==", "!="]
+            } else if let Some(op) = ["::", "..=", "..", "=>", "->", "<=", ">=", "==", "!="]
                 .iter()
                 .find(|op| source[i..].starts_with(**op))
             {
@@ -293,6 +293,13 @@ impl Parser {
         }
         Ok(start)
     }
+    pub fn reserved_names(&self) -> std::collections::BTreeSet<String> {
+        self.tokens
+            .iter()
+            .filter(|t| t.text.starts_with("__"))
+            .map(|t| t.text.clone())
+            .collect()
+    }
     pub fn seek(&mut self, pos: usize) -> usize {
         std::mem::replace(&mut self.pos, pos)
     }
@@ -346,7 +353,7 @@ impl Parser {
                 let body = self.expr(0)?;
                 Kind::Comprehension(token, var, names, Box::new(domain), Box::new(body))
             }
-            "-" => Kind::Unary(token, Box::new(self.expr(10)?)),
+            "-" => Kind::Unary(token, Box::new(self.expr(11)?)),
             "not" | "!" => Kind::Unary(token, Box::new(self.expr(3)?)),
             "(" => {
                 let mut v = self.list(")")?;
@@ -430,8 +437,11 @@ impl Parser {
                     "&" | "\\" => 4,
                     "==" | "!=" | "<" | ">" | "<=" | ">=" => 5,
                     "@" => 6,
-                    "+" | "-" => 7,
-                    "*" | "/" | "%" => 8,
+                    "in" => 7,
+                    ".." | "..=" => 8,
+                    "+" | "-" => 9,
+                    "*" | "/" | "%" => 10,
+                    "^" => 12,
                     _ => break,
                 };
                 if prec < min {
