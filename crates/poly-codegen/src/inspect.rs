@@ -151,7 +151,11 @@ fn report(
                 let bounded = dom.is_bounded()?;
                 writeln!(out, "  bounded: {bounded}").unwrap();
                 if bounded {
-                    pieces(&mut out, "  card", &ehrhart_card(&dom)?, &scope.names)?;
+                    let mut card = ehrhart_card(&dom)?;
+                    if dom_mentions_fiber(&d.expr) {
+                        card = simplify_fiber_card(card, &scope.context)?;
+                    }
+                    pieces(&mut out, "  card", &card, &scope.display)?;
                 }
             }
             Target::Aff(id) => aff(&mut out, ctx, p, *id)?,
@@ -339,15 +343,114 @@ fn pieces(
     }
     Ok(())
 }
+
+// A boundary chamber may specialize the interior formula (e.g. N = 1).
+// Drop guards only after proving equality over the whole declared context,
+// including parameters where an empty fiber has no explicit piece.
+fn simplify_fiber_card(
+    card: isl::PwQPolynomial,
+    context: &isl::Set,
+) -> CodegenResult<isl::PwQPolynomial> {
+    if let Some((_, q)) = card.pieces().max_by_key(|(_, q)| !q.is_cst()) {
+        let candidate = isl::PwQPolynomial::from_qpolynomial(q);
+        if candidate
+            .clone()
+            .sub(&card)?
+            .intersect_params(context)?
+            .is_zero()
+        {
+            return Ok(candidate);
+        }
+    }
+    Ok(card)
+}
+
+fn dom_mentions_fiber(dom: &DomExpr) -> bool {
+    use DomExpr as D;
+    match dom {
+        D::Fiber { .. } => true,
+        D::Intersect(a, b) | D::Union(a, b) | D::Subtract(a, b) => {
+            dom_mentions_fiber(a) || dom_mentions_fiber(b)
+        }
+        D::Sublattice { dom, .. } | D::ShiftCoset { dom, .. } | D::Translate { dom, .. } => {
+            dom_mentions_fiber(dom)
+        }
+        D::Image { aff, dom } | D::Preimage { aff, dom } => {
+            dom_mentions_fiber(dom) || aff_mentions_fiber(aff)
+        }
+        D::Ref { .. }
+        | D::Presburger { .. }
+        | D::PolyAtLattice { .. }
+        | D::Empty(_)
+        | D::Universe(_) => false,
+    }
+}
+
+fn aff_mentions_fiber(aff: &AffExpr) -> bool {
+    use AffExpr as A;
+    match aff {
+        A::Ref { .. } => false,
+        A::Identity(dom) => dom_mentions_fiber(dom),
+        A::QuasiAffine { source, target, .. } => {
+            dom_mentions_fiber(source) || dom_mentions_fiber(target)
+        }
+        A::Piecewise {
+            source,
+            target,
+            arms,
+        } => {
+            dom_mentions_fiber(source)
+                || dom_mentions_fiber(target)
+                || arms
+                    .iter()
+                    .any(|(d, a)| dom_mentions_fiber(d) || aff_mentions_fiber(a))
+        }
+        A::Then(a, b) => aff_mentions_fiber(a) || aff_mentions_fiber(b),
+        A::Inverse(a) | A::OntoImage(a) => aff_mentions_fiber(a),
+        A::Restrict {
+            aff,
+            subdomain: dom,
+        }
+        | A::WithTarget { aff, target: dom } => aff_mentions_fiber(aff) || dom_mentions_fiber(dom),
+    }
+}
+
+fn clean_index_name(index: &str) -> &str {
+    index.strip_prefix("__poly_").unwrap_or(index)
+}
+
 struct Scope {
     names: Vec<String>,
+    display: Vec<String>,
     context: isl::Set,
 }
 impl Scope {
     fn new(ctx: &isl::Context, ps: &[ParamDecl], cs: &[ParamConstraint]) -> CodegenResult<Self> {
         let names = ps.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
         let context = build_param_context(ctx, &names, cs)?;
-        Ok(Self { names, context })
+        Ok(Self {
+            display: names.clone(),
+            names,
+            context,
+        })
+    }
+    fn with_context(&self, context: isl::Set) -> Self {
+        Self {
+            names: self.names.clone(),
+            display: self.display.clone(),
+            context,
+        }
+    }
+    fn with_index(&self, index: &str, dom: &Dom, params: &[String]) -> CodegenResult<Self> {
+        let context =
+            poly_typeck::extend_index_param_context(&self.context, &self.names, dom, params)?;
+        let mut inner = self.with_context(context);
+        inner.names.extend_from_slice(params);
+        let index = clean_index_name(index);
+        inner
+            .display
+            .extend((0..params.len()).map(|axis| format!("{index}.{axis}")));
+        Ok(inner)
     }
     fn resolve(&self, ctx: &isl::Context, p: &Program, d: &DomExpr) -> CodegenResult<Dom> {
         Ok(resolve_dom_expr(ctx, p, d, &self.names, &self.context)?)
@@ -419,13 +522,27 @@ impl<'a> Walker<'a> {
             E::LetParam { name, value, body } => {
                 self.walk(value, s)?;
                 if let Some(s) = s {
-                    let mut names = s.names.clone();
-                    names.push(name.clone());
                     let context = poly_typeck::extend_param_context(&s.context, name)?;
-                    self.walk(body, Some(&Scope { names, context }))?;
+                    let mut inner = s.with_context(context);
+                    inner.names.push(name.clone());
+                    inner.display.push(name.clone());
+                    self.walk(body, Some(&inner))?;
                 } else {
                     self.walk(body, None)?;
                 }
+            }
+            E::WithIndexParams {
+                index,
+                dom,
+                param_names,
+                body,
+            } => {
+                let Some(s) = s else {
+                    return self.walk(body, None);
+                };
+                let resolved = s.resolve(self.ctx, &self.checked.elaborated, dom)?;
+                let inner = s.with_index(index, &resolved, param_names)?;
+                self.walk(body, Some(&inner))?;
             }
             E::If {
                 cond,
@@ -436,20 +553,8 @@ impl<'a> Walker<'a> {
                 if let Some(s) = s {
                     let (yes, no) =
                         poly_typeck::refine_param_condition(self.ctx, &s.names, &s.context, cond)?;
-                    self.walk(
-                        then_br,
-                        Some(&Scope {
-                            names: s.names.clone(),
-                            context: yes,
-                        }),
-                    )?;
-                    self.walk(
-                        else_br,
-                        Some(&Scope {
-                            names: s.names.clone(),
-                            context: no,
-                        }),
-                    )?;
+                    self.walk(then_br, Some(&s.with_context(yes)))?;
+                    self.walk(else_br, Some(&s.with_context(no)))?;
                 } else {
                     self.walk(then_br, None)?;
                     self.walk(else_br, None)?;
@@ -486,6 +591,7 @@ impl<'a> Walker<'a> {
                 }
                 self.rec += 1;
             }
+            E::Card(dom) if dom_mentions_fiber(dom) => self.fiber_card(s, dom)?,
             E::ClosedSum { dom, .. } => self.closed(s, dom)?,
             E::FourierEval { arg, inverse, poly }
             | E::HausdorffFourierEval { arg, inverse, poly } => {
@@ -497,6 +603,18 @@ impl<'a> Walker<'a> {
             _ => self.children(e, s)?,
         }
         Ok(())
+    }
+    fn fiber_card(&mut self, s: Option<&Scope>, dom: &DomExpr) -> CodegenResult<()> {
+        let Some(s) = s else { return Ok(()) };
+        let p = &self.checked.elaborated;
+        let resolved = s.resolve(self.ctx, p, dom)?;
+        writeln!(self.out, "  - card {}", p.format_dom(dom)).unwrap();
+        pieces(
+            &mut self.out,
+            "    card",
+            &ehrhart_card(&resolved)?,
+            &s.display,
+        )
     }
     fn kernel(
         &mut self,
@@ -571,7 +689,6 @@ impl<'a> Walker<'a> {
             | E::AffIndex { table: a, .. }
             | E::Pullback { table: a, .. }
             | E::PushAdd { table: a, .. }
-            | E::WithIndexParams { body: a, .. }
             | E::CosetFor { body: a, .. }
             | E::CosetRuntimeSum { body: a, .. }
             | E::Sum { body: a, .. }
@@ -635,7 +752,7 @@ impl<'a> Walker<'a> {
         )
         .unwrap();
         let card = ehrhart_card(&dom)?;
-        pieces(out, "    card", &card, &s.names)?;
+        pieces(out, "    card", &card, &s.display)?;
         let count = math::integer_polynomial(&card, s.names.len(), 0, None)?;
         let alloc = crate::IntegerExpr::Add(
             storage
@@ -656,7 +773,7 @@ impl<'a> Walker<'a> {
         } else {
             writeln!(out, "    density: card / total allocation").unwrap();
         }
-        let coords = coord_names(dom.dim(), &s.names);
+        let coords = coord_names(dom.dim(), &s.display);
         if storage.split.is_some() {
             writeln!(out, "    indices use sublattice coordinates").unwrap();
         }
@@ -664,9 +781,9 @@ impl<'a> Walker<'a> {
             writeln!(
                 out,
                 "    buffer {b} alloc: {}\n      index({}): {}",
-                size.simplify().display_math(&s.names, &[]),
+                size.simplify().display_math(&s.display, &[]),
                 coords.join(", "),
-                index.simplify().display_math(&s.names, &coords)
+                index.simplify().display_math(&s.display, &coords)
             )
             .unwrap();
         }
@@ -688,7 +805,7 @@ impl<'a> Walker<'a> {
                 let Some(s) = s else { return Ok(()) };
                 let dom = s.resolve(self.ctx, p, expr)?;
                 let mut names = s.names.clone();
-                let mut display = names.clone();
+                let mut display = s.display.clone();
                 for (runtime, formal) in &info.scalar_parameters {
                     names.push(formal.clone());
                     display.push(runtime.clone());

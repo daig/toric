@@ -697,7 +697,7 @@ impl Compiler<'_> {
         let outputs = m.target().dim();
         // A dead branch has no pieces from which to extract coordinates.
         if m.source().is_empty()? || outputs == 0 {
-            return Ok(format!("vec![0i64; {outputs}]"));
+            return Ok(format!("[0i64; {outputs}]"));
         }
         let src_key = self.index_key(m.source().lattice(), arg, env)?;
         let pma = m.as_pw_multi_aff()?;
@@ -713,7 +713,7 @@ impl Compiler<'_> {
                 r#"i64::try_from({value}).expect("morphism coordinate overflow")"#
             ));
         }
-        let result = format!("vec![{}]", values.join(", "));
+        let result = format!("[{}]", values.join(", "));
         if inputs == 0 {
             // An unused empty array would have no element type to infer.
             return Ok(result);
@@ -791,7 +791,7 @@ impl Compiler<'_> {
             &dom,
             schedule.as_ref(),
             schedule_hint,
-            &format!("let v_{var} = k.to_vec(); let value = {value}; {buffer}.set(&k,value);"),
+            &format!("let v_{var} = k; let value = {value}; {buffer}.set(k,value);"),
         )?;
         Ok((
             format!("{{ let mut {buffer} = {init}; {statements} {buffer} }}"),
@@ -918,20 +918,23 @@ impl Compiler<'_> {
             } => self.character(primal, dual, *inverse, env),
             E::Unary(op, e) => self.unary(*op, e, env),
             E::Binary(op, a, b) => self.binary(*op, a, b, env),
-            E::Let { .. } | E::LetParam { .. } | E::If { .. } | E::Call { .. } | E::Assert(_) => {
-                self.binding_expr(expr, env)
-            }
+            E::Let { .. }
+            | E::LetParam { .. }
+            | E::WithIndexParams { .. }
+            | E::If { .. }
+            | E::Call { .. }
+            | E::Assert(_) => self.binding_expr(expr, env),
             E::TableFor { .. } | E::TableMatch { .. } | E::RecTable { .. } => {
                 self.table_expr(expr, env)
             }
             E::AffApply { aff, arg } => {
                 let coords = self.eval_morphism_coords(aff, arg, env)?;
                 let (_, target) = self.program.aff_endpoints(aff);
-                Ok((coords, Ty::Index(target)))
+                Ok((format!("({coords}).to_vec()"), Ty::Index(target)))
             }
-            E::WithIndexParams { .. } | E::Pullback { .. } | E::PushAdd { .. } => {
-                Err(unsupported("Phase 3 codegen stub"))
-            }
+            E::Pullback { .. } | E::PushAdd { .. } => Err(unsupported(
+                "unelaborated Pullback or PushAdd; run check_program first",
+            )),
             E::Index { table, index } | E::AffIndex { table, index, .. } => {
                 let (value, Ty::Table { dom, elem, .. }) = self.table_operand(table, env)? else {
                     return Err(unsupported("table index"));
@@ -991,7 +994,14 @@ impl Compiler<'_> {
                 let (v, t) = env
                     .get(n)
                     .ok_or_else(|| unsupported(format!("unknown variable {n}")))?;
-                (format!("{v}.clone()"), t.clone())
+                // Loop indices borrow the visitor's slice. Only first-class index
+                // values need owned coordinates, not lookups or promotions.
+                let value = if matches!(t, Ty::Index(_)) {
+                    format!("{v}.to_vec()")
+                } else {
+                    format!("{v}.clone()")
+                };
+                (value, t.clone())
             }
             VecLit { space, elements } => (
                 format!(
@@ -1302,7 +1312,7 @@ impl Compiler<'_> {
     }
 
     fn binding_expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
-        use ExprKind::{Assert, Call, If, Let, LetParam};
+        use ExprKind::{Assert, Call, If, Let, LetParam, WithIndexParams};
         Ok(match &expr.kind {
             Let {
                 name, value, body, ..
@@ -1323,6 +1333,34 @@ impl Compiler<'_> {
                 self.names.pop();
                 let (body, ty) = result?;
                 (format!("{{ let p_{name}: i64 = {value}; {body} }}"), ty)
+            }
+            WithIndexParams {
+                index,
+                dom,
+                param_names,
+                body,
+            } => {
+                let Some((v_idx, Ty::Index(_))) = env.get(index) else {
+                    return Err(unsupported(format!("expected index variable `{index}`")));
+                };
+                let resolved_dom = self.dom(dom)?;
+                let context = poly_typeck::extend_index_param_context(
+                    &self.context,
+                    &self.names,
+                    &resolved_dom,
+                    param_names,
+                )?;
+                let saved_len = self.names.len();
+                self.names.extend_from_slice(param_names);
+                let result = self.in_context(context, body, env);
+                self.names.truncate(saved_len);
+                let (body, ty) = result?;
+                let mut code = String::from("{ ");
+                for (axis, name) in param_names.iter().enumerate() {
+                    write!(code, "let p_{name}: i64 = {v_idx}[{axis}]; ").unwrap();
+                }
+                write!(code, "{body} }}").unwrap();
+                (code, ty)
             }
             If {
                 cond,
@@ -1414,7 +1452,7 @@ impl Compiler<'_> {
                     &domain,
                     None,
                     None,
-                    &format!("let v_{var}=k.to_vec(); total = total + {value};"),
+                    &format!("let v_{var}=k; total = total + {value};"),
                 )?;
                 (
                     format!(
