@@ -4,16 +4,20 @@ use poly_geom::{
     AmbientSpace, Complex, ConstraintRel, Lattice, ParamHalfSpace, Rat, RatMat, RatVec,
 };
 use poly_ir::{
-    ArgDecl, BinaryOp, CosetDef, CosetId, DomDef, DomExpr, DomId, Expr, ExprKind, FuncDef,
-    GeoPredicate, IndexExpr, LatticeDef, LatticeId, LatticeInvariantOp, LayoutHint, ParamAff,
-    ParamConstraint, ParamDecl, ParamStaticAssert, PolyDef, PolyExpr, PolyId, PresburgerExpr,
-    PresburgerPred, Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
+    ArgDecl, BinaryOp, CosetDef, CosetId, DomDef, DomExpr, DomId, ExplainTarget, Expr, ExprKind,
+    FuncDef, GeoPredicate, IndexExpr, LatticeDef, LatticeId, LatticeInvariantOp, LayoutHint,
+    ParamAff, ParamConstraint, ParamDecl, ParamStaticAssert, PolyDef, PolyExpr, PolyId,
+    PresburgerExpr, PresburgerPred, Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
 };
 use std::collections::BTreeMap;
 
-pub(crate) fn parse(parser: Parser) -> Result<Program> {
+pub(crate) fn parse(
+    parser: Parser,
+    errors: Vec<SyntaxError>,
+) -> std::result::Result<Program, Vec<SyntaxError>> {
     let mut lower = Lower {
         parser,
+        errors,
         program: Program::new(),
         params: Vec::new(),
         locals: BTreeMap::new(),
@@ -23,12 +27,23 @@ pub(crate) fn parse(parser: Parser) -> Result<Program> {
         kernels: BTreeMap::new(),
     };
     while !lower.parser.peek().is_empty() {
-        lower.declaration()?;
+        let start = lower.parser.pos();
+        if let Err(err) = lower.declaration() {
+            lower.errors.push(err);
+            lower.params.clear();
+            lower.clear_locals();
+            lower.parser.synchronize(start, true);
+        }
     }
-    Ok(lower.program)
+    if lower.errors.is_empty() {
+        Ok(lower.program)
+    } else {
+        Err(lower.errors)
+    }
 }
 
 struct Lower {
+    errors: Vec<SyntaxError>,
     parser: Parser,
     program: Program,
     params: Vec<ParamDecl>,
@@ -586,7 +601,6 @@ impl Lower {
         Ok(args)
     }
     #[allow(clippy::many_single_char_names)]
-    #[allow(clippy::too_many_lines)]
     fn poly(&mut self, n: &Node) -> Result<(SpaceId, PolyExpr)> {
         let (base, args) = match &n.kind {
             Kind::Index(base, args) => (base.as_ref(), args.as_slice()),
@@ -657,115 +671,125 @@ impl Lower {
                     },
                 ))
             }
-            Kind::Call(_, _) => {
-                let (name, args) = call(n)?;
-                if name == "conv" {
-                    let (space, vertices) = if let Some(first) = args.first() {
-                        if matches!(first.kind, Kind::List(_)) {
-                            let v = vector(first)?;
-                            (self.space_id(AmbientSpace::euclidean(v.len())), args)
-                        } else {
-                            (self.space(first)?, &args[1..])
-                        }
-                    } else {
-                        return Err(n.error("expected vertices"));
-                    };
-                    return Ok((
-                        space,
-                        PolyExpr::Vertices {
-                            space,
-                            vertices: vertices.iter().map(vector).collect::<Result<_>>()?,
-                        },
-                    ));
-                }
-                let [a] = args else {
-                    return Err(n.error("expected one polytope argument"));
-                };
-                if name == "voronoi" {
-                    let l = self.lattice(a)?;
-                    return Ok((self.program.lattice(l).space, PolyExpr::Voronoi(l)));
-                }
-                let (s, p) = self.poly(a)?;
-                let p = Box::new(p);
-                Ok((
-                    s,
-                    match name {
-                        "boundary" => PolyExpr::Boundary(p),
-                        "hull" | "convex_hull" => PolyExpr::ConvexHull(p),
-                        "polar" => PolyExpr::Polar(p),
-                        "interior" => PolyExpr::Interior(p),
-                        "rel_int" => PolyExpr::RelInt(p),
-                        "closure" => PolyExpr::Closure(p),
-                        "complement" => PolyExpr::Complement(p),
-                        _ => return Err(n.error("unknown polytope operator")),
-                    },
-                ))
-            }
-            Kind::Binary(op, a, b) => {
-                if op == "*" {
-                    let (s, p) = self.poly(b)?;
-                    let poly = Box::new(p);
-                    return Ok((
-                        s,
-                        if let Some(param) = a
-                            .atom()
-                            .filter(|name| self.params.iter().any(|p| p.name == *name))
-                        {
-                            PolyExpr::DilateParam {
-                                poly,
-                                param: param.into(),
-                            }
-                        } else {
-                            PolyExpr::Scale {
-                                poly,
-                                factor: constant(a)?,
-                            }
-                        },
-                    ));
-                }
-                let (s, p) = self.poly(a)?;
-                let p = Box::new(p);
-                if matches!(op.as_str(), "+" | "-") && matches!(b.kind, Kind::List(_)) {
-                    return Ok((
-                        s,
-                        PolyExpr::Translate {
-                            poly: p,
-                            shift: if op == "-" {
-                                vector(b)?.neg()
-                            } else {
-                                vector(b)?
-                            },
-                        },
-                    ));
-                }
-                if matches!(op.as_str(), "+" | "-")
-                    && let Some(var) = self.shift_var(b)
-                {
-                    return Ok((
-                        s,
-                        PolyExpr::ShiftCoset {
-                            poly: p,
-                            var,
-                            sign: if op == "-" { -1 } else { 1 },
-                        },
-                    ));
-                }
-                let (_, q) = self.poly(b)?;
-                let q = Box::new(q);
-                Ok((
-                    s,
-                    match op.as_str() {
-                        "+" => PolyExpr::MinkowskiSum(p, q),
-                        "-" => PolyExpr::MinkowskiDiff(p, q),
-                        "&" => PolyExpr::Intersect(p, q),
-                        "|" => PolyExpr::Union(p, q),
-                        "\\" => PolyExpr::Subtract(p, q),
-                        _ => return Err(n.error("invalid polytope operator")),
-                    },
-                ))
-            }
+            Kind::Call(..) => self.poly_call(n),
+            Kind::Binary(op, a, b) => self.poly_binary(n, op, a, b),
             _ => Err(n.error("expected polytope")),
         }
+    }
+
+    fn poly_call(&mut self, n: &Node) -> Result<(SpaceId, PolyExpr)> {
+        let (name, args) = call(n)?;
+        if name == "conv" {
+            let (space, vertices) = if let Some(first) = args.first() {
+                if matches!(first.kind, Kind::List(_)) {
+                    let v = vector(first)?;
+                    (self.space_id(AmbientSpace::euclidean(v.len())), args)
+                } else {
+                    (self.space(first)?, &args[1..])
+                }
+            } else {
+                return Err(n.error("expected vertices"));
+            };
+            return Ok((
+                space,
+                PolyExpr::Vertices {
+                    space,
+                    vertices: vertices.iter().map(vector).collect::<Result<_>>()?,
+                },
+            ));
+        }
+        let [a] = args else {
+            return Err(n.error("expected one polytope argument"));
+        };
+        if name == "voronoi" {
+            let l = self.lattice(a)?;
+            return Ok((self.program.lattice(l).space, PolyExpr::Voronoi(l)));
+        }
+        let (s, p) = self.poly(a)?;
+        let p = Box::new(p);
+        Ok((
+            s,
+            match name {
+                "boundary" => PolyExpr::Boundary(p),
+                "hull" | "convex_hull" => PolyExpr::ConvexHull(p),
+                "polar" => PolyExpr::Polar(p),
+                "interior" => PolyExpr::Interior(p),
+                "rel_int" => PolyExpr::RelInt(p),
+                "closure" => PolyExpr::Closure(p),
+                "complement" => PolyExpr::Complement(p),
+                _ => return Err(n.error("unknown polytope operator")),
+            },
+        ))
+    }
+    #[allow(clippy::many_single_char_names)]
+    fn poly_binary(
+        &mut self,
+        n: &Node,
+        op: &str,
+        a: &Node,
+        b: &Node,
+    ) -> Result<(SpaceId, PolyExpr)> {
+        if op == "*" {
+            let (s, p) = self.poly(b)?;
+            let poly = Box::new(p);
+            return Ok((
+                s,
+                if let Some(param) = a
+                    .atom()
+                    .filter(|name| self.params.iter().any(|p| p.name == *name))
+                {
+                    PolyExpr::DilateParam {
+                        poly,
+                        param: param.into(),
+                    }
+                } else {
+                    PolyExpr::Scale {
+                        poly,
+                        factor: constant(a)?,
+                    }
+                },
+            ));
+        }
+        let (s, p) = self.poly(a)?;
+        let p = Box::new(p);
+        if matches!(op, "+" | "-") && matches!(b.kind, Kind::List(_)) {
+            return Ok((
+                s,
+                PolyExpr::Translate {
+                    poly: p,
+                    shift: if op == "-" {
+                        vector(b)?.neg()
+                    } else {
+                        vector(b)?
+                    },
+                },
+            ));
+        }
+        if matches!(op, "+" | "-")
+            && let Some(var) = self.shift_var(b)
+        {
+            return Ok((
+                s,
+                PolyExpr::ShiftCoset {
+                    poly: p,
+                    var,
+                    sign: if op == "-" { -1 } else { 1 },
+                },
+            ));
+        }
+        let (_, q) = self.poly(b)?;
+        let q = Box::new(q);
+        Ok((
+            s,
+            match op {
+                "+" => PolyExpr::MinkowskiSum(p, q),
+                "-" => PolyExpr::MinkowskiDiff(p, q),
+                "&" => PolyExpr::Intersect(p, q),
+                "|" => PolyExpr::Union(p, q),
+                "\\" => PolyExpr::Subtract(p, q),
+                _ => return Err(n.error("invalid polytope operator")),
+            },
+        ))
     }
     fn shift_var(&self, n: &Node) -> Option<String> {
         let name = representative(n)?;
@@ -1027,12 +1051,77 @@ impl Lower {
         }
         Ok(())
     }
+    fn clear_locals(&mut self) {
+        self.coset_sum_vars.clear();
+        self.locals.clear();
+        self.coords.clear();
+        self.poly_locals.clear();
+        self.kernels.clear();
+    }
+
     fn declaration(&mut self) -> Result<()> {
-        let start = self.parser.span().start;
-        let kind = self.parser.take()?;
-        if kind == "static_assert" {
+        let mut explain = false;
+        while self.parser.eat("#") {
+            self.parser.expect("[")?;
+            let n = self.parser.expr(0)?;
+            self.parser.expect("]")?;
+            if n.atom() != Some("explain") {
+                return Err(n.error("unsupported top-level attribute"));
+            }
+            if explain {
+                return Err(n.error("duplicate #[explain] attribute"));
+            }
+            explain = true;
+        }
+        if self.parser.peek() == "static_assert" {
+            if explain {
+                return Err(self.parser.error("#[explain] is only valid on declarations (`space`, `lattice`, `coset`, `poly`, `dom`, `fn`)"));
+            }
+            let start = self.parser.span().start;
+            self.parser.take()?;
             return self.static_assertion(start);
         }
+        let target = self.named_declaration()?;
+        if explain {
+            self.program.add_explain(target);
+        }
+        Ok(())
+    }
+
+    fn space_constructor(n: &Node) -> Result<AmbientSpace> {
+        let (ctor, args) = call(n)?;
+        let space = if ctor == "Space::hexagonal_a2" && args.is_empty() {
+            AmbientSpace::hexagonal_a2()
+        } else if let Some((dim, method)) = ctor
+            .strip_prefix("Space<")
+            .and_then(|s| s.split_once(">::"))
+        {
+            let dim = dim
+                .parse::<usize>()
+                .map_err(|_| n.error("invalid dimension"))?;
+            if dim == 0 {
+                return Err(n.error("space dimension must be positive"));
+            }
+            match (method, args) {
+                ("euclidean", []) => AmbientSpace::euclidean(dim),
+                ("with_gram", [m]) => {
+                    let s = AmbientSpace::with_gram(matrix(m, false)?)
+                        .map_err(|e| n.error(e.to_string()))?;
+                    if s.dim() != dim {
+                        return Err(n.error("Gram dimension mismatch"));
+                    }
+                    s
+                }
+                _ => return Err(n.error("invalid space constructor")),
+            }
+        } else {
+            return Err(n.error("invalid space constructor"));
+        };
+        Ok(space)
+    }
+    fn named_declaration(&mut self) -> Result<ExplainTarget> {
+        let start = self.parser.span().start;
+        let kind = self.parser.take()?;
         let name = self.parser.name()?;
         let constraints = self.parameters()?;
         if matches!(kind.as_str(), "space" | "lattice" | "coset" | "type")
@@ -1044,43 +1133,18 @@ impl Lower {
             });
         }
         if kind == "fn" {
-            return self.function(name, constraints, start);
+            self.function(name.clone(), constraints, start)?;
+            return Ok(ExplainTarget::Func(name));
         }
         self.parser.expect("=")?;
         let n = self.parser.expr(0)?;
         self.parser.expect(";")?;
         let span = self.parser.since(start);
-        match kind.as_str() {
+        Ok(match kind.as_str() {
             "space" => {
-                let (ctor, args) = call(&n)?;
-                let space = if ctor == "Space::hexagonal_a2" && args.is_empty() {
-                    AmbientSpace::hexagonal_a2()
-                } else if let Some((dim, method)) = ctor
-                    .strip_prefix("Space<")
-                    .and_then(|s| s.split_once(">::"))
-                {
-                    let dim = dim
-                        .parse::<usize>()
-                        .map_err(|_| n.error("invalid dimension"))?;
-                    if dim == 0 {
-                        return Err(n.error("space dimension must be positive"));
-                    }
-                    match (method, args) {
-                        ("euclidean", []) => AmbientSpace::euclidean(dim),
-                        ("with_gram", [m]) => {
-                            let s = AmbientSpace::with_gram(matrix(m, false)?)
-                                .map_err(|e| n.error(e.to_string()))?;
-                            if s.dim() != dim {
-                                return Err(n.error("Gram dimension mismatch"));
-                            }
-                            s
-                        }
-                        _ => return Err(n.error("invalid space constructor")),
-                    }
-                } else {
-                    return Err(n.error("invalid space constructor"));
-                };
+                let space = Self::space_constructor(&n)?;
                 self.program.spaces.push(SpaceDef { name, space, span });
+                ExplainTarget::Space(SpaceId(self.program.spaces.len() - 1))
             }
             "type" | "coset" => {
                 let (superlattice, sublattice) = self.coset_pair(&n)?;
@@ -1090,6 +1154,7 @@ impl Lower {
                     sublattice,
                     span,
                 });
+                ExplainTarget::Coset(CosetId(self.program.cosets.len() - 1))
             }
             "lattice" => {
                 let lattice = self.lattice_value(&n)?;
@@ -1100,6 +1165,7 @@ impl Lower {
                     lattice,
                     span,
                 });
+                ExplainTarget::Lattice(LatticeId(self.program.lattices.len() - 1))
             }
             "poly" => {
                 let (space, expr) = self.poly(&n)?;
@@ -1111,6 +1177,7 @@ impl Lower {
                     expr,
                     span,
                 });
+                ExplainTarget::Poly(PolyId(self.program.polys.len() - 1))
             }
             "dom" => {
                 let (lattice, expr) = self.dom(&n)?;
@@ -1122,10 +1189,10 @@ impl Lower {
                     expr,
                     span,
                 });
+                ExplainTarget::Dom(DomId(self.program.doms.len() - 1))
             }
             _ => return Err(n.error("unknown declaration")),
-        }
-        Ok(())
+        })
     }
     fn attributes(&mut self) -> Result<(LayoutHint, Option<ScheduleHint>)> {
         let (layout, schedule, param) = self.block_attributes()?;
@@ -1144,6 +1211,9 @@ impl Lower {
             self.parser.expect("[")?;
             let n = self.parser.expr(0)?;
             self.parser.expect("]")?;
+            if n.atom() == Some("explain") {
+                return Err(n.error("#[explain] is only valid on top-level declarations"));
+            }
             if n.atom() == Some("param") {
                 if has_hint || self.parser.peek() == "#" {
                     return Err(n.error("#[param] is only valid on `let` bindings"));
@@ -1279,11 +1349,7 @@ impl Lower {
         param_constraints: Vec<ParamConstraint>,
         start: usize,
     ) -> Result<()> {
-        self.coset_sum_vars.clear();
-        self.locals.clear();
-        self.coords.clear();
-        self.poly_locals.clear();
-        self.kernels.clear();
+        self.clear_locals();
         self.parser.expect("(")?;
         let mut args = Vec::new();
         while !self.parser.eat(")") {
@@ -1380,6 +1446,22 @@ impl Lower {
         ))
     }
     fn block(&mut self, expected: Option<&Ty>) -> Result<Expr> {
+        loop {
+            let pos = self.parser.pos();
+            match self.block_item(expected) {
+                Ok(expr) => return Ok(expr),
+                Err(err) => {
+                    self.errors.push(err);
+                    self.parser.synchronize(pos, false);
+                    if matches!(self.parser.peek(), "}" | "") {
+                        return Ok(Expr::int(0));
+                    }
+                }
+            }
+        }
+    }
+
+    fn block_item(&mut self, expected: Option<&Ty>) -> Result<Expr> {
         let start = self.parser.span().start;
         let leading = self.parser.peek() == "#";
         let (layout, schedule, param) = self.block_attributes()?;
@@ -1413,10 +1495,10 @@ impl Lower {
                     && let Some((inverse, hausdorff)) = fourier_flags(kind)
                 {
                     let (space, poly) = self.poly(p)?;
+                    self.parser.expect(";")?;
                     let old_kernel = self
                         .kernels
                         .insert(name.clone(), (space, poly, inverse, hausdorff));
-                    self.parser.expect(";")?;
                     let body = self.block(expected)?;
                     self.kernels.remove(&name);
                     if let Some(kernel) = old_kernel {
@@ -1442,14 +1524,14 @@ impl Lower {
             else {
                 return Err(self.parser.error("rec requires a table type"));
             };
-            let outer = self.locals.insert(name.clone(), ty.clone());
             self.parser.expect("=")?;
             let (match_layout, match_schedule) = self.attributes()?;
             self.parser.expect("match")?;
             let (var, names, domain) = self.parser.pattern()?;
             let match_dom = self.pattern_dom(&names, &domain)?;
             self.parser.expect("{")?;
-            let arms = self.match_arms(&var, &names, &match_dom, Some(elem))?;
+            let outer = self.locals.insert(name.clone(), ty.clone());
+            let arms = self.match_arms(&var, &names, &match_dom, Some(elem));
             self.locals.remove(&name);
             if let Some(t) = outer {
                 self.locals.insert(name.clone(), t);
@@ -1460,7 +1542,7 @@ impl Lower {
                     elem_ty: elem.clone(),
                     var,
                     dom: Box::new(match_dom),
-                    arms,
+                    arms: arms?,
                     layout: if match_layout != LayoutHint::Affine {
                         match_layout
                     } else if layout != LayoutHint::Affine {
@@ -1542,6 +1624,11 @@ impl Lower {
     ) -> Result<Vec<(DomExpr, Expr)>> {
         let saved = (self.locals.clone(), self.coords.clone());
         self.bind(var, names, dom);
+        let result = self.parse_arms(expected);
+        (self.locals, self.coords) = saved;
+        result
+    }
+    fn parse_arms(&mut self, expected: Option<&Ty>) -> Result<Vec<(DomExpr, Expr)>> {
         let mut arms = Vec::new();
         while !self.parser.eat("}") {
             self.parser.expect("|")?;
@@ -1555,7 +1642,6 @@ impl Lower {
                 break;
             }
         }
-        (self.locals, self.coords) = saved;
         Ok(arms)
     }
     fn value(&mut self, expected: Option<&Ty>) -> Result<Expr> {
@@ -1622,8 +1708,9 @@ impl Lower {
             if op == "coset_sum" {
                 self.coset_sum_vars.insert(var.clone(), coset);
             }
-            let body = Box::new(lower_body(self)?);
+            let body = lower_body(self);
             (self.locals, self.coords, self.coset_sum_vars) = saved;
+            let body = Box::new(body?);
             match op {
                 "for" => ExprKind::CosetFor { var, coset, body },
                 "sum" => ExprKind::CosetRuntimeSum { var, coset, body },
@@ -1636,8 +1723,9 @@ impl Lower {
             let dom = self.pattern_dom(names, domain)?;
             self.bind(&var, names, &dom);
             self.coset_sum_vars.remove(&var);
-            let body = Box::new(lower_body(self)?);
+            let body = lower_body(self);
             (self.locals, self.coords, self.coset_sum_vars) = saved;
+            let body = Box::new(body?);
             match op {
                 "for" => ExprKind::TableFor {
                     var,
@@ -1693,7 +1781,6 @@ impl Lower {
         result
     }
 
-    #[allow(clippy::too_many_lines)]
     fn expr_ty(&mut self, e: &Expr) -> Option<Ty> {
         match &e.kind {
             ExprKind::Let {
@@ -1712,6 +1799,151 @@ impl Lower {
                     Ty::Float
                 })
             }
+            ExprKind::FacetSum {
+                facet_poly,
+                normal_var,
+                body,
+                ..
+            } => {
+                let space = self.program.poly(*facet_poly).space;
+                self.body_ty(normal_var, self.vector_ty(space), body)
+            }
+            ExprKind::Var(n) => self.locals.get(n).cloned(),
+            ExprKind::CosetOrder(_)
+            | ExprKind::IntLit(_)
+            | ExprKind::ParamRef(_)
+            | ExprKind::LatticeCoord { .. }
+            | ExprKind::PolyDim(_)
+            | ExprKind::Card(_) => Some(Ty::Int),
+            ExprKind::FloatLit(_)
+            | ExprKind::HausdorffVol(_)
+            | ExprKind::Vol(_)
+            | ExprKind::LatticeDet(_) => Some(Ty::Float),
+            ExprKind::CosetCharacter { .. }
+            | ExprKind::ComplexLit(_)
+            | ExprKind::HausdorffFourierEval { .. }
+            | ExprKind::FourierEval { .. }
+            | ExprKind::BandlimitedInner { .. }
+            | ExprKind::BandlimitedEval { .. } => Some(Ty::Complex),
+            ExprKind::BoolLit(_) => Some(Ty::Bool),
+            ExprKind::VecLit { space, elements } => Some(Ty::VecR {
+                space: *space,
+                dim: elements.len(),
+            }),
+            ExprKind::Unary(op, a) => match op {
+                UnaryOp::IntToFloat | UnaryOp::Re | UnaryOp::Im | UnaryOp::Norm => Some(Ty::Float),
+                UnaryOp::FloatToComplex | UnaryOp::ExpI => Some(Ty::Complex),
+                _ => self.expr_ty(a),
+            },
+            ExprKind::Binary(op, a, b) => self.binary_ty(*op, a, b),
+            ExprKind::If { then_br, .. } => self.expr_ty(then_br),
+            ExprKind::LetParam { body, .. }
+            | ExprKind::Sum { body, .. }
+            | ExprKind::ClosedSum { body, .. } => self.expr_ty(body),
+            ExprKind::Tuple(items) => Some(Ty::Tuple(
+                items
+                    .iter()
+                    .map(|item| self.expr_ty(item))
+                    .collect::<Option<_>>()?,
+            )),
+            ExprKind::TupleField(tuple, axis) => match self.expr_ty(tuple)? {
+                Ty::Tuple(items) => items.get(*axis).cloned(),
+                _ => None,
+            },
+            ExprKind::Call { func, .. } => self.program.function(func).map(|f| f.ret_ty.clone()),
+            ExprKind::RecTable { .. }
+            | ExprKind::TableMatch { .. }
+            | ExprKind::TableFor { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::IndexToVecR(_)
+            | ExprKind::CosetIndex { .. }
+            | ExprKind::CosetLit { .. }
+            | ExprKind::CosetProject { .. }
+            | ExprKind::CosetZero(_)
+            | ExprKind::CosetToVecR(_)
+            | ExprKind::CosetFor { .. }
+            | ExprKind::CosetRuntimeSum { .. }
+            | ExprKind::CosetStaticSum { .. } => self.domain_expr_ty(e),
+            ExprKind::BandlimitedMake { .. }
+            | ExprKind::BandlimitedSamples(_)
+            | ExprKind::BandlimitedMulResample { .. }
+            | ExprKind::BandlimitedScale { .. }
+            | ExprKind::BandlimitedAdd { .. }
+            | ExprKind::BandlimitedResample { .. }
+            | ExprKind::BandlimitedModulate { .. } => self.bandlimited_ty(e),
+        }
+    }
+    fn domain_expr_ty(&mut self, e: &Expr) -> Option<Ty> {
+        match &e.kind {
+            ExprKind::CosetLit { coset, .. }
+            | ExprKind::CosetProject { coset, .. }
+            | ExprKind::CosetZero(coset) => Some(Ty::Coset(*coset)),
+            ExprKind::CosetToVecR(e) => {
+                let Ty::Coset(id) = self.expr_ty(e)? else {
+                    return None;
+                };
+                Some(
+                    self.vector_ty(
+                        self.program
+                            .lattice(self.program.coset(id).superlattice)
+                            .space,
+                    ),
+                )
+            }
+            ExprKind::CosetFor { var, coset, body } => Some(Ty::CosetTable {
+                coset: *coset,
+                elem: Box::new(self.body_ty(var, Ty::Coset(*coset), body)?),
+            }),
+            ExprKind::CosetRuntimeSum { var, coset, body }
+            | ExprKind::CosetStaticSum { var, coset, body } => {
+                self.body_ty(var, Ty::Coset(*coset), body)
+            }
+            ExprKind::IndexToVecR(n) => {
+                if let Some(Ty::Index(d)) = self.locals.get(n) {
+                    let l = self.program.lattice(self.dom_lattice(d));
+                    Some(Ty::VecR {
+                        space: l.space,
+                        dim: l.lattice.dim(),
+                    })
+                } else {
+                    None
+                }
+            }
+            ExprKind::RecTable {
+                dom,
+                elem_ty,
+                layout,
+                ..
+            } => Some(Ty::Table {
+                dom: (**dom).clone(),
+                elem: elem_ty.clone(),
+                layout: layout.clone(),
+            }),
+            ExprKind::TableMatch {
+                dom, arms, layout, ..
+            } => Some(Ty::Table {
+                dom: dom.clone(),
+                elem: Box::new(self.expr_ty(&arms.first()?.1)?),
+                layout: layout.clone(),
+            }),
+            ExprKind::TableFor {
+                dom, body, layout, ..
+            } => Some(Ty::Table {
+                dom: dom.clone(),
+                elem: Box::new(self.expr_ty(body)?),
+                layout: layout.clone(),
+            }),
+            ExprKind::CosetIndex { table, .. } | ExprKind::Index { table, .. } => {
+                match self.expr_ty(table)? {
+                    Ty::CosetTable { elem, .. } | Ty::Table { elem, .. } => Some(*elem),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn bandlimited_ty(&mut self, e: &Expr) -> Option<Ty> {
+        match &e.kind {
             ExprKind::BandlimitedScale { field, .. } => self.expr_ty(field),
             ExprKind::BandlimitedAdd { lhs, rhs, .. } => {
                 band_sum(self.expr_ty(lhs)?, self.expr_ty(rhs)?)
@@ -1744,145 +1976,6 @@ impl Lower {
                     window,
                 })
             }
-            ExprKind::FacetSum {
-                facet_poly,
-                normal_var,
-                body,
-                ..
-            } => {
-                let space = self.program.poly(*facet_poly).space;
-                self.body_ty(normal_var, self.vector_ty(space), body)
-            }
-            ExprKind::RecTable {
-                dom,
-                elem_ty,
-                layout,
-                ..
-            } => Some(Ty::Table {
-                dom: (**dom).clone(),
-                elem: elem_ty.clone(),
-                layout: layout.clone(),
-            }),
-            ExprKind::Var(n) => self.locals.get(n).cloned(),
-            ExprKind::CosetLit { coset, .. }
-            | ExprKind::CosetProject { coset, .. }
-            | ExprKind::CosetZero(coset) => Some(Ty::Coset(*coset)),
-            ExprKind::CosetToVecR(e) => {
-                let Ty::Coset(id) = self.expr_ty(e)? else {
-                    return None;
-                };
-                Some(
-                    self.vector_ty(
-                        self.program
-                            .lattice(self.program.coset(id).superlattice)
-                            .space,
-                    ),
-                )
-            }
-            ExprKind::CosetFor { var, coset, body } => Some(Ty::CosetTable {
-                coset: *coset,
-                elem: Box::new(self.body_ty(var, Ty::Coset(*coset), body)?),
-            }),
-            ExprKind::CosetRuntimeSum { var, coset, body }
-            | ExprKind::CosetStaticSum { var, coset, body } => {
-                self.body_ty(var, Ty::Coset(*coset), body)
-            }
-            ExprKind::CosetOrder(_)
-            | ExprKind::IntLit(_)
-            | ExprKind::ParamRef(_)
-            | ExprKind::LatticeCoord { .. }
-            | ExprKind::PolyDim(_)
-            | ExprKind::Card(_) => Some(Ty::Int),
-            ExprKind::FloatLit(_)
-            | ExprKind::HausdorffVol(_)
-            | ExprKind::Vol(_)
-            | ExprKind::LatticeDet(_) => Some(Ty::Float),
-            ExprKind::CosetCharacter { .. }
-            | ExprKind::ComplexLit(_)
-            | ExprKind::HausdorffFourierEval { .. }
-            | ExprKind::FourierEval { .. }
-            | ExprKind::BandlimitedInner { .. }
-            | ExprKind::BandlimitedEval { .. } => Some(Ty::Complex),
-            ExprKind::BoolLit(_) => Some(Ty::Bool),
-            ExprKind::IndexToVecR(n) => {
-                if let Some(Ty::Index(d)) = self.locals.get(n) {
-                    let l = self.program.lattice(self.dom_lattice(d));
-                    Some(Ty::VecR {
-                        space: l.space,
-                        dim: l.lattice.dim(),
-                    })
-                } else {
-                    None
-                }
-            }
-            ExprKind::VecLit { space, elements } => Some(Ty::VecR {
-                space: *space,
-                dim: elements.len(),
-            }),
-            ExprKind::CosetIndex { table, .. } | ExprKind::Index { table, .. } => {
-                match self.expr_ty(table)? {
-                    Ty::CosetTable { elem, .. } | Ty::Table { elem, .. } => Some(*elem),
-                    _ => None,
-                }
-            }
-            ExprKind::Unary(op, a) => match op {
-                UnaryOp::IntToFloat | UnaryOp::Re | UnaryOp::Im | UnaryOp::Norm => Some(Ty::Float),
-                UnaryOp::FloatToComplex | UnaryOp::ExpI => Some(Ty::Complex),
-                _ => self.expr_ty(a),
-            },
-            ExprKind::Binary(op, a, b) => {
-                if *op == BinaryOp::Dot {
-                    Some(Ty::Float)
-                } else if matches!(
-                    op,
-                    BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge
-                        | BinaryOp::And
-                        | BinaryOp::Or
-                ) {
-                    Some(Ty::Bool)
-                } else if *op == BinaryOp::VecScale {
-                    self.expr_ty(b)
-                } else {
-                    let a = self.expr_ty(a)?;
-                    let b = self.expr_ty(b)?;
-                    if matches!(a, Ty::Bandlimited { .. }) || matches!(b, Ty::Bandlimited { .. }) {
-                        return match op {
-                            BinaryOp::Add | BinaryOp::Sub => band_sum(a, b),
-                            BinaryOp::Mul | BinaryOp::Div => {
-                                Some(if matches!(a, Ty::Bandlimited { .. }) {
-                                    a
-                                } else {
-                                    b
-                                })
-                            }
-                            _ => None,
-                        };
-                    }
-                    if a == Ty::Complex || b == Ty::Complex {
-                        Some(Ty::Complex)
-                    } else if a == Ty::Float || b == Ty::Float {
-                        Some(Ty::Float)
-                    } else {
-                        Some(a)
-                    }
-                }
-            }
-            ExprKind::If { then_br, .. } => self.expr_ty(then_br),
-            ExprKind::LetParam { body, .. }
-            | ExprKind::Sum { body, .. }
-            | ExprKind::ClosedSum { body, .. } => self.expr_ty(body),
-            ExprKind::TableMatch {
-                dom, arms, layout, ..
-            } => Some(Ty::Table {
-                dom: dom.clone(),
-                elem: Box::new(self.expr_ty(&arms.first()?.1)?),
-                layout: layout.clone(),
-            }),
             ExprKind::BandlimitedMulResample {
                 lhs,
                 rhs,
@@ -1912,24 +2005,6 @@ impl Lower {
                     },
                 })
             }
-            ExprKind::TableFor {
-                dom, body, layout, ..
-            } => Some(Ty::Table {
-                dom: dom.clone(),
-                elem: Box::new(self.expr_ty(body)?),
-                layout: layout.clone(),
-            }),
-            ExprKind::Tuple(items) => Some(Ty::Tuple(
-                items
-                    .iter()
-                    .map(|item| self.expr_ty(item))
-                    .collect::<Option<_>>()?,
-            )),
-            ExprKind::TupleField(tuple, axis) => match self.expr_ty(tuple)? {
-                Ty::Tuple(items) => items.get(*axis).cloned(),
-                _ => None,
-            },
-            ExprKind::Call { func, .. } => self.program.function(func).map(|f| f.ret_ty.clone()),
             ExprKind::BandlimitedSamples(field) => match self.expr_ty(field)? {
                 Ty::Bandlimited {
                     lattice, window, ..
@@ -1953,6 +2028,47 @@ impl Lower {
                 lattice: *lattice,
                 window: window.clone(),
             }),
+            _ => None,
+        }
+    }
+    fn binary_ty(&mut self, op: BinaryOp, a: &Expr, b: &Expr) -> Option<Ty> {
+        if op == BinaryOp::Dot {
+            Some(Ty::Float)
+        } else if matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or
+        ) {
+            Some(Ty::Bool)
+        } else if op == BinaryOp::VecScale {
+            self.expr_ty(b)
+        } else {
+            let a = self.expr_ty(a)?;
+            let b = self.expr_ty(b)?;
+            if matches!(a, Ty::Bandlimited { .. }) || matches!(b, Ty::Bandlimited { .. }) {
+                return match op {
+                    BinaryOp::Add | BinaryOp::Sub => band_sum(a, b),
+                    BinaryOp::Mul | BinaryOp::Div => Some(if matches!(a, Ty::Bandlimited { .. }) {
+                        a
+                    } else {
+                        b
+                    }),
+                    _ => None,
+                };
+            }
+            if a == Ty::Complex || b == Ty::Complex {
+                Some(Ty::Complex)
+            } else if a == Ty::Float || b == Ty::Float {
+                Some(Ty::Float)
+            } else {
+                Some(a)
+            }
         }
     }
     fn promote(&mut self, e: Expr) -> Expr {
@@ -2118,7 +2234,6 @@ impl Lower {
     fn runtime(&mut self, n: &Node, expected: Option<&Ty>) -> Result<Expr> {
         self.runtime_with_layout(n, expected, LayoutHint::Affine)
     }
-    #[allow(clippy::too_many_lines)]
     fn runtime_with_layout(
         &mut self,
         n: &Node,
@@ -2126,40 +2241,7 @@ impl Lower {
         layout: LayoutHint,
     ) -> Result<Expr> {
         let kind = match &n.kind {
-            Kind::Atom(s) => {
-                if let Some((var, axis)) = self.coords.get(s) {
-                    ExprKind::LatticeCoord {
-                        var: var.clone(),
-                        axis: *axis,
-                    }
-                } else if self.locals.contains_key(s) {
-                    ExprKind::Var(s.clone())
-                } else if self.poly_locals.contains_key(s) {
-                    return Err(n.error("expected a runtime value, found a facet polytope"));
-                } else if self.params.iter().any(|p| p.name == *s) {
-                    ExprKind::ParamRef(s.clone())
-                } else if s == "true" || s == "false" {
-                    ExprKind::BoolLit(s == "true")
-                } else if s == "pi" {
-                    ExprKind::FloatLit(std::f64::consts::PI)
-                } else if s == "i" {
-                    ExprKind::ComplexLit(Complex::new(0., 1.))
-                } else if let Some(im) = s.strip_suffix('i').and_then(|x| x.parse::<f64>().ok()) {
-                    ExprKind::ComplexLit(Complex::new(0., im))
-                } else if let Ok(i) = s.parse::<i64>() {
-                    if expected == Some(&Ty::Float) {
-                        ExprKind::FloatLit(i as f64)
-                    } else {
-                        ExprKind::IntLit(i)
-                    }
-                } else if let Ok(f) = s.parse::<f64>() {
-                    ExprKind::FloatLit(f)
-                } else if s.starts_with(|c: char| c.is_ascii_digit()) {
-                    return Err(n.error("invalid numeric literal"));
-                } else {
-                    ExprKind::Var(s.clone())
-                }
-            }
+            Kind::Atom(s) => self.runtime_atom(n, s, expected)?,
             Kind::Unary(op, a) => ExprKind::Unary(
                 if op == "-" {
                     UnaryOp::Neg
@@ -2168,65 +2250,7 @@ impl Lower {
                 },
                 Box::new(self.runtime(a, expected)?),
             ),
-            Kind::Binary(op, a, b) => {
-                let scalar_expected = expected.filter(|t| matches!(t, Ty::Float | Ty::Complex));
-                let lhs = self.runtime(
-                    a,
-                    expected
-                        .filter(|t| matches!(t, Ty::VecR { .. }))
-                        .or(scalar_expected),
-                )?;
-                let lhs_ty = self.expr_ty(&lhs);
-                let rhs_hint = match &lhs_ty {
-                    Some(Ty::Index(dom)) => {
-                        Some(self.vector_ty(self.program.lattice(self.dom_lattice(dom)).space))
-                    }
-                    Some(Ty::VecR { .. }) => lhs_ty.clone(),
-                    _ => None,
-                };
-                let rhs = self.runtime(b, rhs_hint.as_ref().or(scalar_expected))?;
-                let (mut a, mut b) = if matches!(lhs_ty, Some(Ty::Coset(_)))
-                    && matches!(self.expr_ty(&rhs), Some(Ty::Coset(_)))
-                    && !matches!(expected, Some(Ty::VecR { .. }))
-                {
-                    (lhs, rhs)
-                } else {
-                    (self.promote(lhs), self.promote(rhs))
-                };
-                let at = self.expr_ty(&a);
-                let bt = self.expr_ty(&b);
-                if at == Some(Ty::Int) && bt == Some(Ty::Float) {
-                    a = Expr::unary(UnaryOp::IntToFloat, a);
-                }
-                if bt == Some(Ty::Int) && at == Some(Ty::Float) {
-                    b = Expr::unary(UnaryOp::IntToFloat, b);
-                }
-                let op = match op.as_str() {
-                    "+" if matches!(at, Some(Ty::VecR { .. })) => BinaryOp::VecAdd,
-                    "-" if matches!(at, Some(Ty::VecR { .. })) => BinaryOp::VecSub,
-                    "*" if matches!(bt, Some(Ty::VecR { .. })) => {
-                        if at == Some(Ty::Int) {
-                            a = Expr::unary(UnaryOp::IntToFloat, a);
-                        }
-                        BinaryOp::VecScale
-                    }
-                    "+" => BinaryOp::Add,
-                    "-" => BinaryOp::Sub,
-                    "*" => BinaryOp::Mul,
-                    "/" => BinaryOp::Div,
-                    "%" => BinaryOp::Mod,
-                    "==" => BinaryOp::Eq,
-                    "!=" => BinaryOp::Ne,
-                    "<" => BinaryOp::Lt,
-                    "<=" => BinaryOp::Le,
-                    ">" => BinaryOp::Gt,
-                    ">=" => BinaryOp::Ge,
-                    "and" => BinaryOp::And,
-                    "or" => BinaryOp::Or,
-                    _ => return Err(n.error("invalid runtime operator")),
-                };
-                ExprKind::Binary(op, Box::new(a), Box::new(b))
-            }
+            Kind::Binary(op, a, b) => self.runtime_binary(n, op, a, b, expected)?,
             Kind::List(items) => {
                 let space = if let Some(Ty::VecR { space, .. }) = expected {
                     *space
@@ -2263,69 +2287,10 @@ impl Lower {
                     ExprKind::TupleField(Box::new(self.runtime(base, None)?), axis)
                 }
             }
-            Kind::Index(base, args) => {
-                let table = self.runtime(base, None)?;
-                if let Some(Ty::CosetTable { coset, .. }) = self.expr_ty(&table) {
-                    let [arg] = args.as_slice() else {
-                        return Err(n.error("expected one coset index"));
-                    };
-                    ExprKind::CosetIndex {
-                        table: Box::new(table),
-                        index: Box::new(self.runtime(arg, Some(&Ty::Coset(coset)))?),
-                    }
-                } else if let Some(Ty::Index(_)) = self.expr_ty(&table) {
-                    let [axis] = args.as_slice() else {
-                        return Err(n.error("expected coordinate axis"));
-                    };
-                    ExprKind::LatticeCoord {
-                        var: base
-                            .atom()
-                            .ok_or_else(|| n.error("expected index variable"))?
-                            .into(),
-                        axis: usize::try_from(integer(&constant(axis)?, axis)?)
-                            .map_err(|_| axis.error("invalid axis"))?,
-                    }
-                } else {
-                    let Some(Ty::Table { dom, .. }) = self.expr_ty(&table) else {
-                        return Err(n.error("expected table"));
-                    };
-                    let target_lattice = &self.program.lattice(self.dom_lattice(&dom)).lattice;
-                    ExprKind::Index {
-                        table: Box::new(table),
-                        index: self.index(args, target_lattice, n.span)?,
-                    }
-                }
-            }
+            Kind::Index(base, args) => self.runtime_index(n, base, args)?,
             Kind::Call(base, args) => return self.runtime_call(n, base, args),
             Kind::FacetSum(facet, normal, source, body) => {
-                let (space, poly) = self.poly(source)?;
-                let name = format!(
-                    "__facet_{}_{}_{facet}",
-                    self.program.polys.len(),
-                    n.span.start
-                );
-                let facet_poly = self
-                    .program
-                    .add_poly(name, space, vec![], PolyExpr::Empty(space));
-                let saved = (
-                    self.locals.clone(),
-                    self.coords.clone(),
-                    self.poly_locals.clone(),
-                );
-                self.coords.remove(facet);
-                self.coords.remove(normal);
-                self.locals.remove(facet);
-                self.poly_locals.remove(normal);
-                self.poly_locals.insert(facet.clone(), (space, facet_poly));
-                self.locals.insert(normal.clone(), self.vector_ty(space));
-                let body = self.runtime(body, expected);
-                (self.locals, self.coords, self.poly_locals) = saved;
-                ExprKind::FacetSum {
-                    poly,
-                    facet_poly,
-                    normal_var: normal.clone(),
-                    body: Box::new(body?),
-                }
+                self.facet_sum(n, facet, normal, source, body, expected)?
             }
             Kind::Comprehension(op, var, names, domain, body) => {
                 self.comprehension(op, (var, names, domain), Some(body), expected, layout)?
@@ -2360,6 +2325,180 @@ impl Lower {
         }
         Ok(e)
     }
+
+    fn runtime_atom(&self, n: &Node, s: &str, expected: Option<&Ty>) -> Result<ExprKind> {
+        Ok(if let Some((var, axis)) = self.coords.get(s) {
+            ExprKind::LatticeCoord {
+                var: var.clone(),
+                axis: *axis,
+            }
+        } else if self.locals.contains_key(s) {
+            ExprKind::Var(s.into())
+        } else if self.poly_locals.contains_key(s) {
+            return Err(n.error("expected a runtime value, found a facet polytope"));
+        } else if self.params.iter().any(|p| p.name == s) {
+            ExprKind::ParamRef(s.into())
+        } else if s == "true" || s == "false" {
+            ExprKind::BoolLit(s == "true")
+        } else if s == "pi" {
+            ExprKind::FloatLit(std::f64::consts::PI)
+        } else if s == "i" {
+            ExprKind::ComplexLit(Complex::new(0., 1.))
+        } else if let Some(im) = s.strip_suffix('i').and_then(|x| x.parse::<f64>().ok()) {
+            ExprKind::ComplexLit(Complex::new(0., im))
+        } else if let Ok(i) = s.parse::<i64>() {
+            if expected == Some(&Ty::Float) {
+                ExprKind::FloatLit(i as f64)
+            } else {
+                ExprKind::IntLit(i)
+            }
+        } else if let Ok(f) = s.parse::<f64>() {
+            ExprKind::FloatLit(f)
+        } else if s.starts_with(|c: char| c.is_ascii_digit()) {
+            return Err(n.error("invalid numeric literal"));
+        } else {
+            ExprKind::Var(s.into())
+        })
+    }
+    fn runtime_binary(
+        &mut self,
+        n: &Node,
+        op: &str,
+        a: &Node,
+        b: &Node,
+        expected: Option<&Ty>,
+    ) -> Result<ExprKind> {
+        let scalar_expected = expected.filter(|t| matches!(t, Ty::Float | Ty::Complex));
+        let lhs = self.runtime(
+            a,
+            expected
+                .filter(|t| matches!(t, Ty::VecR { .. }))
+                .or(scalar_expected),
+        )?;
+        let lhs_ty = self.expr_ty(&lhs);
+        let rhs_hint = match &lhs_ty {
+            Some(Ty::Index(dom)) => {
+                Some(self.vector_ty(self.program.lattice(self.dom_lattice(dom)).space))
+            }
+            Some(Ty::VecR { .. }) => lhs_ty.clone(),
+            _ => None,
+        };
+        let rhs = self.runtime(b, rhs_hint.as_ref().or(scalar_expected))?;
+        let (mut a, mut b) = if matches!(lhs_ty, Some(Ty::Coset(_)))
+            && matches!(self.expr_ty(&rhs), Some(Ty::Coset(_)))
+            && !matches!(expected, Some(Ty::VecR { .. }))
+        {
+            (lhs, rhs)
+        } else {
+            (self.promote(lhs), self.promote(rhs))
+        };
+        let at = self.expr_ty(&a);
+        let bt = self.expr_ty(&b);
+        if at == Some(Ty::Int) && bt == Some(Ty::Float) {
+            a = Expr::unary(UnaryOp::IntToFloat, a);
+        }
+        if bt == Some(Ty::Int) && at == Some(Ty::Float) {
+            b = Expr::unary(UnaryOp::IntToFloat, b);
+        }
+        let op = match op {
+            "+" if matches!(at, Some(Ty::VecR { .. })) => BinaryOp::VecAdd,
+            "-" if matches!(at, Some(Ty::VecR { .. })) => BinaryOp::VecSub,
+            "*" if matches!(bt, Some(Ty::VecR { .. })) => {
+                if at == Some(Ty::Int) {
+                    a = Expr::unary(UnaryOp::IntToFloat, a);
+                }
+                BinaryOp::VecScale
+            }
+            "+" => BinaryOp::Add,
+            "-" => BinaryOp::Sub,
+            "*" => BinaryOp::Mul,
+            "/" => BinaryOp::Div,
+            "%" => BinaryOp::Mod,
+            "==" => BinaryOp::Eq,
+            "!=" => BinaryOp::Ne,
+            "<" => BinaryOp::Lt,
+            "<=" => BinaryOp::Le,
+            ">" => BinaryOp::Gt,
+            ">=" => BinaryOp::Ge,
+            "and" => BinaryOp::And,
+            "or" => BinaryOp::Or,
+            _ => return Err(n.error("invalid runtime operator")),
+        };
+        Ok(ExprKind::Binary(op, Box::new(a), Box::new(b)))
+    }
+    fn runtime_index(&mut self, n: &Node, base: &Node, args: &[Node]) -> Result<ExprKind> {
+        let table = self.runtime(base, None)?;
+        Ok(
+            if let Some(Ty::CosetTable { coset, .. }) = self.expr_ty(&table) {
+                let [arg] = args else {
+                    return Err(n.error("expected one coset index"));
+                };
+                ExprKind::CosetIndex {
+                    table: Box::new(table),
+                    index: Box::new(self.runtime(arg, Some(&Ty::Coset(coset)))?),
+                }
+            } else if let Some(Ty::Index(_)) = self.expr_ty(&table) {
+                let [axis] = args else {
+                    return Err(n.error("expected coordinate axis"));
+                };
+                ExprKind::LatticeCoord {
+                    var: base
+                        .atom()
+                        .ok_or_else(|| n.error("expected index variable"))?
+                        .into(),
+                    axis: usize::try_from(integer(&constant(axis)?, axis)?)
+                        .map_err(|_| axis.error("invalid axis"))?,
+                }
+            } else {
+                let Some(Ty::Table { dom, .. }) = self.expr_ty(&table) else {
+                    return Err(n.error("expected table"));
+                };
+                let target_lattice = &self.program.lattice(self.dom_lattice(&dom)).lattice;
+                ExprKind::Index {
+                    table: Box::new(table),
+                    index: self.index(args, target_lattice, n.span)?,
+                }
+            },
+        )
+    }
+    fn facet_sum(
+        &mut self,
+        n: &Node,
+        facet: &str,
+        normal: &str,
+        source: &Node,
+        body: &Node,
+        expected: Option<&Ty>,
+    ) -> Result<ExprKind> {
+        let (space, poly) = self.poly(source)?;
+        let name = format!(
+            "__facet_{}_{}_{facet}",
+            self.program.polys.len(),
+            n.span.start
+        );
+        let facet_poly = self
+            .program
+            .add_poly(name, space, vec![], PolyExpr::Empty(space));
+        let saved = (
+            self.locals.clone(),
+            self.coords.clone(),
+            self.poly_locals.clone(),
+        );
+        self.coords.remove(facet);
+        self.coords.remove(normal);
+        self.locals.remove(facet);
+        self.poly_locals.remove(normal);
+        self.poly_locals.insert(facet.into(), (space, facet_poly));
+        self.locals.insert(normal.into(), self.vector_ty(space));
+        let body = self.runtime(body, expected);
+        (self.locals, self.coords, self.poly_locals) = saved;
+        Ok(ExprKind::FacetSum {
+            poly,
+            facet_poly,
+            normal_var: normal.into(),
+            body: Box::new(body?),
+        })
+    }
     fn project(&self, coset: CosetId, args: &[Node], span: Span) -> Result<ExprKind> {
         let sup = &self
             .program
@@ -2385,7 +2524,6 @@ impl Lower {
     }
 
     #[allow(clippy::many_single_char_names)]
-    #[allow(clippy::too_many_lines)]
     fn runtime_call(&mut self, n: &Node, base: &Node, args: &[Node]) -> Result<Expr> {
         if let Kind::Call(_, _) = &base.kind
             && let Ok((name, [p])) = call(base)
@@ -2433,6 +2571,16 @@ impl Lower {
                 return Ok(Expr::with_span(self.project(cid, args, n.span)?, n.span));
             }
         }
+        self.named_call(n, name, param_args, args)
+    }
+    #[allow(clippy::many_single_char_names)]
+    fn named_call(
+        &mut self,
+        n: &Node,
+        name: &str,
+        param_args: Vec<ParamAff>,
+        args: &[Node],
+    ) -> Result<Expr> {
         let kind = match (name, args) {
             ("card", [a]) => {
                 if let Some(cid) = self.try_coset(a)? {
@@ -2498,6 +2646,18 @@ impl Lower {
                 rhs: Box::new(self.runtime(b, None)?),
                 out_lattice: self.lattice(l)?,
             },
+            _ => return self.scalar_call(n, name, param_args, args),
+        };
+        Ok(Expr::with_span(kind, n.span))
+    }
+    fn scalar_call(
+        &mut self,
+        n: &Node,
+        name: &str,
+        param_args: Vec<ParamAff>,
+        args: &[Node],
+    ) -> Result<Expr> {
+        let kind = match (name, args) {
             ("dot", [a, b]) => {
                 let (a, b) = if matches!(a.kind, Kind::List(_)) && !matches!(b.kind, Kind::List(_))
                 {
@@ -2550,48 +2710,7 @@ impl Lower {
                         | "complex"
                 ) =>
             {
-                let mut op = match name {
-                    "exp" => UnaryOp::Exp,
-                    "exp_i" => UnaryOp::ExpI,
-                    "sin" => UnaryOp::Sin,
-                    "cos" => UnaryOp::Cos,
-                    "sqrt" => UnaryOp::Sqrt,
-                    "conj" => UnaryOp::Conj,
-                    "re" => UnaryOp::Re,
-                    "im" => UnaryOp::Im,
-                    "norm" => UnaryOp::Norm,
-                    "float" => UnaryOp::IntToFloat,
-                    _ => UnaryOp::FloatToComplex,
-                };
-                let phase = if name == "exp"
-                    && !self.locals.contains_key("i")
-                    && !self.poly_locals.contains_key("i")
-                    && !self.coords.contains_key("i")
-                    && !self.params.iter().any(|p| p.name == "i")
-                {
-                    strip_i(a)
-                } else {
-                    None
-                };
-                let a = if let Some(phase) = phase {
-                    let angle = self.runtime(&phase, Some(&Ty::Float))?;
-                    if self.expr_ty(&angle) == Some(Ty::Float) {
-                        op = UnaryOp::ExpI;
-                        angle
-                    } else {
-                        self.runtime(a, None)?
-                    }
-                } else {
-                    self.runtime(
-                        a,
-                        if matches!(op, UnaryOp::ExpI | UnaryOp::FloatToComplex) {
-                            Some(&Ty::Float)
-                        } else {
-                            None
-                        },
-                    )?
-                };
-                ExprKind::Unary(op, Box::new(a))
+                self.unary_call(name, a)?
             }
             (name, [arg]) if self.kernels.contains_key(name) => {
                 self.fourier_eval(self.kernels[name].clone(), arg)?
@@ -2606,6 +2725,56 @@ impl Lower {
             },
         };
         Ok(Expr::with_span(kind, n.span))
+    }
+    fn unary_call(&mut self, name: &str, a: &Node) -> Result<ExprKind> {
+        let mut op = match name {
+            "exp" => UnaryOp::Exp,
+            "exp_i" => UnaryOp::ExpI,
+            "sin" => UnaryOp::Sin,
+            "cos" => UnaryOp::Cos,
+            "sqrt" => UnaryOp::Sqrt,
+            "conj" => UnaryOp::Conj,
+            "re" => UnaryOp::Re,
+            "im" => UnaryOp::Im,
+            "norm" => UnaryOp::Norm,
+            "float" => UnaryOp::IntToFloat,
+            _ => UnaryOp::FloatToComplex,
+        };
+        let phase = if name == "exp"
+            && !self.locals.contains_key("i")
+            && !self.poly_locals.contains_key("i")
+            && !self.coords.contains_key("i")
+            && !self.params.iter().any(|p| p.name == "i")
+        {
+            strip_i(a)
+        } else {
+            None
+        };
+        let mut a = if let Some(phase) = phase {
+            let angle = self.runtime(&phase, Some(&Ty::Float))?;
+            if self.expr_ty(&angle) == Some(Ty::Float) {
+                op = UnaryOp::ExpI;
+                angle
+            } else {
+                self.runtime(a, None)?
+            }
+        } else {
+            self.runtime(
+                a,
+                if matches!(op, UnaryOp::ExpI | UnaryOp::FloatToComplex) {
+                    Some(&Ty::Float)
+                } else {
+                    None
+                },
+            )?
+        };
+        // Show the phase expression that must be affine inside a float cast.
+        if op == UnaryOp::ExpI
+            && let ExprKind::Unary(UnaryOp::IntToFloat, inner) = &a.kind
+        {
+            a.span = inner.span;
+        }
+        Ok(ExprKind::Unary(op, Box::new(a)))
     }
 }
 fn strip_i(n: &Node) -> Option<Node> {

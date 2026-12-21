@@ -58,7 +58,8 @@ pub(crate) struct Parser {
 }
 
 impl Parser {
-    pub fn new(source: &str) -> Result<Self> {
+    pub fn new(source: &str) -> (Self, Vec<SyntaxError>) {
+        let mut errors = Vec::new();
         let bytes = source.as_bytes();
         let mut i = 0;
         let mut tokens = Vec::new();
@@ -74,13 +75,15 @@ impl Parser {
                 continue;
             }
             if source[i..].starts_with("/*") {
-                i = source[i + 2..]
-                    .find("*/")
-                    .map(|n| i + 2 + n + 2)
-                    .ok_or(SyntaxError {
+                let Some(n) = source[i + 2..].find("*/") else {
+                    errors.push(SyntaxError {
                         span: Span::new(start, bytes.len()),
                         message: "unterminated block comment".into(),
-                    })?;
+                    });
+                    i = bytes.len();
+                    break;
+                };
+                i += n + 4;
                 continue;
             }
             if b.is_ascii_alphabetic() || b == b'_' {
@@ -119,10 +122,12 @@ impl Parser {
             } else if b"{}[](),;:.@\\&|+-*/%<>!=^#".contains(&b) {
                 i += 1;
             } else {
-                return Err(SyntaxError {
-                    span: Span::new(i, i + source[i..].chars().next().unwrap().len_utf8()),
+                i += source[i..].chars().next().unwrap().len_utf8();
+                errors.push(SyntaxError {
+                    span: Span::new(start, i),
                     message: "unexpected character".into(),
                 });
+                continue;
             }
             tokens.push(Token {
                 text: source[start..i].into(),
@@ -133,7 +138,52 @@ impl Parser {
             text: String::new(),
             span: Span::new(i, i),
         });
-        Ok(Self { tokens, pos: 0 })
+        (Self { tokens, pos: 0 }, errors)
+    }
+
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    // Replay the failed unit because parsing may already have consumed its
+    // opening delimiters, its terminator, or even the next keyword.
+    pub fn synchronize(&mut self, start: usize, top_level: bool) {
+        // A keyword already parsed after an attribute belongs to this
+        // declaration. Only the last token taken could start the next one.
+        let resume_from = (start + 1).max(self.pos.saturating_sub(1));
+        self.pos = start;
+        let (mut braces, mut parens, mut brackets) = (0_usize, 0_usize, 0_usize);
+        while !self.peek().is_empty() {
+            let flat = braces == 0 && parens == 0 && brackets == 0;
+            match self.peek() {
+                ";" if flat => {
+                    self.pos += 1;
+                    break;
+                }
+                "space" | "lattice" | "coset" | "type" | "poly" | "dom" | "fn"
+                | "static_assert" | "#"
+                    if top_level && flat && self.pos >= resume_from =>
+                {
+                    break;
+                }
+                "{" => braces += 1,
+                "}" if !top_level && braces == 0 => break,
+                "}" => {
+                    braces = braces.saturating_sub(1);
+                    if top_level && braces == 0 && parens == 0 && brackets == 0 {
+                        self.pos += 1;
+                        self.eat(";");
+                        break;
+                    }
+                }
+                "(" => parens += 1,
+                ")" => parens = parens.saturating_sub(1),
+                "[" => brackets += 1,
+                "]" => brackets = brackets.saturating_sub(1),
+                _ => {}
+            }
+            self.pos += 1;
+        }
     }
     pub fn parenthesized_domain(&self) -> bool {
         let mut depth = 0;
