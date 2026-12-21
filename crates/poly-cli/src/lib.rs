@@ -237,6 +237,7 @@ where
             &program,
             poly_codegen::CodegenOptions {
                 typeck: options.typeck,
+                emit_tests: false,
                 emit_runtime_prelude: !options.no_prelude,
             },
         )
