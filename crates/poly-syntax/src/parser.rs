@@ -57,8 +57,88 @@ pub(crate) struct Parser {
     pos: usize,
 }
 
+fn number_end(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if bytes.get(i) == Some(&b'i') {
+        i += 1;
+    }
+    i
+}
+
+fn string_end(source: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in source.char_indices().skip(1) {
+        match c {
+            '\n' | '\r' => break,
+            '"' if !escaped => return Some(i + 1),
+            _ => escaped = !escaped && c == '\\',
+        }
+    }
+    None
+}
+
 impl Parser {
+    pub fn spans(&mut self) -> Vec<(Span, bool)> {
+        (0..self.tokens.len())
+            .map(|i| {
+                let set = self.tokens[i].text == "{" && {
+                    self.pos = i + 1;
+                    self.starts_set()
+                };
+                (self.tokens[i].span, set)
+            })
+            .collect()
+    }
+    pub fn string_literal(&mut self) -> Result<String> {
+        if !self.peek().starts_with('"') {
+            return Err(self.error("expected string literal"));
+        }
+        let raw = self.take()?;
+        let mut result = String::new();
+        let mut chars = raw[1..raw.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                result.push(c);
+                continue;
+            }
+            result.push(match chars.next().unwrap() {
+                't' => '\t',
+                'r' => '\r',
+                'n' => '\n',
+                other @ ('"' | '\\') => other,
+                other => {
+                    result.push('\\');
+                    result.push(other);
+                    continue;
+                }
+            });
+        }
+        Ok(result)
+    }
+
     pub fn new(source: &str) -> (Self, Vec<SyntaxError>) {
+        Self::with_offset(source, 0)
+    }
+    pub fn with_offset(source: &str, base_offset: usize) -> (Self, Vec<SyntaxError>) {
+        let span = |a, b| Span::new(base_offset + a, base_offset + b);
         let mut errors = Vec::new();
         let bytes = source.as_bytes();
         let mut i = 0;
@@ -77,7 +157,7 @@ impl Parser {
             if source[i..].starts_with("/*") {
                 let Some(n) = source[i + 2..].find("*/") else {
                     errors.push(SyntaxError {
-                        span: Span::new(start, bytes.len()),
+                        span: span(start, bytes.len()),
                         message: "unterminated block comment".into(),
                     });
                     i = bytes.len();
@@ -86,34 +166,23 @@ impl Parser {
                 i += n + 4;
                 continue;
             }
-            if b.is_ascii_alphabetic() || b == b'_' {
+            if b == b'"' {
+                let Some(len) = string_end(&source[i..]) else {
+                    i += source[i..].find(['\r', '\n']).unwrap_or(bytes.len() - i);
+                    errors.push(SyntaxError {
+                        span: span(start, i),
+                        message: "unterminated string literal".into(),
+                    });
+                    continue;
+                };
+                i += len;
+            } else if b.is_ascii_alphabetic() || b == b'_' {
                 i += 1;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
             } else if b.is_ascii_digit() {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                if matches!(bytes.get(i), Some(b'e' | b'E')) {
-                    i += 1;
-                    if matches!(bytes.get(i), Some(b'+' | b'-')) {
-                        i += 1;
-                    }
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                if bytes.get(i) == Some(&b'i') {
-                    i += 1;
-                }
+                i = number_end(bytes, i);
             } else if let Some(op) = ["::", "..=", "..", "=>", "->", "<=", ">=", "==", "!="]
                 .iter()
                 .find(|op| source[i..].starts_with(**op))
@@ -124,19 +193,19 @@ impl Parser {
             } else {
                 i += source[i..].chars().next().unwrap().len_utf8();
                 errors.push(SyntaxError {
-                    span: Span::new(start, i),
+                    span: span(start, i),
                     message: "unexpected character".into(),
                 });
                 continue;
             }
             tokens.push(Token {
                 text: source[start..i].into(),
-                span: Span::new(start, i),
+                span: span(start, i),
             });
         }
         tokens.push(Token {
             text: String::new(),
-            span: Span::new(i, i),
+            span: span(i, i),
         });
         (Self { tokens, pos: 0 }, errors)
     }
@@ -160,8 +229,8 @@ impl Parser {
                     self.pos += 1;
                     break;
                 }
-                "space" | "lattice" | "coset" | "type" | "poly" | "dom" | "fn"
-                | "static_assert" | "#"
+                "space" | "lattice" | "coset" | "type" | "poly" | "dom" | "fn" | "test"
+                | "import" | "static_assert" | "#"
                     if top_level && flat && self.pos >= resume_from =>
                 {
                     break;
@@ -184,6 +253,21 @@ impl Parser {
             }
             self.pos += 1;
         }
+    }
+    // Only a tail expression inherits the block's expected type. Semicolons
+    // inside nested blocks belong to their own statement lists.
+    pub fn is_statement(&self) -> bool {
+        let mut depth = 0;
+        for token in &self.tokens[self.pos..] {
+            match token.text.as_str() {
+                "{" => depth += 1,
+                "}" if depth == 0 => return false,
+                "}" => depth -= 1,
+                ";" if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
     }
     pub fn parenthesized_domain(&self) -> bool {
         let mut depth = 0;
@@ -389,22 +473,13 @@ impl Parser {
                 Kind::Set(names, Box::new(space), Box::new(pred))
             }
             _ if token.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') => {
-                let mut name = token;
-                if matches!(name.as_str(), "R" | "Z") && self.eat("^") {
-                    name.push('^');
-                    name.push_str(&self.take()?);
-                }
-                if name == "Space" && self.eat("<") {
-                    name.push('<');
-                    name.push_str(&self.take()?);
-                    self.expect(">")?;
-                    name.push('>');
-                }
-                while self.eat("::") {
-                    name.push_str("::");
-                    name.push_str(&self.name()?);
-                }
-                Kind::Atom(name)
+                self.atom_kind(token)?
+            }
+            _ if token.starts_with('"') => {
+                return Err(SyntaxError {
+                    span: self.since(start),
+                    message: "unexpected string literal".into(),
+                });
             }
             _ => {
                 return Err(SyntaxError {
@@ -418,6 +493,30 @@ impl Parser {
             span: self.since(start),
         };
         self.postfix_and_binary(node, min, type_arg)
+    }
+    fn atom_kind(&mut self, mut name: String) -> Result<Kind> {
+        if matches!(name.as_str(), "assert" | "assert_eq" | "assert_near")
+            && self.peek() == "!"
+            && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "(")
+        {
+            self.pos += 1;
+            name.push('!');
+        }
+        if matches!(name.as_str(), "R" | "Z") && self.eat("^") {
+            name.push('^');
+            name.push_str(&self.take()?);
+        }
+        if name == "Space" && self.eat("<") {
+            name.push('<');
+            name.push_str(&self.take()?);
+            self.expect(">")?;
+            name.push('>');
+        }
+        while self.eat("::") {
+            name.push_str("::");
+            name.push_str(&self.name()?);
+        }
+        Ok(Kind::Atom(name))
     }
     fn postfix_and_binary(&mut self, mut node: Node, min: u8, type_arg: bool) -> Result<Node> {
         let start = node.span.start;
@@ -460,5 +559,37 @@ impl Parser {
             };
         }
         Ok(node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Parser;
+    use crate::{Span, format_source, lower};
+    use poly_ir::Program;
+
+    fn normalized(source: &str) -> Program {
+        let (mut parser, errors) = Parser::new(source);
+        // Both spans and generated destructuring names use byte offsets.
+        // Compare the full IR using token positions instead.
+        for (i, token) in parser.tokens.iter_mut().enumerate() {
+            token.span = Span::new(i, i + 1);
+        }
+        let mut program = Program::new();
+        let errors = lower::parse(parser, errors, &mut program, |_, _, _| unreachable!());
+        assert!(errors.is_empty(), "{errors:?}");
+        program
+    }
+
+    #[test]
+    fn formatting_preserves_example_ir() {
+        for entry in std::fs::read_dir("../../examples").unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "poly") {
+                let source = std::fs::read_to_string(path).unwrap();
+                let formatted = format_source(&source).unwrap();
+                assert_eq!(normalized(&source), normalized(&formatted));
+            }
+        }
     }
 }

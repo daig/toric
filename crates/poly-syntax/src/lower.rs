@@ -17,13 +17,15 @@ use std::collections::BTreeMap;
 pub(crate) fn parse(
     parser: Parser,
     errors: Vec<SyntaxError>,
-) -> std::result::Result<Program, Vec<SyntaxError>> {
+    program: &mut Program,
+    mut import: impl FnMut(&mut Program, String, Span) -> Result<()>,
+) -> Vec<SyntaxError> {
     let mut lower = Lower {
         serial: 0,
         reserved: parser.reserved_names(),
         parser,
         errors,
-        program: Program::new(),
+        program: std::mem::take(program),
         params: Vec::new(),
         locals: BTreeMap::new(),
         coset_sum_vars: BTreeMap::new(),
@@ -33,18 +35,22 @@ pub(crate) fn parse(
     };
     while !lower.parser.peek().is_empty() {
         let start = lower.parser.pos();
-        if let Err(err) = lower.declaration() {
+        let result = if lower.parser.peek() == "import" {
+            lower
+                .import_path()
+                .and_then(|(path, span)| import(&mut lower.program, path, span))
+        } else {
+            lower.declaration()
+        };
+        if let Err(err) = result {
             lower.errors.push(err);
             lower.params.clear();
             lower.clear_locals();
             lower.parser.synchronize(start, true);
         }
     }
-    if lower.errors.is_empty() {
-        Ok(lower.program)
-    } else {
-        Err(lower.errors)
-    }
+    *program = lower.program;
+    lower.errors
 }
 
 struct Lower {
@@ -1106,6 +1112,14 @@ impl Lower {
             LayoutHint::Affine
         }
     }
+    fn import_path(&mut self) -> Result<(String, Span)> {
+        let start = self.parser.span().start;
+        self.parser.take()?;
+        let path = self.parser.string_literal()?;
+        self.parser.expect(";")?;
+        Ok((path, self.parser.since(start)))
+    }
+
     fn declaration(&mut self) -> Result<()> {
         let mut explain = false;
         let mut layout = None;
@@ -1127,6 +1141,27 @@ impl Lower {
                 return Err(n.error("duplicate #[explain] attribute"));
             }
             explain = true;
+        }
+        if self.parser.peek() == "test" {
+            if explain || layout.is_some() {
+                return Err(self
+                    .parser
+                    .error("attributes are not valid on `test` blocks"));
+            }
+            let start = self.parser.span().start;
+            self.parser.take()?;
+            let name = self.parser.string_literal()?;
+            self.params.clear();
+            self.clear_locals();
+            self.parser.expect("{")?;
+            let body = self.block(Some(&Ty::Tuple(vec![])))?;
+            self.parser.expect("}")?;
+            self.program.add_test(poly_ir::TestDef {
+                name,
+                body,
+                span: self.parser.since(start),
+            });
+            return Ok(());
         }
         if layout.is_some() && self.parser.peek() != "dom" {
             return Err(self
@@ -1348,6 +1383,9 @@ impl Lower {
             }
             "(" if !self.parser.parenthesized_domain() => {
                 self.parser.take()?;
+                if self.parser.eat(")") {
+                    return Ok(Ty::Tuple(vec![]));
+                }
                 let first = self.ty()?;
                 let mut items = vec![first];
                 while self.parser.eat(",") {
@@ -1509,6 +1547,9 @@ impl Lower {
 
     fn block_item(&mut self, expected: Option<&Ty>) -> Result<Expr> {
         let start = self.parser.span().start;
+        if self.parser.peek() == "}" {
+            return Ok(Expr::with_span(ExprKind::Tuple(vec![]), self.parser.span()));
+        }
         let leading = self.parser.peek() == "#";
         let (layout, schedule, param) = self.block_attributes()?;
         let has_let = self.parser.eat("let");
@@ -1562,46 +1603,61 @@ impl Lower {
             return self.let_tail(name, ty, value, expected, start);
         }
         if self.parser.eat("rec") {
-            let name = self.parser.name()?;
-            self.parser.expect(":")?;
-            let ty = self.ty()?;
-            let Ty::Table {
-                elem,
-                layout: type_layout,
-                ..
-            } = &ty
-            else {
-                return Err(self.parser.error("rec requires a table type"));
-            };
-            self.parser.expect("=")?;
-            let (match_layout, match_schedule) = self.attributes()?;
-            self.parser.expect("match")?;
-            let (var, names, domain) = self.parser.pattern()?;
-            let match_dom = self.pattern_dom(&names, &domain)?;
-            self.parser.expect("{")?;
-            let outer = self.locals.insert(name.clone(), ty.clone());
-            let arms = self.match_arms(&var, &names, &match_dom, Some(elem));
-            self.locals.remove(&name);
-            if let Some(t) = outer {
-                self.locals.insert(name.clone(), t);
-            }
-            let value = Expr::with_span(
-                ExprKind::RecTable {
-                    name: name.clone(),
-                    elem_ty: elem.clone(),
-                    var,
-                    dom: Box::new(match_dom),
-                    arms: arms?,
-                    layout: match_layout
-                        .or(layout)
-                        .unwrap_or_else(|| type_layout.clone()),
-                    schedule_hint: match_schedule.or(schedule),
-                },
-                self.parser.since(start),
-            );
-            return self.let_tail(name, Some(ty), value, expected, start);
+            return self.rec_binding(expected, start, layout, schedule);
+        }
+        if self.parser.is_statement() {
+            let value = self.value_with_layout(None, layout)?;
+            let name = self.fresh("stmt");
+            return self.let_tail(name, None, value, expected, start);
         }
         self.value_with_layout(expected, layout)
+    }
+
+    fn rec_binding(
+        &mut self,
+        expected: Option<&Ty>,
+        start: usize,
+        layout: Option<LayoutHint>,
+        schedule: Option<ScheduleHint>,
+    ) -> Result<Expr> {
+        let name = self.parser.name()?;
+        self.parser.expect(":")?;
+        let ty = self.ty()?;
+        let Ty::Table {
+            elem,
+            layout: type_layout,
+            ..
+        } = &ty
+        else {
+            return Err(self.parser.error("rec requires a table type"));
+        };
+        self.parser.expect("=")?;
+        let (match_layout, match_schedule) = self.attributes()?;
+        self.parser.expect("match")?;
+        let (var, names, domain) = self.parser.pattern()?;
+        let match_dom = self.pattern_dom(&names, &domain)?;
+        self.parser.expect("{")?;
+        let outer = self.locals.insert(name.clone(), ty.clone());
+        let arms = self.match_arms(&var, &names, &match_dom, Some(elem));
+        self.locals.remove(&name);
+        if let Some(t) = outer {
+            self.locals.insert(name.clone(), t);
+        }
+        let value = Expr::with_span(
+            ExprKind::RecTable {
+                name: name.clone(),
+                elem_ty: elem.clone(),
+                var,
+                dom: Box::new(match_dom),
+                arms: arms?,
+                layout: match_layout
+                    .or(layout)
+                    .unwrap_or_else(|| type_layout.clone()),
+                schedule_hint: match_schedule.or(schedule),
+            },
+            self.parser.since(start),
+        );
+        self.let_tail(name, Some(ty), value, expected, start)
     }
     fn let_tail(
         &mut self,
@@ -2733,6 +2789,34 @@ impl Lower {
         self.named_call(n, name, param_args, args)
     }
     #[allow(clippy::many_single_char_names)]
+    fn assertion(&mut self, n: &Node, name: &str, args: &[Node]) -> Result<Expr> {
+        use poly_ir::AssertKind;
+        let assertion = match (name.trim_end_matches('!'), args) {
+            ("assert", [cond]) => AssertKind::Bool(Box::new(self.runtime(cond, Some(&Ty::Bool))?)),
+            ("assert_eq", [lhs, rhs]) => AssertKind::Eq(
+                Box::new(self.runtime(lhs, None)?),
+                Box::new(self.runtime(rhs, None)?),
+            ),
+            ("assert_near", [lhs, rhs, ..]) if args.len() <= 3 => AssertKind::Near {
+                lhs: Box::new(self.runtime(lhs, None)?),
+                rhs: Box::new(self.runtime(rhs, None)?),
+                tol: Box::new(if let Some(t) = args.get(2) {
+                    self.runtime(t, Some(&Ty::Float))?
+                } else {
+                    Expr::with_span(ExprKind::FloatLit(1e-10), n.span)
+                }),
+            },
+            (op, _) => {
+                let count = match op {
+                    "assert" => "1 argument",
+                    "assert_eq" => "2 arguments",
+                    _ => "2 or 3 arguments",
+                };
+                return Err(n.error(format!("{name} expects {count}")));
+            }
+        };
+        Ok(Expr::with_span(ExprKind::Assert(assertion), n.span))
+    }
     fn named_call(
         &mut self,
         n: &Node,
@@ -2741,6 +2825,10 @@ impl Lower {
         args: &[Node],
     ) -> Result<Expr> {
         let kind = match (name, args) {
+            (
+                "assert" | "assert!" | "assert_eq" | "assert_eq!" | "assert_near" | "assert_near!",
+                _,
+            ) => return self.assertion(n, name, args),
             ("card", [a]) => {
                 if let Some(cid) = self.try_coset(a)? {
                     ExprKind::CosetOrder(cid)
@@ -2787,11 +2875,11 @@ impl Lower {
                     samples: Box::new(samples),
                 }
             }
-            ("bandlimited", [p, l, w, s]) => ExprKind::BandlimitedMake {
+            ("bandlimited", [p, l, w, samples]) => ExprKind::BandlimitedMake {
                 poly: self.poly(p)?.1,
                 lattice: self.lattice(l)?,
                 window: self.poly(w)?.1,
-                samples: Box::new(self.runtime(s, None)?),
+                samples: Box::new(self.runtime(samples, None)?),
             },
             ("eval", [f, p]) => {
                 let field = self.runtime(f, None)?;

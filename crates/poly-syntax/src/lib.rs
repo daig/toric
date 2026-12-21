@@ -5,8 +5,13 @@ use poly_ir::Program;
 pub use poly_ir::Span;
 use std::fmt::{self, Write};
 
+#[path = "fmt.rs"]
+mod formatter;
 mod lower;
 mod parser;
+mod source_map;
+pub use formatter::format_source;
+pub use source_map::{SourceMap, append_declarations, append_eval_snippet, parse_file};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyntaxError {
@@ -26,8 +31,28 @@ impl fmt::Display for SyntaxError {
 impl std::error::Error for SyntaxError {}
 
 pub fn parse_program(source: &str) -> Result<Program, Vec<SyntaxError>> {
+    parse_source(source, false)
+}
+
+fn parse_program_allowing_imports(source: &str) -> Result<Program, Vec<SyntaxError>> {
+    parse_source(source, true)
+}
+
+fn parse_source(source: &str, allow_imports: bool) -> Result<Program, Vec<SyntaxError>> {
     let (parser, errors) = parser::Parser::new(source);
-    lower::parse(parser, errors)
+    let mut program = Program::new();
+    let errors = lower::parse(parser, errors, &mut program, |_, _, span| {
+        if allow_imports {
+            Ok(())
+        } else {
+            Err(source_map::missing_loader(span))
+        }
+    });
+    if errors.is_empty() {
+        Ok(program)
+    } else {
+        Err(errors)
+    }
 }
 
 pub fn render_diagnostic(
@@ -93,15 +118,19 @@ fn excerpt(source: &str, span: Span) -> Excerpt<'_> {
 }
 
 pub fn render_rich_diagnostic(source: &str, filename: &str, diag: &Diagnostic) -> String {
-    let primary = excerpt(source, diag.primary_span);
+    render(diag, |span| (0, filename, excerpt(source, span)))
+}
+
+fn render<'a>(diag: &Diagnostic, lookup: impl Fn(Span) -> (usize, &'a str, Excerpt<'a>)) -> String {
+    let (id, filename, primary) = lookup(diag.primary_span);
     let secondary = diag
         .secondary
         .iter()
-        .map(|(span, label)| (excerpt(source, *span), label))
+        .map(|(span, label)| (lookup(*span), label))
         .collect::<Vec<_>>();
     let gutter = secondary
         .iter()
-        .fold(primary.line, |max, (part, _)| max.max(part.line))
+        .fold(primary.line, |max, ((_, _, part), _)| max.max(part.line))
         .to_string()
         .len();
     let pad = " ".repeat(gutter + 2);
@@ -109,7 +138,7 @@ pub fn render_rich_diagnostic(source: &str, filename: &str, diag: &Diagnostic) -
         "error: {}\n  --> {filename}:{}:{}\n{pad}|\n",
         diag.message, primary.line, primary.column
     );
-    let mut annotate = |part: Excerpt<'_>, marker: &str, label: &str| {
+    let annotate = |out: &mut String, part: Excerpt<'_>, marker: &str, label: &str| {
         writeln!(out, " {:>gutter$} | {}", part.line, part.text).unwrap();
         writeln!(
             out,
@@ -119,9 +148,12 @@ pub fn render_rich_diagnostic(source: &str, filename: &str, diag: &Diagnostic) -
         )
         .unwrap();
     };
-    annotate(primary, "^", &diag.primary_label);
-    for (part, label) in secondary {
-        annotate(part, "-", label);
+    annotate(&mut out, primary, "^", &diag.primary_label);
+    for ((other, path, part), label) in secondary {
+        if other != id {
+            writeln!(out, "  ::: {path}:{}:{}", part.line, part.column).unwrap();
+        }
+        annotate(&mut out, part, "-", label);
     }
     for note in &diag.notes {
         writeln!(out, "{pad}= note: {note}").unwrap();
@@ -137,6 +169,9 @@ pub fn render_syntax_error(source: &str, filename: &str, err: &SyntaxError) -> S
 }
 
 pub fn render_type_error(source: &str, filename: &str, err: &poly_typeck::TypeError) -> String {
+    render_rich_diagnostic(source, filename, &type_diagnostic(err))
+}
+fn type_diagnostic(err: &poly_typeck::TypeError) -> Diagnostic {
     use poly_typeck::TypeErrorKind;
     let (message, primary_label) = match &err.kind {
         TypeErrorKind::PreconditionFailed {
@@ -162,22 +197,18 @@ pub fn render_type_error(source: &str, filename: &str, err: &poly_typeck::TypeEr
         }
         _ => (type_error_message(err), "type error".into()),
     };
-    render_rich_diagnostic(
-        source,
-        filename,
-        &Diagnostic {
-            message,
-            primary_label,
-            primary_span: err.span,
-            secondary: err
-                .secondary
-                .iter()
-                .map(|l| (l.span, l.message.clone()))
-                .collect(),
-            notes: err.notes.clone(),
-            helps: err.helps.clone(),
-        },
-    )
+    Diagnostic {
+        message,
+        primary_label,
+        primary_span: err.span,
+        secondary: err
+            .secondary
+            .iter()
+            .map(|l| (l.span, l.message.clone()))
+            .collect(),
+        notes: err.notes.clone(),
+        helps: err.helps.clone(),
+    }
 }
 
 fn type_error_message(err: &poly_typeck::TypeError) -> String {
