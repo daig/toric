@@ -314,41 +314,10 @@ impl<'a> Resolver<'a> {
     pub fn poly(&self, e: &PolyExpr) -> Result<NncPoly> {
         self.poly_in(e, &self.env(), 0, self.enforce_unconstrained_dilation)
     }
-    #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-    fn poly_in(&self, e: &PolyExpr, env: &Env, depth: usize, enforce: bool) -> Result<NncPoly> {
-        if depth > 256 {
-            return Err(invalid("recursive geometry definition"));
-        }
-        let sub = |e| self.poly_in(e, env, depth + 1, enforce);
+
+    #[allow(clippy::many_single_char_names)]
+    fn primitive_poly(&self, e: &PolyExpr, env: &Env) -> Result<NncPoly> {
         Ok(match e {
-            PolyExpr::ShiftCoset { var, .. } => return Err(unbound_shift(var)),
-            PolyExpr::Ref { id, param_args } => {
-                let d = self
-                    .program
-                    .polys
-                    .get(id.0)
-                    .ok_or_else(|| unknown(format!("poly {}", id.0)))?;
-                let args = self.args(&d.params, param_args, env)?;
-                // References always enter strict mode, even inside a template.
-                let key = (
-                    *id,
-                    d.params.iter().map(|p| args[&p.name].clone()).collect(),
-                    enforce,
-                );
-                if let Some(value) = self.references.borrow().polys.get(&key) {
-                    return Ok(value.clone());
-                }
-                self.require(&d.name, d.span, &d.param_constraints, &args)?;
-                let resolved = self.poly_in(&d.expr, &args, depth + 1, true)?;
-                if resolved.space() != &self.space(d.space)? {
-                    return Err(invalid("polytope definition ambient space mismatch"));
-                }
-                self.references
-                    .borrow_mut()
-                    .polys
-                    .insert(key, resolved.clone());
-                resolved
-            }
             PolyExpr::Universe(s) => self.hs(self.space(*s)?, &[])?,
             PolyExpr::Empty(s) => self.lift(&NncPoly::empty(self.ctx, self.space(*s)?), None)?,
             PolyExpr::HalfSpaces {
@@ -432,6 +401,51 @@ impl<'a> Resolver<'a> {
                 };
                 self.lift(p, None)?
             }
+            _ => unreachable!("expected primitive polytope"),
+        })
+    }
+    fn poly_in(&self, e: &PolyExpr, env: &Env, depth: usize, enforce: bool) -> Result<NncPoly> {
+        if depth > 256 {
+            return Err(invalid("recursive geometry definition"));
+        }
+        let sub = |e| self.poly_in(e, env, depth + 1, enforce);
+        Ok(match e {
+            PolyExpr::ShiftCoset { var, .. } => return Err(unbound_shift(var)),
+            PolyExpr::Ref { id, param_args } => {
+                let d = self
+                    .program
+                    .polys
+                    .get(id.0)
+                    .ok_or_else(|| unknown(format!("poly {}", id.0)))?;
+                let args = self.args(&d.params, param_args, env)?;
+                // References always enter strict mode, even inside a template.
+                let key = (
+                    *id,
+                    d.params.iter().map(|p| args[&p.name].clone()).collect(),
+                    enforce,
+                );
+                if let Some(value) = self.references.borrow().polys.get(&key) {
+                    return Ok(value.clone());
+                }
+                self.require(&d.name, d.span, &d.param_constraints, &args)?;
+                let resolved = self.poly_in(&d.expr, &args, depth + 1, true)?;
+                if resolved.space() != &self.space(d.space)? {
+                    return Err(invalid("polytope definition ambient space mismatch"));
+                }
+                self.references
+                    .borrow_mut()
+                    .polys
+                    .insert(key, resolved.clone());
+                resolved
+            }
+            PolyExpr::Universe(_)
+            | PolyExpr::Empty(_)
+            | PolyExpr::HalfSpaces { .. }
+            | PolyExpr::Vertices { .. }
+            | PolyExpr::BoxClosed { .. }
+            | PolyExpr::BoxHalfOpen { .. }
+            | PolyExpr::ParamBox { .. }
+            | PolyExpr::Voronoi(_) => self.primitive_poly(e, env)?,
             PolyExpr::Interior(p) => sub(p)?.interior()?,
             PolyExpr::RelInt(p) => sub(p)?.rel_int()?,
             PolyExpr::Closure(p) => sub(p)?.closure()?,

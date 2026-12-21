@@ -93,7 +93,48 @@ fn param_names(params: &[poly_ir::ParamDecl]) -> Vec<String> {
     params.iter().map(|p| p.name.clone()).collect()
 }
 
-#[allow(clippy::too_many_lines)]
+fn check_definitions(
+    ctx: &Context,
+    p: &Program,
+    primitives: &std::cell::RefCell<crate::geometry::Primitives>,
+    errors: &mut Vec<TypeError>,
+) {
+    for definition in &p.polys {
+        let result: Result<()> = (|| {
+            let names = param_names(&definition.params);
+            let context = build_param_context(ctx, &names, &definition.param_constraints)?;
+            let mut r = Resolver::new(ctx, p, &names, &context, primitives);
+            r.enforce_unconstrained_dilation =
+                names.is_empty() || !definition.param_constraints.is_empty();
+            if r.poly(&definition.expr)?.space() != &r.space(definition.space)? {
+                return Err(invalid("polytope definition ambient space mismatch"));
+            }
+            Ok(())
+        })();
+        if let Err(mut error) = result {
+            error.span = definition.span;
+            errors.push(error);
+        }
+    }
+    for definition in &p.doms {
+        let result: Result<()> = (|| {
+            let names = param_names(&definition.params);
+            let context = build_param_context(ctx, &names, &definition.param_constraints)?;
+            let mut r = Resolver::new(ctx, p, &names, &context, primitives);
+            r.enforce_unconstrained_dilation =
+                names.is_empty() || !definition.param_constraints.is_empty();
+            if r.dom(&definition.expr)?.lattice() != r.lattice(definition.lattice)? {
+                return Err(invalid("domain definition lattice mismatch"));
+            }
+            Ok(())
+        })();
+        if let Err(mut error) = result {
+            error.span = definition.span;
+            errors.push(error);
+        }
+    }
+}
+
 pub(crate) fn check(
     ctx: &Context,
     p: &Program,
@@ -126,40 +167,7 @@ pub(crate) fn check(
             errors.push(error);
         }
     }
-    for definition in &p.polys {
-        let result: Result<()> = (|| {
-            let names = param_names(&definition.params);
-            let context = build_param_context(ctx, &names, &definition.param_constraints)?;
-            let mut r = Resolver::new(ctx, p, &names, &context, &primitives);
-            r.enforce_unconstrained_dilation =
-                names.is_empty() || !definition.param_constraints.is_empty();
-            if r.poly(&definition.expr)?.space() != &r.space(definition.space)? {
-                return Err(invalid("polytope definition ambient space mismatch"));
-            }
-            Ok(())
-        })();
-        if let Err(mut error) = result {
-            error.span = definition.span;
-            errors.push(error);
-        }
-    }
-    for definition in &p.doms {
-        let result: Result<()> = (|| {
-            let names = param_names(&definition.params);
-            let context = build_param_context(ctx, &names, &definition.param_constraints)?;
-            let mut r = Resolver::new(ctx, p, &names, &context, &primitives);
-            r.enforce_unconstrained_dilation =
-                names.is_empty() || !definition.param_constraints.is_empty();
-            if r.dom(&definition.expr)?.lattice() != r.lattice(definition.lattice)? {
-                return Err(invalid("domain definition lattice mismatch"));
-            }
-            Ok(())
-        })();
-        if let Err(mut error) = result {
-            error.span = definition.span;
-            errors.push(error);
-        }
-    }
+    check_definitions(ctx, p, &primitives, &mut errors);
     for pred in &p.static_asserts {
         if let Err(e) = checker.predicate(pred) {
             errors.push(e);
@@ -207,7 +215,7 @@ pub(crate) fn check(
             }
             c.validate_type(&f.ret_ty)?;
             let body = c.expr(&mut f.body)?;
-            c.equal(&f.ret_ty, &body)?;
+            c.coerce(&mut f.body, &body, &f.ret_ty)?;
             c.out.func_types.push((f.name.clone(), f.ret_ty.clone()));
             Ok(())
         })();
@@ -262,6 +270,13 @@ impl<'a, 'b> Checker<'a, 'b> {
             out,
         }
     }
+}
+
+fn can_widen_numeric(actual: &Ty, expected: &Ty) -> bool {
+    matches!(
+        (actual, expected),
+        (Ty::Int, Ty::Float | Ty::Complex) | (Ty::Float, Ty::Complex)
+    )
 }
 
 fn promote(expr: &mut Expr, from: &Ty, target: &Ty) {
@@ -360,6 +375,67 @@ fn packed(p: &poly_geom::NncPoly, l: &poly_geom::Lattice) -> Result<()> {
     poly_geom::packs(p, l)?.map_err(|witness| K::PackingFailed { witness }.into())
 }
 impl Checker<'_, '_> {
+    fn coerce(&self, expr: &mut Expr, actual: &Ty, expected: &Ty) -> Result<()> {
+        if can_widen_numeric(actual, expected) {
+            promote(expr, actual, expected);
+            return Ok(());
+        }
+        match (expected, actual) {
+            (
+                Ty::Table { dom, elem, layout },
+                Ty::Table {
+                    dom: source,
+                    elem: from,
+                    ..
+                },
+            ) if self.r.dom(dom)?.is_equal(&self.r.dom(source)?)? => {
+                let (ExprKind::TableFor {
+                    layout: current, ..
+                }
+                | ExprKind::TableMatch {
+                    layout: current, ..
+                }) = &mut expr.kind
+                else {
+                    return self.equal(expected, actual);
+                };
+                if *current == LayoutHint::Affine && *layout != LayoutHint::Affine {
+                    self.layout(&self.r.dom(dom)?, layout)?;
+                    current.clone_from(layout);
+                }
+                if current == layout && (from == elem || can_widen_numeric(from, elem)) {
+                    if from != elem {
+                        match &mut expr.kind {
+                            ExprKind::TableFor { body, .. } => promote(body, from, elem),
+                            ExprKind::TableMatch { arms, .. } => {
+                                for (_, arm) in arms {
+                                    promote(arm, from, elem);
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            (
+                Ty::CosetTable { coset, elem },
+                Ty::CosetTable {
+                    coset: source,
+                    elem: from,
+                },
+            ) if self.r.coset(*coset)? == self.r.coset(*source)?
+                && can_widen_numeric(from, elem) =>
+            {
+                if let ExprKind::CosetFor { body, .. } = &mut expr.kind {
+                    promote(body, from, elem);
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        self.equal(expected, actual)
+    }
+
     #[allow(clippy::many_single_char_names)]
     fn equal(&self, a: &Ty, b: &Ty) -> Result<()> {
         let same = match (a, b) {
@@ -1043,10 +1119,20 @@ impl Checker<'_, '_> {
                         *op = BinaryOp::VecScale;
                         y
                     }
-                    BinaryOp::VecScale | BinaryOp::Mul
+                    BinaryOp::VecScale | BinaryOp::Mul | BinaryOp::Div
                         if matches!(y, Ty::Int | Ty::Float) && matches!(x, Ty::VecR { .. }) =>
                     {
                         promote(b, &y, &Ty::Float);
+                        if *op == BinaryOp::Div {
+                            **b = Expr::with_span(
+                                ExprKind::Binary(
+                                    BinaryOp::Div,
+                                    Box::new(Expr::float(1.0)),
+                                    take_expr(b),
+                                ),
+                                expression.span,
+                            );
+                        }
                         std::mem::swap(a, b);
                         // The backend visits the elaborated scalar first.
                         rotate();
@@ -1065,11 +1151,61 @@ impl Checker<'_, '_> {
             _ => return self.infer_non_operator(expression),
         })
     }
-    #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
     fn infer_non_operator(&mut self, e: &mut Expr) -> Result<Ty> {
-        let span = e.span;
-        let inner = matches!(e.kind, ExprKind::BandlimitedInner { .. });
-        let closed = matches!(e.kind, ExprKind::ClosedSum { .. });
+        use ExprKind as E;
+        match e.kind {
+            E::IntLit { .. }
+            | E::FloatLit { .. }
+            | E::ComplexLit { .. }
+            | E::BoolLit { .. }
+            | E::ParamRef { .. }
+            | E::Var { .. }
+            | E::VecLit { .. }
+            | E::LatticeCoord { .. } => self.infer_literal(e),
+            E::CosetLit { .. }
+            | E::CosetOrder { .. }
+            | E::CosetZero { .. }
+            | E::CosetProject { .. }
+            | E::CosetToVecR { .. }
+            | E::CosetCharacter { .. }
+            | E::CosetFor { .. }
+            | E::CosetIndex { .. }
+            | E::CosetRuntimeSum { .. }
+            | E::CosetStaticSum { .. } => self.infer_coset(e),
+            E::Unary(..) | E::Binary(..) => unreachable!("operators handled by infer"),
+            E::IndexToVecR(..) | E::Let { .. } => self.infer_binding(e),
+            E::LetParam { .. }
+            | E::If { .. }
+            | E::Tuple { .. }
+            | E::TupleField { .. }
+            | E::VecCoord { .. } => self.infer_control(e),
+            E::Call { .. } => self.infer_call(e),
+            E::TableFor { .. } | E::TableMatch { .. } | E::RecTable { .. } | E::Index { .. } => {
+                self.infer_table(e)
+            }
+            E::Sum { .. }
+            | E::ClosedSum { .. }
+            | E::Card { .. }
+            | E::Vol { .. }
+            | E::LatticeDet { .. } => self.infer_sum(e),
+            E::PolyDim { .. }
+            | E::HausdorffVol { .. }
+            | E::FacetSum { .. }
+            | E::FourierEval { .. }
+            | E::HausdorffFourierEval { .. }
+            | E::LatticeInvariant { .. } => self.infer_geometry(e),
+            E::BandlimitedScale { .. }
+            | E::BandlimitedAdd { .. }
+            | E::BandlimitedInner { .. }
+            | E::BandlimitedResample { .. }
+            | E::BandlimitedModulate { .. } => self.infer_field(e),
+            E::BandlimitedMake { .. }
+            | E::BandlimitedEval { .. }
+            | E::BandlimitedSamples { .. }
+            | E::BandlimitedMulResample { .. } => self.infer_sampling(e),
+        }
+    }
+    fn infer_literal(&mut self, e: &mut Expr) -> Result<Ty> {
         Ok(match &mut e.kind {
             ExprKind::IntLit(_) => Ty::Int,
             ExprKind::FloatLit(_) => Ty::Float,
@@ -1099,7 +1235,7 @@ impl Checker<'_, '_> {
                 }
                 for e in elements {
                     let t = self.expr(e)?;
-                    self.equal(&Ty::Float, &t)?;
+                    self.coerce(e, &t, &Ty::Float)?;
                 }
                 Ty::VecR { space: *space, dim }
             }
@@ -1114,6 +1250,12 @@ impl Checker<'_, '_> {
                 }
                 Ty::Int
             }
+            _ => unreachable!(),
+        })
+    }
+    fn infer_coset(&mut self, e: &mut Expr) -> Result<Ty> {
+        let span = e.span;
+        Ok(match &mut e.kind {
             ExprKind::CosetLit { coset, coords } => {
                 let group = self.r.coset(*coset)?;
                 if coords.len() != group.superlattice().dim()
@@ -1138,26 +1280,11 @@ impl Checker<'_, '_> {
                 self.index_map(&self.r.universe_dom(sup)?, index)?;
                 Ty::Coset(*coset)
             }
-            ExprKind::IndexToVecR(var) if matches!(self.vars.get(var), Some(Ty::Coset(_))) => {
-                e.kind = ExprKind::CosetToVecR(Box::new(Expr::with_span(
-                    ExprKind::Var(var.clone()),
-                    span,
-                )));
-                return self.expr(e);
-            }
             ExprKind::CosetToVecR(inner) => {
                 let Ty::Coset(id) = self.expr(inner)? else {
                     return Err(invalid("expected coset value"));
                 };
-                let space = self
-                    .r
-                    .program
-                    .lattice(self.r.program.coset(id).superlattice)
-                    .space;
-                Ty::VecR {
-                    space,
-                    dim: self.r.space(space)?.dim(),
-                }
+                self.coset_vector_type(id)?
             }
             ExprKind::CosetCharacter { primal, dual, .. } => {
                 let (Ty::Coset(cp), Ty::Coset(cd)) = (self.expr(primal)?, self.expr(dual)?) else {
@@ -1193,26 +1320,25 @@ impl Checker<'_, '_> {
                 *e = sum;
                 ty
             }
+            _ => unreachable!(),
+        })
+    }
+    fn infer_binding(&mut self, e: &mut Expr) -> Result<Ty> {
+        Ok(match &mut e.kind {
+            ExprKind::IndexToVecR(var) if matches!(self.vars.get(var), Some(Ty::Coset(_))) => {
+                e.kind = ExprKind::CosetToVecR(Box::new(Expr::with_span(
+                    ExprKind::Var(var.clone()),
+                    e.span,
+                )));
+                return self.expr(e);
+            }
             ExprKind::IndexToVecR(var) => {
                 let d = &self.indices[*self
                     .index_bindings
                     .get(var)
                     .ok_or_else(|| unknown(var.as_str()))?]
                 .1;
-                let space = self
-                    .r
-                    .program
-                    .spaces
-                    .iter()
-                    .position(|s| &s.space == d.space())
-                    .ok_or_else(|| invalid("unknown ambient space"))?;
-                Ty::VecR {
-                    space: SpaceId(space),
-                    dim: d.dim(),
-                }
-            }
-            ExprKind::Unary(..) | ExprKind::Binary(..) => {
-                unreachable!("operators handled by infer")
+                self.index_vector_type(d)?
             }
             ExprKind::Let {
                 name,
@@ -1220,9 +1346,10 @@ impl Checker<'_, '_> {
                 value,
                 body,
             } => {
-                let v = self.expr(value)?;
+                let mut v = self.expr(value)?;
                 if let Some(t) = ty {
-                    self.equal(t, &v)?;
+                    self.coerce(value, &v, t)?;
+                    v = t.clone();
                 }
                 let previous_len = self.indices.len();
                 let alias = if let Some(dom) = self.index_domain(&v)? {
@@ -1257,6 +1384,11 @@ impl Checker<'_, '_> {
                 }
                 result?
             }
+            _ => unreachable!(),
+        })
+    }
+    fn infer_control(&mut self, e: &mut Expr) -> Result<Ty> {
+        Ok(match &mut e.kind {
             ExprKind::LetParam { name, value, body } => {
                 let vt = self.expr(value)?;
                 self.equal(&Ty::Int, &vt)?;
@@ -1300,6 +1432,12 @@ impl Checker<'_, '_> {
                 )?;
                 let t = self.scoped(self.r.names.clone(), yes, then_br)?;
                 let f = self.scoped(self.r.names.clone(), no, else_br)?;
+                if numeric(&t) && numeric(&f) {
+                    let target = numeric_target(&t, &f);
+                    promote(then_br, &t, &target);
+                    promote(else_br, &f, &target);
+                    return Ok(target);
+                }
                 self.equal(&t, &f)?;
                 t
             }
@@ -1315,42 +1453,63 @@ impl Checker<'_, '_> {
                     .ok_or_else(|| invalid("tuple field out of range"))?
             }
             ExprKind::VecCoord { vec, axis } => {
-                let Ty::VecR { dim, .. } = self.expr(vec)? else {
+                let Ty::VecR { dim, .. } = self.vector_operand(vec)? else {
                     return Err(invalid("expected vector"));
                 };
                 if *axis >= dim {
-                    return Err(invalid("vector coordinate out of range"));
+                    return Err(invalid(format!(
+                        "vector coordinate index {axis} out of range for dimension {dim}"
+                    )));
                 }
                 Ty::Float
             }
-            ExprKind::Call {
-                func,
-                param_args,
-                args,
-            } => {
-                let f = self
+            _ => unreachable!(),
+        })
+    }
+    fn infer_call(&mut self, e: &mut Expr) -> Result<Ty> {
+        let ExprKind::Call {
+            func,
+            param_args,
+            args,
+        } = &mut e.kind
+        else {
+            unreachable!()
+        };
+        let f = self
+            .r
+            .program
+            .function(func)
+            .ok_or_else(|| unknown(func.as_str()))?;
+        if param_args.is_empty()
+            && !f.params.is_empty()
+            && f.params.iter().all(|p| self.r.names.contains(&p.name))
+        {
+            *param_args = f
+                .params
+                .iter()
+                .map(|p| poly_ir::ParamAff::var(&p.name))
+                .collect();
+        }
+        if f.params.len() != param_args.len() || f.args.len() != args.len() {
+            return Err(invalid("incorrect call arity"));
+        }
+        self.r.prove_call_context(f, param_args)?;
+        for predicate in &f.geo_obligations {
+            self.predicate(
+                &self
                     .r
-                    .program
-                    .function(func)
-                    .ok_or_else(|| unknown(func.as_str()))?;
-                if f.params.len() != param_args.len() || f.args.len() != args.len() {
-                    return Err(invalid("incorrect call arity"));
-                }
-                self.r.prove_call_context(f, param_args)?;
-                for predicate in &f.geo_obligations {
-                    self.predicate(
-                        &self
-                            .r
-                            .instantiate_predicate(predicate, &f.params, param_args)?,
-                    )?;
-                }
-                for (a, b) in f.args.iter().zip(args) {
-                    let t = self.expr(b)?;
-                    let expected = self.r.instantiate_type(&a.ty, &f.params, param_args)?;
-                    self.equal(&expected, &t)?;
-                }
-                self.r.instantiate_type(&f.ret_ty, &f.params, param_args)?
-            }
+                    .instantiate_predicate(predicate, &f.params, param_args)?,
+            )?;
+        }
+        for (arg, decl) in args.iter_mut().zip(&f.args) {
+            let actual = self.expr(arg)?;
+            let expected = self.r.instantiate_type(&decl.ty, &f.params, param_args)?;
+            self.coerce(arg, &actual, &expected)?;
+        }
+        self.r.instantiate_type(&f.ret_ty, &f.params, param_args)
+    }
+    fn infer_table(&mut self, e: &mut Expr) -> Result<Ty> {
+        Ok(match &mut e.kind {
             ExprKind::TableFor {
                 var,
                 dom,
@@ -1432,6 +1591,12 @@ impl Checker<'_, '_> {
                 }
                 *elem
             }
+            _ => unreachable!(),
+        })
+    }
+    fn infer_sum(&mut self, e: &mut Expr) -> Result<Ty> {
+        let closed = matches!(e.kind, ExprKind::ClosedSum { .. });
+        Ok(match &mut e.kind {
             ExprKind::Sum { var, dom, body } | ExprKind::ClosedSum { var, dom, body } => {
                 let d = self.r.dom(dom)?;
                 if !d.is_bounded()? {
@@ -1477,6 +1642,12 @@ impl Checker<'_, '_> {
                 self.r.lattice(*l)?;
                 Ty::Float
             }
+            _ => unreachable!(),
+        })
+    }
+    fn infer_geometry(&mut self, e: &mut Expr) -> Result<Ty> {
+        let span = e.span;
+        Ok(match &mut e.kind {
             ExprKind::PolyDim(poly) => {
                 let (base, _) = self.r.similarity("dim", poly)?;
                 *e = Expr::with_span(ExprKind::IntLit(base.intrinsic_dim()? as i64), span);
@@ -1530,6 +1701,12 @@ impl Checker<'_, '_> {
                     Ty::Float
                 }
             }
+            _ => unreachable!(),
+        })
+    }
+    fn infer_field(&mut self, e: &mut Expr) -> Result<Ty> {
+        let inner = matches!(e.kind, ExprKind::BandlimitedInner { .. });
+        Ok(match &mut e.kind {
             ExprKind::BandlimitedScale { scalar, field } => {
                 let s = self.expr(scalar)?;
                 if !numeric(&s) {
@@ -1585,6 +1762,11 @@ impl Checker<'_, '_> {
                     window,
                 }
             }
+            _ => unreachable!(),
+        })
+    }
+    fn infer_sampling(&mut self, expression: &mut Expr) -> Result<Ty> {
+        Ok(match &mut expression.kind {
             ExprKind::BandlimitedMake {
                 poly,
                 lattice,
@@ -1593,16 +1775,13 @@ impl Checker<'_, '_> {
             } => {
                 self.r.similarity_with_shift("Bandlimited", poly)?;
                 self.check_spectral_support(poly, *lattice)?;
-                let expected = table(
-                    &DomExpr::PolyAtLattice {
+                self.check_samples(
+                    samples,
+                    DomExpr::PolyAtLattice {
                         poly: window.clone(),
                         lattice: *lattice,
                     },
-                    Ty::Complex,
-                    &LayoutHint::Affine,
-                );
-                let t = self.expr(samples)?;
-                self.equal(&expected, &t)?;
+                )?;
                 Ty::Bandlimited {
                     poly: poly.clone(),
                     lattice: *lattice,
@@ -1665,7 +1844,53 @@ impl Checker<'_, '_> {
                     window: PolyExpr::Intersect(Box::new(w), Box::new(v)),
                 }
             }
+            _ => unreachable!(),
         })
+    }
+    fn check_samples(&mut self, samples: &mut Expr, dom: DomExpr) -> Result<()> {
+        let actual = self.expr(samples)?;
+        let expected = table(&dom, Ty::Complex, &LayoutHint::Affine);
+        let result = self.coerce(samples, &actual, &expected);
+        let Ty::Table {
+            dom: source,
+            elem,
+            layout,
+        } = &actual
+        else {
+            return result;
+        };
+        // Equality ignores storage layout, but sampling requires affine storage.
+        if (result.is_ok() && *layout == LayoutHint::Affine)
+            || (**elem != Ty::Complex && !can_widen_numeric(elem, &Ty::Complex))
+            || !self.r.dom(&dom)?.is_equal(&self.r.dom(source)?)?
+        {
+            return result;
+        }
+        let src = self.fresh_name("bl_src");
+        let var = self.fresh_name("bl_k");
+        let mut read = Expr::new(ExprKind::Index {
+            table: Box::new(Expr::var(&src)),
+            index: IndexExpr::var(&var, self.r.dom(&dom)?.dim()),
+        });
+        promote(&mut read, elem, &Ty::Complex);
+        // Preserve the source's analysis slots by evaluating it once, before the loop.
+        let span = samples.span;
+        let value = take_expr(samples);
+        *samples = Expr::with_span(
+            ExprKind::Let {
+                name: src,
+                ty: None,
+                value,
+                body: Box::new(Expr::new(ExprKind::TableFor {
+                    var,
+                    dom,
+                    layout: LayoutHint::Affine,
+                    body: Box::new(read),
+                })),
+            },
+            span,
+        );
+        Ok(())
     }
     fn vector(&self, t: &Ty, space: &poly_geom::AmbientSpace) -> Result<()> {
         if let Ty::VecR { space: id, dim } = t
@@ -1684,16 +1909,33 @@ impl Checker<'_, '_> {
         expected: Option<&Ty>,
     ) -> Result<Ty> {
         let pieces = self.partition(d, &arms.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>())?;
-        let mut ty = expected.cloned();
-        for ((dom, e), piece) in arms.iter_mut().zip(pieces) {
-            let t = self.bind(var, dom, piece, e)?;
-            if let Some(expected) = &ty {
-                self.equal(expected, &t)?;
-            } else {
-                ty = Some(t);
+        let types = arms
+            .iter_mut()
+            .zip(pieces)
+            .map(|((dom, e), piece)| self.bind(var, dom, piece, e))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(exp) = expected {
+            for ((_, arm), ty) in arms.iter_mut().zip(&types) {
+                self.coerce(arm, ty, exp)?;
             }
+            return Ok(exp.clone());
         }
-        ty.ok_or_else(|| invalid("cannot infer type of empty match"))
+        let (first, rest) = types
+            .split_first()
+            .ok_or_else(|| invalid("cannot infer type of empty match"))?;
+        if types.iter().all(numeric) {
+            let target = rest
+                .iter()
+                .fold(first.clone(), |acc, t| numeric_target(&acc, t));
+            for ((_, arm), ty) in arms.iter_mut().zip(&types) {
+                promote(arm, ty, &target);
+            }
+            return Ok(target);
+        }
+        for ty in rest {
+            self.equal(first, ty)?;
+        }
+        Ok(first.clone())
     }
     fn schedule(&mut self, d: &Dom, rec: Rec, hint: Option<&ScheduleHint>) -> Result<()> {
         let fail = |message: String| {
@@ -2100,13 +2342,7 @@ impl Checker<'_, '_> {
         let Ty::VecR { space, dim } = ty else {
             unreachable!()
         };
-        let name = loop {
-            let candidate = format!("__poly_xi_{}", self.next_xi);
-            self.next_xi += 1;
-            if !self.vars.contains_key(&candidate) && !self.r.names.contains(&candidate) {
-                break candidate;
-            }
-        };
+        let name = self.fresh_name("xi");
         let m = if hausdorff {
             usize::try_from(sim.base.intrinsic_dim()?).ok()
         } else {
@@ -2225,13 +2461,100 @@ impl Checker<'_, '_> {
         })
     }
 
+    fn fresh_name(&mut self, prefix: &str) -> String {
+        loop {
+            let candidate = format!("__poly_{prefix}_{}", self.next_xi);
+            self.next_xi += 1;
+            if !self.vars.contains_key(&candidate) && !self.r.names.contains(&candidate) {
+                break candidate;
+            }
+        }
+    }
+    fn coset_vector_type(&self, id: CosetId) -> Result<Ty> {
+        let space = self
+            .r
+            .program
+            .lattice(self.r.program.coset(id).superlattice)
+            .space;
+        Ok(Ty::VecR {
+            space,
+            dim: self.r.space(space)?.dim(),
+        })
+    }
+    fn index_vector_type(&self, d: &Dom) -> Result<Ty> {
+        let space = self
+            .r
+            .program
+            .spaces
+            .iter()
+            .position(|s| &s.space == d.space())
+            .ok_or_else(|| invalid("unknown ambient space"))?;
+        Ok(Ty::VecR {
+            space: SpaceId(space),
+            dim: d.dim(),
+        })
+    }
+    fn vector_operand(&mut self, x: &mut Expr) -> Result<Ty> {
+        let span = x.span;
+        match self.expr(x)? {
+            Ty::Index(dom) => {
+                if let ExprKind::Var(name) = &x.kind {
+                    x.kind = ExprKind::IndexToVecR(name.clone());
+                    return self.infer_binding(x);
+                }
+                let ty = self.index_vector_type(&self.r.dom(&dom)?)?;
+                let name = self.fresh_name("index");
+                *x = Expr::with_span(
+                    ExprKind::Let {
+                        name: name.clone(),
+                        ty: Some(Ty::Index(dom)),
+                        value: take_expr(x),
+                        body: Box::new(Expr::new(ExprKind::IndexToVecR(name))),
+                    },
+                    span,
+                );
+                Ok(ty)
+            }
+            Ty::Coset(id) => {
+                *x = Expr::with_span(ExprKind::CosetToVecR(take_expr(x)), span);
+                self.coset_vector_type(id)
+            }
+            t => Ok(t),
+        }
+    }
     fn unary(&mut self, expression: &mut Expr) -> Result<Ty> {
         let span = expression.span;
         let ExprKind::Unary(op, x) = &mut expression.kind else {
             unreachable!()
         };
-        let t = self.expr(x)?;
+        let t = if matches!(op, UnaryOp::Norm | UnaryOp::NormSq) {
+            self.vector_operand(x)?
+        } else {
+            self.expr(x)?
+        };
         Ok(match op {
+            UnaryOp::NormSq if matches!(t, Ty::VecR { .. }) => {
+                let dot = |v: Box<Expr>| {
+                    Expr::with_span(ExprKind::Binary(BinaryOp::Dot, v.clone(), v), span)
+                };
+                *expression = if matches!(x.kind, ExprKind::Var(_) | ExprKind::IndexToVecR(_)) {
+                    dot(take_expr(x))
+                } else {
+                    let name = self.fresh_name("nsq");
+                    let body = Box::new(dot(Box::new(Expr::var(&name))));
+                    Expr::with_span(
+                        ExprKind::Let {
+                            name,
+                            ty: Some(t),
+                            value: take_expr(x),
+                            body,
+                        },
+                        span,
+                    )
+                };
+                Ty::Float
+            }
+            UnaryOp::NormSq if matches!(t, Ty::Complex | Ty::Bandlimited { .. }) => Ty::Float,
             UnaryOp::Neg if matches!(t, Ty::Bandlimited { .. }) => {
                 *expression = Expr::with_span(
                     ExprKind::BandlimitedScale {

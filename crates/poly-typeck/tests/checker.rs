@@ -1017,13 +1017,16 @@ fn fourier_order_follows_elaborated_vector_scaling() {
         space: SpaceId(0),
         bounds: vec![(Rat::zero(), Rat::one()); 2],
     });
-    let mut f = function(vector.clone(), Expr::binary(BinaryOp::Mul, lhs, rhs));
+    let mut f = function(vector.clone(), Expr::int(0));
     f.args.push(ArgDecl::new("v", vector));
     p.add_function(f);
-    let out = check(&p).unwrap();
-    assert_eq!(out.fourier_kernels, 2);
-    assert!((out.compiled_fourier[0].volume() - 1.0).abs() < 1e-10);
-    assert!((out.compiled_fourier[1].volume() - 0.5).abs() < 1e-10);
+    for op in [BinaryOp::Mul, BinaryOp::Div] {
+        p.functions[0].body = Expr::binary(op, lhs.clone(), rhs.clone());
+        let out = check(&p).unwrap();
+        assert_eq!(out.fourier_kernels, 2);
+        assert!((out.compiled_fourier[0].volume() - 1.0).abs() < 1e-10);
+        assert!((out.compiled_fourier[1].volume() - 0.5).abs() < 1e-10);
+    }
 }
 
 fn coordinate(axis: usize) -> Expr {
@@ -2352,4 +2355,335 @@ fn closed_sum_labels_inner_failure_and_outer_sum() {
         assert_eq!(err.secondary[0].span, outer);
         assert!(err.helps[0].contains("runtime `sum`"));
     }
+}
+
+#[test]
+fn numeric_branch_joins() {
+    for (target, other, cast) in [
+        (Ty::Float, Expr::float(2.0), UnaryOp::IntToFloat),
+        (
+            Ty::Complex,
+            Expr::complex(poly_geom::Complex::ONE),
+            UnaryOp::FloatToComplex,
+        ),
+    ] {
+        let (mut p, dom, inside, boundary) = grid();
+        let branch = Expr::new(ExprKind::If {
+            cond: Box::new(Expr::new(ExprKind::BoolLit(true))),
+            then_br: Box::new(Expr::int(1)),
+            else_br: Box::new(other.clone()),
+        });
+        let matched = Expr::new(ExprKind::TableMatch {
+            var: "k".into(),
+            dom: dom.clone(),
+            layout: LayoutHint::Affine,
+            arms: vec![(inside, other), (boundary, Expr::int(0))],
+        });
+        let ty = Ty::Table {
+            dom,
+            elem: Box::new(target.clone()),
+            layout: LayoutHint::Affine,
+        };
+        p.add_function(function(
+            Ty::Tuple(vec![target, ty]),
+            Expr::new(ExprKind::Tuple(vec![branch, matched])),
+        ));
+        let out = check(&p).unwrap();
+        let ExprKind::Tuple(items) = &out.elaborated.functions[0].body.kind else {
+            panic!()
+        };
+        let ExprKind::If { then_br, .. } = &items[0].kind else {
+            panic!()
+        };
+        let ExprKind::TableMatch { arms, .. } = &items[1].kind else {
+            panic!()
+        };
+        for value in [then_br.as_ref(), &arms[1].1] {
+            assert!(matches!(value.kind,ExprKind::Unary(op,_) if op==cast));
+        }
+        check(&out.elaborated).unwrap();
+    }
+}
+
+#[test]
+fn expected_types_and_implicit_call_parameters() {
+    let (mut p, dom, ..) = grid();
+    let mut callee = function(Ty::Complex, Expr::var("a"));
+    callee.name = "convert".into();
+    callee.args.push(ArgDecl::new("a", Ty::Float));
+    callee.args.push(ArgDecl::new(
+        "b",
+        Ty::Table {
+            dom: dom.clone(),
+            elem: Box::new(Ty::Complex),
+            layout: LayoutHint::Packed,
+        },
+    ));
+    p.add_function(callee);
+    let input = Expr::new(ExprKind::TableFor {
+        var: "i".into(),
+        dom,
+        body: Box::new(Expr::int(1)),
+        layout: LayoutHint::Affine,
+    });
+    let call = Expr::new(ExprKind::Call {
+        func: "convert".into(),
+        param_args: vec![],
+        args: vec![Expr::int(2), input],
+    });
+    let body = Expr::new(ExprKind::Let {
+        name: "x".into(),
+        ty: Some(Ty::Float),
+        value: Box::new(Expr::int(1)),
+        body: Box::new(Expr::new(ExprKind::Tuple(vec![Expr::var("x"), call]))),
+    });
+    p.add_function(function(Ty::Tuple(vec![Ty::Float, Ty::Complex]), body));
+    let out = check(&p).unwrap();
+    let funcs = &out.elaborated.functions;
+    assert!(matches!(
+        funcs[0].body.kind,
+        ExprKind::Unary(UnaryOp::FloatToComplex, _)
+    ));
+    let ExprKind::Let { value, body, .. } = &funcs[1].body.kind else {
+        panic!()
+    };
+    assert!(matches!(
+        value.kind,
+        ExprKind::Unary(UnaryOp::IntToFloat, _)
+    ));
+    let ExprKind::Tuple(items) = &body.kind else {
+        panic!()
+    };
+    let ExprKind::Call {
+        param_args, args, ..
+    } = &items[1].kind
+    else {
+        panic!()
+    };
+    assert_eq!(param_args, &[ParamAff::var("N")]);
+    assert!(matches!(
+        args[0].kind,
+        ExprKind::Unary(UnaryOp::IntToFloat, _)
+    ));
+    let ExprKind::TableFor {
+        layout: LayoutHint::Packed,
+        body,
+        ..
+    } = &args[1].kind
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        body.kind,
+        ExprKind::Unary(UnaryOp::FloatToComplex, _)
+    ));
+    check(&out.elaborated).unwrap();
+    p.functions[1].params.clear();
+    p.functions[1].param_constraints.clear();
+    assert!(check(&p).is_err());
+}
+
+#[test]
+fn bandlimited_sample_storage_and_promotion() {
+    let (mut p, field, _) = sampled_field();
+    let Ty::Bandlimited {
+        poly,
+        lattice,
+        window,
+    } = field.clone()
+    else {
+        panic!()
+    };
+    let dom = DomExpr::PolyAtLattice {
+        poly: window.clone(),
+        lattice,
+    };
+    let make = |samples| {
+        Expr::new(ExprKind::BandlimitedMake {
+            poly: poly.clone(),
+            lattice,
+            window: window.clone(),
+            samples: Box::new(samples),
+        })
+    };
+    let mut f = function(field, make(Expr::var("samples")));
+    f.args.push(ArgDecl::new("samples", table(dom.clone())));
+    p.add_function(f);
+    for (elem, layout) in [
+        (Ty::Int, LayoutHint::Affine),
+        (Ty::Complex, LayoutHint::Packed),
+    ] {
+        p.functions[0].args[0].ty = Ty::Table {
+            dom: dom.clone(),
+            elem: Box::new(elem),
+            layout,
+        };
+        let out = check(&p).unwrap();
+        let ExprKind::BandlimitedMake { samples, .. } = &out.elaborated.functions[0].body.kind
+        else {
+            panic!()
+        };
+        let ExprKind::Let { value, body, .. } = &samples.kind else {
+            panic!()
+        };
+        assert!(matches!(&value.kind,ExprKind::Var(n) if n=="samples"));
+        assert!(matches!(
+            body.kind,
+            ExprKind::TableFor {
+                layout: LayoutHint::Affine,
+                ..
+            }
+        ));
+        check(&out.elaborated).unwrap();
+    }
+    p.functions[0].body = make(Expr::new(ExprKind::TableFor {
+        var: "n".into(),
+        dom,
+        layout: LayoutHint::Affine,
+        body: Box::new(Expr::int(1)),
+    }));
+    let out = check(&p).unwrap();
+    let ExprKind::BandlimitedMake { samples, .. } = &out.elaborated.functions[0].body.kind else {
+        panic!()
+    };
+    let ExprKind::TableFor { body, .. } = &samples.kind else {
+        panic!()
+    };
+    assert!(matches!(
+        body.kind,
+        ExprKind::Unary(UnaryOp::FloatToComplex, _)
+    ));
+    check(&out.elaborated).unwrap();
+}
+
+#[test]
+fn vector_division_coordinates_and_squared_norms() {
+    let (mut p, field, _) = sampled_field();
+    let coord = |axis| {
+        Expr::new(ExprKind::VecCoord {
+            vec: Box::new(Expr::var("v")),
+            axis,
+        })
+    };
+    let squared = |x| Expr::unary(UnaryOp::NormSq, x);
+    let quotient = Expr::binary(BinaryOp::Div, Expr::var("v"), Expr::int(3));
+    let values = vec![
+        coord(0),
+        squared(Expr::var("v")),
+        squared(quotient),
+        squared(Expr::var("z")),
+        squared(Expr::var("band")),
+    ];
+    let mut f = function(
+        Ty::Tuple(vec![Ty::Float; values.len()]),
+        Expr::new(ExprKind::Tuple(values)),
+    );
+    f.args.push(ArgDecl::new(
+        "v",
+        Ty::VecR {
+            space: SpaceId(0),
+            dim: 1,
+        },
+    ));
+    f.args.push(ArgDecl::new("z", Ty::Complex));
+    f.args.push(ArgDecl::new("band", field));
+    p.add_function(f);
+    let out = check(&p).unwrap();
+    let ExprKind::Tuple(items) = &out.elaborated.functions[0].body.kind else {
+        panic!()
+    };
+    assert!(matches!(items[1].kind, ExprKind::Binary(BinaryOp::Dot, ..)));
+    let ExprKind::Let { value, body, .. } = &items[2].kind else {
+        panic!()
+    };
+    assert!(matches!(body.kind, ExprKind::Binary(BinaryOp::Dot, ..)));
+    let ExprKind::Binary(BinaryOp::VecScale, scalar, vector) = &value.kind else {
+        panic!()
+    };
+    assert!(matches!(vector.kind, ExprKind::Var(_)));
+    assert!(
+        matches!(&scalar.kind,ExprKind::Binary(BinaryOp::Div,_,den) if matches!(den.kind,ExprKind::Unary(UnaryOp::IntToFloat,_)))
+    );
+    for item in &items[3..] {
+        assert!(matches!(item.kind, ExprKind::Unary(UnaryOp::NormSq, _)));
+    }
+    check(&out.elaborated).unwrap();
+    p.functions[0].ret_ty = Ty::Float;
+    p.functions[0].body = coord(1);
+    assert!(
+        format!("{:?}", check(&p).unwrap_err())
+            .contains("vector coordinate index 1 out of range for dimension 1")
+    );
+}
+
+#[test]
+fn closed_index_squared_norm_is_a_direct_dot_product() {
+    let p = weight_program(Ty::Float, Expr::unary(UnaryOp::NormSq, Expr::var("k")));
+    let out = check(&p).unwrap();
+    assert_eq!(out.closed_sums.len(), 1);
+    let ExprKind::ClosedSum { body, .. } = &out.elaborated.functions[0].body.kind else {
+        panic!()
+    };
+    let ExprKind::Binary(BinaryOp::Dot, left, right) = &body.kind else {
+        panic!()
+    };
+    for arg in [left, right] {
+        assert!(matches!(&arg.kind,ExprKind::IndexToVecR(n) if n=="k"));
+    }
+    check(&out.elaborated).unwrap();
+}
+
+#[test]
+fn coset_vector_operands_and_table_widening() {
+    let (mut p, _, _, coset) = quotient_grid();
+    let value = || Expr::var("g");
+    for body in [
+        Expr::unary(UnaryOp::Norm, value()),
+        Expr::unary(UnaryOp::NormSq, value()),
+        Expr::new(ExprKind::VecCoord {
+            vec: Box::new(value()),
+            axis: 1,
+        }),
+    ] {
+        let ty = Ty::CosetTable {
+            coset,
+            elem: Box::new(Ty::Complex),
+        };
+        let expr = Expr::new(ExprKind::CosetFor {
+            var: "g".into(),
+            coset,
+            body: Box::new(body),
+        });
+        p.functions = vec![function(ty, expr)];
+        let out = check(&p).unwrap();
+        let ExprKind::CosetFor { body, .. } = &out.elaborated.functions[0].body.kind else {
+            panic!()
+        };
+        assert!(matches!(
+            body.kind,
+            ExprKind::Unary(UnaryOp::FloatToComplex, _)
+        ));
+        check(&out.elaborated).unwrap();
+    }
+}
+
+#[test]
+fn coercion_rejects_narrowing_and_wrong_domains() {
+    let (mut p, all, inside, _) = grid();
+    p.add_function(function(Ty::Int, Expr::float(1.0)));
+    assert!(check(&p).is_err());
+    p.functions[0] = function(
+        Ty::Table {
+            dom: all,
+            elem: Box::new(Ty::Float),
+            layout: LayoutHint::Packed,
+        },
+        Expr::new(ExprKind::TableFor {
+            var: "i".into(),
+            dom: inside,
+            layout: LayoutHint::Affine,
+            body: Box::new(Expr::int(1)),
+        }),
+    );
+    assert!(check(&p).is_err());
 }
