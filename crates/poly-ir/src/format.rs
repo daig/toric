@@ -1,7 +1,36 @@
 use crate::{
     ConstraintRel, CosetId, DomExpr as D, LatticeId, LayoutHint, ParamAff, ParamConstraint,
-    PolyExpr as P, Program, RatMat, RatVec, SpaceId, Ty,
+    PolyExpr as P, Program, RatMat, RatVec, SpaceId, Ty, parse_fiber_param,
 };
+
+fn display_param_name(name: &str) -> String {
+    if let Some((var, _, axis)) = parse_fiber_param(name) {
+        format!("{var}.{axis}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn fiber_point_var(point: &[ParamAff]) -> Option<&str> {
+    let first = point.first()?;
+    if first.constant != 0 || first.terms.len() != 1 || first.terms[0].1 != 1 {
+        return None;
+    }
+    let (var, uid, first_axis) = parse_fiber_param(&first.terms[0].0)?;
+    if first_axis != 0 {
+        return None;
+    }
+    for (axis, item) in point.iter().enumerate().skip(1) {
+        if item.constant != 0
+            || item.terms.len() != 1
+            || item.terms[0].1 != 1
+            || parse_fiber_param(&item.terms[0].0) != Some((var, uid, axis))
+        {
+            return None;
+        }
+    }
+    Some(var)
+}
 
 fn join(items: impl Iterator<Item = String>) -> String {
     items.collect::<Vec<_>>().join(", ")
@@ -14,8 +43,8 @@ fn affine(a: &ParamAff, sign: i128, constant: i128) -> String {
     for (name, k) in a
         .terms
         .iter()
-        .map(|(n, k)| (n.as_str(), sign * i128::from(*k)))
-        .chain([("", constant)])
+        .map(|(n, k)| (display_param_name(n), sign * i128::from(*k)))
+        .chain([(String::new(), constant)])
     {
         if k == 0 {
             continue;
@@ -31,7 +60,7 @@ fn affine(a: &ParamAff, sign: i128, constant: i128) -> String {
                 result.push('*');
             }
         }
-        result.push_str(name);
+        result.push_str(&name);
     }
     if result.is_empty() {
         "0".into()
@@ -297,6 +326,17 @@ impl Program {
                 self.format_aff_atom(aff),
                 self.format_dom(dom)
             ),
+            D::Fiber { aff, point } => {
+                if let Some(var) = fiber_point_var(point) {
+                    format!("{}.fiber({var})", self.format_aff_atom(aff))
+                } else {
+                    format!(
+                        "{}.fiber([{}])",
+                        self.format_aff_atom(aff),
+                        join(point.iter().map(|a| self.format_param_aff(a)))
+                    )
+                }
+            }
         }
     }
     fn format_aff_atom(&self, a: &crate::AffExpr) -> String {

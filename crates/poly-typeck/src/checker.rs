@@ -1222,6 +1222,7 @@ impl Checker<'_, '_> {
             E::Unary(..) | E::Binary(..) => unreachable!("operators handled by infer"),
             E::IndexToVecR(..) | E::Let { .. } => self.infer_binding(e),
             E::LetParam { .. }
+            | E::WithIndexParams { .. }
             | E::If { .. }
             | E::Tuple { .. }
             | E::TupleField { .. }
@@ -1233,7 +1234,9 @@ impl Checker<'_, '_> {
             | E::RecTable { .. }
             | E::Index { .. }
             | E::AffIndex { .. }
-            | E::AffApply { .. } => self.infer_table(e),
+            | E::AffApply { .. }
+            | E::Pullback { .. }
+            | E::PushAdd { .. } => self.infer_table(e),
             E::Sum { .. }
             | E::ClosedSum { .. }
             | E::Card { .. }
@@ -1589,6 +1592,7 @@ impl Checker<'_, '_> {
                 Ty::Float
             }
             ExprKind::Assert(assertion) => self.assertion(assertion)?,
+            ExprKind::WithIndexParams { .. } => return Err(invalid("WithIndexParams stub")),
             _ => unreachable!(),
         })
     }
@@ -1695,6 +1699,9 @@ impl Checker<'_, '_> {
             ExprKind::Index { table, index } => self.table_access(table, index, None)?,
             ExprKind::AffIndex { table, aff, index } => {
                 self.table_access(table, index, Some(aff))?
+            }
+            ExprKind::Pullback { .. } | ExprKind::PushAdd { .. } => {
+                return Err(invalid("Pullback/PushAdd stub"));
             }
             _ => unreachable!(),
         })

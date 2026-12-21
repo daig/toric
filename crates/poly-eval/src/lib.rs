@@ -621,24 +621,16 @@ impl<'a> Evaluator<'a> {
             | VecCoord { .. }
             | Assert(_)
             | Call { .. }
-            | LetParam { .. } => self.eval_op(expr, params, env),
-            TableFor { .. } | TableMatch { .. } | RecTable { .. } => {
-                self.eval_table(expr, params, env)
-            }
-            Index { table, index } => self.lookup_table_at(
-                table,
-                |eval, id| eval.index_key(&eval.program.lattice(id).lattice, index, params, env),
-                params,
-                env,
-            ),
-            AffApply { aff, arg } => {
-                let key = self.mapped_key(aff, arg, params, env)?;
-                self.index_value(self.program.aff_lattices(aff).1, &key)
-            }
-            AffIndex { table, aff, index } => {
-                let key = self.mapped_key(aff, index, params, env)?;
-                self.lookup_table_at(table, |_, _| Ok(key), params, env)
-            }
+            | LetParam { .. }
+            | WithIndexParams { .. } => self.eval_op(expr, params, env),
+            TableFor { .. }
+            | TableMatch { .. }
+            | RecTable { .. }
+            | Pullback { .. }
+            | PushAdd { .. }
+            | Index { .. }
+            | AffApply { .. }
+            | AffIndex { .. } => self.eval_table(expr, params, env),
             Sum { .. }
             | ClosedSum { .. }
             | Card(_)
@@ -928,6 +920,7 @@ impl<'a> Evaluator<'a> {
                 inner_env.remove(name);
                 self.eval(body, &inner_params, &inner_env)?
             }
+            WithIndexParams { .. } => return Err(invalid("Phase 3 eval stub")),
             _ => unreachable!("expected op expression"),
         })
     }
@@ -986,6 +979,21 @@ impl<'a> Evaluator<'a> {
                     lattice,
                     entries: rec.memo.take(),
                 })
+            }
+            Pullback { .. } | PushAdd { .. } => return Err(invalid("Phase 3 eval stub")),
+            Index { table, index } => self.lookup_table_at(
+                table,
+                |eval, id| eval.index_key(&eval.program.lattice(id).lattice, index, params, env),
+                params,
+                env,
+            )?,
+            AffApply { aff, arg } => {
+                let key = self.mapped_key(aff, arg, params, env)?;
+                self.index_value(self.program.aff_lattices(aff).1, &key)?
+            }
+            AffIndex { table, aff, index } => {
+                let key = self.mapped_key(aff, index, params, env)?;
+                self.lookup_table_at(table, |_, _| Ok(key), params, env)?
             }
             _ => unreachable!("expected table expression"),
         })

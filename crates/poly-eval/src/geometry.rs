@@ -240,6 +240,9 @@ impl Evaluator<'_> {
                         D::Image { aff, dom } | D::Preimage { aff, dom } => {
                             work.extend([Dom(dom, next), Aff(aff, next)]);
                         }
+                        D::Fiber { aff, .. } => {
+                            work.push(Aff(aff, next));
+                        }
                         _ => {}
                     }
                 }
@@ -361,6 +364,7 @@ impl Evaluator<'_> {
                 let (source, _) = self.program.aff_lattices(aff);
                 (source, values.morphism().preimage(&values.domain().1)?)
             }
+            Fiber { .. } => return Err(invalid("fiber domain stub")),
         })
     }
 

@@ -68,6 +68,7 @@ fn dom_uses(dom: &DomExpr, target: &str) -> bool {
         D::Image { aff, dom } | D::Preimage { aff, dom } => {
             aff_uses(aff, target) || dom_uses(dom, target)
         }
+        D::Fiber { aff, .. } => aff_uses(aff, target),
         D::Ref { .. } | D::Presburger { .. } | D::Universe(_) | D::Empty(_) => false,
     }
 }
@@ -169,6 +170,12 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         E::AffIndex { table, aff, index } => {
             free(table) || aff_uses(aff, target) || index.var_terms.iter().any(|(v, _)| v == target)
         }
+        E::Pullback { table, aff } | E::PushAdd { table, aff, .. } => {
+            free(table) || aff_uses(aff, target)
+        }
+        E::WithIndexParams {
+            index, dom, body, ..
+        } => index == target || dom_uses(dom, target) || free(body),
         E::LetParam { .. }
         | E::Let { .. }
         | E::FacetSum { .. }
@@ -259,7 +266,7 @@ pub fn domain_lattice(program: &Program, dom: &DomExpr) -> LatticeId {
         | DomExpr::ShiftCoset { dom: d, .. }
         | DomExpr::Translate { dom: d, .. } => domain_lattice(program, d),
         DomExpr::Image { aff, .. } => program.aff_lattices(aff).1,
-        DomExpr::Preimage { aff, .. } => program.aff_lattices(aff).0,
+        DomExpr::Preimage { aff, .. } | DomExpr::Fiber { aff, .. } => program.aff_lattices(aff).0,
     }
 }
 
@@ -508,6 +515,7 @@ impl Normalizer<'_> {
                 local.insert(name.clone(), Ty::Int);
                 self.ty(body, &local)?
             }
+            E::WithIndexParams { body, .. } => ty(body)?,
             E::Let {
                 name, value, body, ..
             } => {
@@ -549,6 +557,26 @@ impl Normalizer<'_> {
                 xs[*i].clone()
             }
             E::AffApply { aff, .. } => Ty::Index(self.program.aff_endpoints(aff).1),
+            E::Pullback { table, aff } => {
+                let Ty::Table { elem, layout, .. } = ty(table)? else {
+                    return Err("expected table".into());
+                };
+                Ty::Table {
+                    dom: self.program.aff_endpoints(aff).0,
+                    elem,
+                    layout,
+                }
+            }
+            E::PushAdd { table, aff, layout } => {
+                let Ty::Table { elem, .. } = ty(table)? else {
+                    return Err("expected table".into());
+                };
+                Ty::Table {
+                    dom: self.program.aff_endpoints(aff).1,
+                    elem,
+                    layout: layout.clone(),
+                }
+            }
             E::Index { table, .. } | E::AffIndex { table, .. } => {
                 let Ty::Table { elem, .. } = ty(table)? else {
                     return Err("expected table".into());

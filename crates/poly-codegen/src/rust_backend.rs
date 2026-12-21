@@ -929,6 +929,9 @@ impl Compiler<'_> {
                 let (_, target) = self.program.aff_endpoints(aff);
                 Ok((coords, Ty::Index(target)))
             }
+            E::WithIndexParams { .. } | E::Pullback { .. } | E::PushAdd { .. } => {
+                Err(unsupported("Phase 3 codegen stub"))
+            }
             E::Index { table, index } | E::AffIndex { table, index, .. } => {
                 let (value, Ty::Table { dom, elem, .. }) = self.table_operand(table, env)? else {
                     return Err(unsupported("table index"));

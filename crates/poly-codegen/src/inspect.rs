@@ -569,6 +569,9 @@ impl<'a> Walker<'a> {
             | E::CosetToVecR(a)
             | E::Index { table: a, .. }
             | E::AffIndex { table: a, .. }
+            | E::Pullback { table: a, .. }
+            | E::PushAdd { table: a, .. }
+            | E::WithIndexParams { body: a, .. }
             | E::CosetFor { body: a, .. }
             | E::CosetRuntimeSum { body: a, .. }
             | E::Sum { body: a, .. }

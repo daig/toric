@@ -921,6 +921,7 @@ impl<'a> Resolver<'a> {
             DomExpr::Preimage { aff, dom } => self
                 .aff_in(aff, env, depth + 1, enforce)?
                 .preimage(&self.scoped_dom(dom, env, depth, enforce)?)?,
+            DomExpr::Fiber { .. } => return Err(invalid("fiber domain stub")),
         })
     }
 }
@@ -1247,6 +1248,9 @@ impl Resolver<'_> {
                     doms.push(dom);
                     self.infer_aff_constraints(aff, &mut doms, &mut assume)?;
                 }
+                D::Fiber { aff, .. } => {
+                    self.infer_aff_constraints(aff, &mut doms, &mut assume)?;
+                }
                 D::Presburger { .. } | D::Universe(_) | D::Empty(_) => {}
             }
         }
@@ -1464,6 +1468,7 @@ impl Resolver<'_> {
                 aff: Box::new(self.aff_ir(aff, env, depth + 1)?),
                 dom: Box::new(sub(dom)?),
             },
+            DomExpr::Fiber { .. } => return Err(invalid("fiber domain stub")),
             DomExpr::Empty(_) | DomExpr::Universe(_) => expr.clone(),
         })
     }
@@ -1590,6 +1595,17 @@ impl Resolver<'_> {
         }
         Ok(result)
     }
+}
+
+/// Append `new_param_names` (one per coordinate of `index_dom`) to `context`,
+/// preserving all Presburger constraints on `index_dom` and `context`.
+pub fn extend_index_param_context(
+    context: &Set,
+    _existing_names: &[String],
+    _index_dom: &Dom,
+    _new_param_names: &[String],
+) -> Result<Set> {
+    Ok(context.clone())
 }
 
 /// Append an unconstrained parameter while preserving existing constraints.

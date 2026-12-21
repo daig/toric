@@ -2013,6 +2013,7 @@ impl Lower {
                 then_br, else_br, ..
             } => Some(numeric_join(self.expr_ty(then_br)?, self.expr_ty(else_br)?)),
             ExprKind::LetParam { body, .. }
+            | ExprKind::WithIndexParams { body, .. }
             | ExprKind::Sum { body, .. }
             | ExprKind::ClosedSum { body, .. } => self.expr_ty(body),
             ExprKind::Tuple(items) => Some(Ty::Tuple(
@@ -2034,6 +2035,8 @@ impl Lower {
             | ExprKind::Index { .. }
             | ExprKind::AffApply { .. }
             | ExprKind::AffIndex { .. }
+            | ExprKind::Pullback { .. }
+            | ExprKind::PushAdd { .. }
             | ExprKind::IndexToVecR(_)
             | ExprKind::CosetIndex { .. }
             | ExprKind::CosetLit { .. }
@@ -2123,6 +2126,26 @@ impl Lower {
                 layout: layout.clone(),
             }),
             ExprKind::AffApply { aff, .. } => Some(Ty::Index(self.program.aff_endpoints(aff).1)),
+            ExprKind::Pullback { table, aff } => {
+                let Ty::Table { elem, layout, .. } = self.expr_ty(table)? else {
+                    return None;
+                };
+                Some(Ty::Table {
+                    dom: self.program.aff_endpoints(aff).0,
+                    elem,
+                    layout,
+                })
+            }
+            ExprKind::PushAdd { table, aff, layout } => {
+                let Ty::Table { elem, .. } = self.expr_ty(table)? else {
+                    return None;
+                };
+                Some(Ty::Table {
+                    dom: self.program.aff_endpoints(aff).1,
+                    elem,
+                    layout: layout.clone(),
+                })
+            }
             ExprKind::CosetIndex { table, .. }
             | ExprKind::Index { table, .. }
             | ExprKind::AffIndex { table, .. } => match self.expr_ty(table)? {

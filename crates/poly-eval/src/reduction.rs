@@ -392,7 +392,9 @@ impl Evaluator<'_> {
             },
             Unary(..) | BoolLit(_) | Binary(..) => self.operator_ty(expr, env)?,
             If { then_br, .. } => self.expr_ty(then_br, env)?,
-            Sum { body, .. } | ClosedSum { body, .. } => self.expr_ty(body, env)?,
+            Sum { body, .. } | ClosedSum { body, .. } | WithIndexParams { body, .. } => {
+                self.expr_ty(body, env)?
+            }
             FacetSum {
                 poly,
                 normal_var,
@@ -407,13 +409,11 @@ impl Evaluator<'_> {
                 value,
                 body,
             } => {
+                let ty = ty.clone().or_else(|| self.expr_ty(value, env)).map(Rc::new);
                 let mut inner = env.clone();
                 inner.insert(
                     name.clone(),
-                    Binding::Value(
-                        Rc::new(Value::Tuple(vec![])),
-                        ty.clone().or_else(|| self.expr_ty(value, env)).map(Rc::new),
-                    ),
+                    Binding::Value(Rc::new(Value::Tuple(vec![])), ty),
                 );
                 self.expr_ty(body, &inner)?
             }
@@ -433,8 +433,11 @@ impl Evaluator<'_> {
             TableFor { .. }
             | TableMatch { .. }
             | RecTable { .. }
+            | Pullback { .. }
+            | PushAdd { .. }
             | Index { .. }
-            | AffIndex { .. } => self.table_ty(expr, env)?,
+            | AffIndex { .. }
+            | AffApply { .. } => self.table_ty(expr, env)?,
             LetParam { name, body, .. } => {
                 let mut inner = env.clone();
                 inner.remove(name);
@@ -445,9 +448,8 @@ impl Evaluator<'_> {
             | BandlimitedResample { .. }
             | BandlimitedModulate { .. }
             | BandlimitedMake { .. }
-            | BandlimitedSamples(_) => self.field_ty(expr, env)?,
-            AffApply { aff, .. } => Ty::Index(self.program.aff_endpoints(aff).1),
-            BandlimitedMulResample { .. } => return None,
+            | BandlimitedSamples(_)
+            | BandlimitedMulResample { .. } => self.field_ty(expr, env)?,
         })
     }
 
@@ -587,12 +589,33 @@ impl Evaluator<'_> {
                 elem: elem_ty.clone(),
                 layout: layout.clone(),
             },
+            Pullback { table, aff } => {
+                let Ty::Table { elem, layout, .. } = self.expr_ty(table, env)? else {
+                    return None;
+                };
+                Ty::Table {
+                    dom: self.program.aff_endpoints(aff).0,
+                    elem,
+                    layout,
+                }
+            }
+            PushAdd { table, aff, layout } => {
+                let Ty::Table { elem, .. } = self.expr_ty(table, env)? else {
+                    return None;
+                };
+                Ty::Table {
+                    dom: self.program.aff_endpoints(aff).1,
+                    elem,
+                    layout: layout.clone(),
+                }
+            }
             Index { table, .. } | AffIndex { table, .. } => {
                 let Ty::Table { elem, .. } = self.expr_ty(table, env)? else {
                     return None;
                 };
                 *elem
             }
+            AffApply { aff, .. } => Ty::Index(self.program.aff_endpoints(aff).1),
             _ => return None,
         })
     }

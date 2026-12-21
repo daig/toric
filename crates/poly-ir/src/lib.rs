@@ -307,6 +307,27 @@ pub enum DomExpr {
         aff: Box<AffExpr>,
         dom: Box<Self>,
     },
+    /// Fiber (point preimage) `aff.fiber(point) = { x in source(aff) | aff(x) == point }`.
+    Fiber {
+        aff: Box<AffExpr>,
+        point: Vec<ParamAff>,
+    },
+}
+
+/// Construct a canonical Stage-1 parameter name for a promoted `Index` coordinate.
+pub fn format_fiber_param(var: &str, uid: usize, axis: usize) -> String {
+    format!("__fib_{var}__{uid}_{axis}")
+}
+
+/// Parse a canonical Stage-1 parameter name created by [`format_fiber_param`].
+pub fn parse_fiber_param(name: &str) -> Option<(&str, usize, usize)> {
+    let rest = name.strip_prefix("__fib_")?;
+    let (var, tail) = rest.rsplit_once("__")?;
+    if var.is_empty() {
+        return None;
+    }
+    let (uid, axis) = tail.split_once('_')?;
+    Some((var, uid.parse().ok()?, axis.parse().ok()?))
 }
 
 /// Stage-1 piecewise quasi-affine morphism expression `source -> target`.
@@ -824,6 +845,14 @@ pub enum ExprKind {
         value: Box<Expr>,
         body: Box<Expr>,
     },
+    /// Promote the integer lattice coordinates of an in-scope `Index<dom>` variable
+    /// into scoped Stage-1 symbolic parameters `param_names` inside `body`.
+    WithIndexParams {
+        index: String,
+        dom: Box<DomExpr>,
+        param_names: Vec<String>,
+        body: Box<Expr>,
+    },
     If {
         cond: Box<Expr>,
         then_br: Box<Expr>,
@@ -882,6 +911,17 @@ pub enum ExprKind {
         table: Box<Expr>,
         aff: Box<AffExpr>,
         index: IndexExpr,
+    },
+    /// Contravariant zero-copy pullback view `table.at(aff)` (`source(aff) => Elem`).
+    Pullback {
+        table: Box<Expr>,
+        aff: Box<AffExpr>,
+    },
+    /// Covariant additive pushforward / scatter-free adjoint `table.push_add(aff)` (`target(aff) => Elem`).
+    PushAdd {
+        table: Box<Expr>,
+        aff: Box<AffExpr>,
+        layout: LayoutHint,
     },
     /// General reduction `sum var in dom => body` over `Int`, `Float`, or `Complex`.
     Sum {
@@ -1304,6 +1344,9 @@ impl DomExpr {
             Self::Image { aff, dom } | Self::Preimage { aff, dom } => {
                 aff.mentions_param(param) || dom.mentions_param(param)
             }
+            Self::Fiber { aff, point } => {
+                aff.mentions_param(param) || point.iter().any(|p| p.mentions_param(param))
+            }
             Self::Empty(_) | Self::Universe(_) => false,
         }
     }
@@ -1404,6 +1447,13 @@ impl DomExpr {
             Self::Preimage { aff, dom } => Self::Preimage {
                 aff: Box::new(aff.substitute_params(params, args)),
                 dom: sub(dom),
+            },
+            Self::Fiber { aff, point } => Self::Fiber {
+                aff: Box::new(aff.substitute_params(params, args)),
+                point: point
+                    .iter()
+                    .map(|p| p.substitute_params(params, args))
+                    .collect(),
             },
             Self::Empty(_) | Self::Universe(_) => self.clone(),
         }
@@ -1778,6 +1828,7 @@ impl Substitution<'_> {
                 self.aff(aff);
                 self.dom(dom);
             }
+            D::Fiber { aff, .. } => self.aff(aff),
             D::Presburger { .. } | D::Ref { .. } | D::Empty(_) | D::Universe(_) => {}
         }
     }
@@ -1883,6 +1934,10 @@ impl Substitution<'_> {
                 self.aff(aff);
                 self.index(index);
             }
+            E::Pullback { table, aff } | E::PushAdd { table, aff, .. } => {
+                self.expr(table);
+                self.aff(aff);
+            }
             E::CosetProject { index, .. } => self.index(index),
             E::CosetFor { var, body, .. }
             | E::CosetRuntimeSum { var, body, .. }
@@ -1947,6 +2002,17 @@ impl Substitution<'_> {
             E::LetParam { name, value, body } => {
                 self.expr(value);
                 if !self.shadows(name) {
+                    self.expr(body);
+                }
+            }
+            E::WithIndexParams {
+                dom,
+                param_names,
+                body,
+                ..
+            } => {
+                self.dom(dom);
+                if !param_names.iter().any(|name| self.shadows(name)) {
                     self.expr(body);
                 }
             }
@@ -2702,5 +2768,54 @@ mod tests {
             subst(&table(dom.clone())),
             table(dom.substitute_coset_var("g", C, &[2], &shift))
         );
+    }
+
+    #[test]
+    fn fiber_parameter_names_and_domains_format_and_track_dependencies() {
+        let mut p = Program::new();
+        let space = p.add_space("R2", AmbientSpace::euclidean(2));
+        let lat = p.add_lattice("Z2", space, Lattice::standard(AmbientSpace::euclidean(2)));
+        let dom = DomExpr::Universe(lat);
+        let id_aff = p.add_aff(
+            "add",
+            vec![ParamDecl::new("N")],
+            dom.clone(),
+            dom.clone(),
+            AffExpr::Identity(Box::new(dom.clone())),
+        );
+        let p0 = format_fiber_param("out_pt", 3, 0);
+        let p1 = format_fiber_param("out_pt", 3, 1);
+        assert_eq!(parse_fiber_param(&p0), Some(("out_pt", 3, 0)));
+        assert_eq!(parse_fiber_param(&p1), Some(("out_pt", 3, 1)));
+        let promoted_fiber = DomExpr::Fiber {
+            aff: Box::new(AffExpr::Ref {
+                id: id_aff,
+                param_args: vec![ParamAff::var("N")],
+            }),
+            point: vec![ParamAff::var(&p0), ParamAff::var(&p1)],
+        };
+        assert_eq!(p.format_dom(&promoted_fiber), "add[N].fiber(out_pt)");
+        assert!(promoted_fiber.mentions_param(&p0));
+        assert!(promoted_fiber.mentions_param("N"));
+        assert!(!promoted_fiber.mentions_param("M"));
+        let slice_fiber = promoted_fiber.substitute_params(
+            &[ParamDecl::new("N")],
+            &[ParamAff::new(vec![("M".into(), 2)], 1)],
+        );
+        assert!(slice_fiber.mentions_param("M"));
+        assert!(!slice_fiber.mentions_param("N"));
+        let stage1_fiber = DomExpr::Fiber {
+            aff: Box::new(AffExpr::Identity(Box::new(dom.clone()))),
+            point: vec![ParamAff::var("N"), ParamAff::constant(0)],
+        };
+        assert_eq!(p.format_dom(&stage1_fiber), "Aff::id(Z2).fiber([N, 0])");
+        let wrapped = Expr::new(E::WithIndexParams {
+            index: "out_pt".into(),
+            dom: Box::new(dom),
+            param_names: vec![p0, p1],
+            body: Box::new(Expr::new(E::Card(promoted_fiber))),
+        });
+        assert!(analytic::contains_free_var(&wrapped, "out_pt"));
+        assert!(!analytic::contains_free_var(&wrapped, "other"));
     }
 }
