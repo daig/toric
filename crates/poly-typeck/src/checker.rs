@@ -1,11 +1,12 @@
-use crate::geometry::{Resolver, build_param_context, invalid, prefix, unknown};
+use crate::geometry::{Resolver, build_param_context, invalid, prefix, sample_parameters, unknown};
 use crate::{AnalyticKind, AnalyticSumInfo, CheckedProgram, Result, TypeError, TypeErrorKind as K};
 use isl::{Context, Map, ScheduleConstraints, Set, SetDim, UnionMap, UnionSet};
 use poly_geom::{BijectivityFailure, CoverageError, Dom, Rat, RatMat, RatVec};
 use poly_ir::analytic::{OscillatoryPlan, domain_lattice, normalize_oscillatory};
 use poly_ir::{
     AffExpr, AffId, AssertKind, BinaryOp, CosetId, DomExpr, Expr, ExprKind, GeoPredicate,
-    IndexExpr, LayoutHint, PolyExpr, Program, ScheduleHint, SpaceId, Span, Ty, UnaryOp,
+    IndexExpr, LayoutHint, ParamAff, PolyExpr, Program, ScheduleHint, SpaceId, Span, Ty, UnaryOp,
+    format_fiber_param,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -259,6 +260,7 @@ type IndexBlocks = Vec<std::ops::Range<usize>>;
 struct Rec {
     name: String,
     consumer: usize,
+    n_params: usize,
     deps: Vec<Map>,
 }
 struct Checker<'a, 'b> {
@@ -271,6 +273,8 @@ struct Checker<'a, 'b> {
     rec: Vec<Rec>,
     rec_bindings: HashMap<String, usize>,
     index_bindings: HashMap<String, usize>,
+    // Index aliases share a position and therefore the same promoted coordinates.
+    promoted_indices: HashMap<usize, Vec<String>>,
     out: &'b mut CheckedProgram,
 }
 impl<'a, 'b> Checker<'a, 'b> {
@@ -292,6 +296,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             rec: Vec::new(),
             rec_bindings: HashMap::new(),
             index_bindings: HashMap::new(),
+            promoted_indices: HashMap::new(),
             out,
         }
     }
@@ -355,17 +360,6 @@ fn table(dom: &DomExpr, elem: Ty, layout: &LayoutHint) -> Ty {
         layout: layout.clone(),
     }
 }
-fn sample_parameters(point: &isl::Point, names: &[String]) -> String {
-    if names.is_empty() {
-        return String::new();
-    }
-    let values = names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| format!("{name}={}", point.coordinate(SetDim::Param, i)))
-        .collect::<Vec<_>>();
-    format!(" at {}", values.join(", "))
-}
 fn index_failure(s: &Set, names: &[String], message: &str) -> Result<TypeError> {
     let point = s.sample_point()?;
     let witness_coords = point.as_ref().and_then(|p| {
@@ -405,6 +399,10 @@ impl Checker<'_, '_> {
             promote(expr, actual, expected);
             return Ok(());
         }
+        let mut target = expr;
+        while let ExprKind::Let { ref mut body, .. } = target.kind {
+            target = body;
+        }
         match (expected, actual) {
             (Ty::Index(dst), Ty::Index(src)) => {
                 let source = self.r.dom(src)?;
@@ -434,7 +432,7 @@ impl Checker<'_, '_> {
                 }
                 | ExprKind::TableMatch {
                     layout: current, ..
-                }) = &mut expr.kind
+                }) = &mut target.kind
                 else {
                     return self.equal(expected, actual);
                 };
@@ -444,7 +442,7 @@ impl Checker<'_, '_> {
                 }
                 if current == layout && (from == elem || can_widen_numeric(from, elem)) {
                     if from != elem {
-                        match &mut expr.kind {
+                        match &mut target.kind {
                             ExprKind::TableFor { body, .. } => promote(body, from, elem),
                             ExprKind::TableMatch { arms, .. } => {
                                 for (_, arm) in arms {
@@ -466,7 +464,7 @@ impl Checker<'_, '_> {
             ) if self.r.coset(*coset)? == self.r.coset(*source)?
                 && can_widen_numeric(from, elem) =>
             {
-                if let ExprKind::CosetFor { body, .. } = &mut expr.kind {
+                if let ExprKind::CosetFor { body, .. } = &mut target.kind {
                     promote(body, from, elem);
                     return Ok(());
                 }
@@ -1294,13 +1292,15 @@ impl Checker<'_, '_> {
                 Ty::VecR { space: *space, dim }
             }
             ExprKind::LatticeCoord { var, axis } => {
-                let d = &self.indices[*self
+                let pos = *self
                     .index_bindings
                     .get(var)
-                    .ok_or_else(|| unknown(var.as_str()))?]
-                .1;
-                if *axis >= d.dim() {
+                    .ok_or_else(|| unknown(var.as_str()))?;
+                if *axis >= self.indices[pos].1.dim() {
                     return Err(invalid("coordinate axis out of range"));
+                }
+                if let Some(params) = self.promoted_indices.get(&pos) {
+                    e.kind = ExprKind::ParamRef(params[*axis].clone());
                 }
                 Ty::Int
             }
@@ -1531,7 +1531,7 @@ impl Checker<'_, '_> {
                 let old = self.vars.remove(name);
                 let index = self.index_bindings.remove(name);
                 let rec = self.rec_bindings.remove(name);
-                let result = self.scoped(names, context, body);
+                let result = self.scoped(names, context, None, body);
                 restore_binding(&mut self.index_bindings, name, index);
                 restore_binding(&mut self.rec_bindings, name, rec);
                 if let Some(t) = old {
@@ -1558,8 +1558,8 @@ impl Checker<'_, '_> {
                     &self.r.context,
                     cond,
                 )?;
-                let t = self.scoped(self.r.names.clone(), yes, then_br)?;
-                let f = self.scoped(self.r.names.clone(), no, else_br)?;
+                let t = self.scoped(self.r.names.clone(), yes, None, then_br)?;
+                let f = self.scoped(self.r.names.clone(), no, None, else_br)?;
                 if numeric(&t) && numeric(&f) {
                     let target = numeric_target(&t, &f);
                     promote(then_br, &t, &target);
@@ -1592,9 +1592,60 @@ impl Checker<'_, '_> {
                 Ty::Float
             }
             ExprKind::Assert(assertion) => self.assertion(assertion)?,
-            ExprKind::WithIndexParams { .. } => return Err(invalid("WithIndexParams stub")),
+            ExprKind::WithIndexParams {
+                index,
+                dom,
+                param_names,
+                body,
+            } => self.with_index_params(index, dom, param_names, body)?,
             _ => unreachable!(),
         })
+    }
+
+    fn with_index_params(
+        &mut self,
+        index: &str,
+        dom: &mut DomExpr,
+        params: &[String],
+        body: &mut Expr,
+    ) -> Result<Ty> {
+        let Ty::Index(active) = self.vars.get(index).ok_or_else(|| unknown(index))? else {
+            return Err(invalid(format!("`{index}` is not an index variable")));
+        };
+        let pos = *self
+            .index_bindings
+            .get(index)
+            .ok_or_else(|| unknown(index))?;
+        // Match arms refine the domain known when the promotion was constructed.
+        dom.clone_from(active);
+        if let Some(name) = params.iter().find(|p| self.vars.contains_key(*p)) {
+            return Err(invalid(format!(
+                "index parameter `{name}` shadows a variable"
+            )));
+        }
+        let context = crate::extend_index_param_context(
+            &self.r.context,
+            &self.r.names,
+            &self.indices[pos].1,
+            params,
+        )?;
+        let mut names = self.r.names.clone();
+        names.extend_from_slice(params);
+        let previous = self.promoted_indices.insert(pos, params.to_vec());
+        let result = self.scoped(names, context, Some(pos), body);
+        if let Some(old) = previous {
+            self.promoted_indices.insert(pos, old);
+        } else {
+            self.promoted_indices.remove(&pos);
+        }
+        let ty = result?;
+        if params.iter().any(|p| ty.mentions_param(p)) {
+            return Err(invalid(format!(
+                "fiber-dependent type `{}` cannot escape promoted index `{index}`",
+                self.r.program.format_ty(&ty)
+            )));
+        }
+        Ok(ty)
     }
     fn infer_call(&mut self, e: &mut Expr) -> Result<Ty> {
         let ExprKind::Call {
@@ -1639,6 +1690,7 @@ impl Checker<'_, '_> {
         self.r.instantiate_type(&f.ret_ty, &f.params, param_args)
     }
     fn infer_table(&mut self, e: &mut Expr) -> Result<Ty> {
+        fuse_pullbacks(&mut e.kind);
         Ok(match &mut e.kind {
             ExprKind::TableFor {
                 var,
@@ -1680,6 +1732,7 @@ impl Checker<'_, '_> {
                 self.rec.push(Rec {
                     name: name.clone(),
                     consumer: self.indices.len(),
+                    n_params: self.r.names.len(),
                     deps: Vec::new(),
                 });
                 let result = self.arms(var, &d, arms, Some(elem_ty));
@@ -1700,10 +1753,179 @@ impl Checker<'_, '_> {
             ExprKind::AffIndex { table, aff, index } => {
                 self.table_access(table, index, Some(aff))?
             }
-            ExprKind::Pullback { .. } | ExprKind::PushAdd { .. } => {
-                return Err(invalid("Pullback/PushAdd stub"));
-            }
+            ExprKind::Pullback { .. } | ExprKind::PushAdd { .. } => self.materialize(e)?,
             _ => unreachable!(),
+        })
+    }
+
+    fn default_layout(&self, dom: &DomExpr) -> LayoutHint {
+        if let DomExpr::Ref { id, .. } = dom {
+            self.r.program.dom(*id).default_layout.clone()
+        } else {
+            LayoutHint::Affine
+        }
+    }
+
+    fn materialize(&mut self, e: &mut Expr) -> Result<Ty> {
+        let (mut source, aff, push_layout) =
+            match std::mem::replace(&mut e.kind, ExprKind::IntLit(0)) {
+                ExprKind::Pullback { table, aff } => (table, aff, None),
+                ExprKind::PushAdd { table, aff, layout } => (table, aff, Some(layout)),
+                _ => unreachable!(),
+            };
+        // Keep the checked operand intact, including any analysis slots it reserved.
+        let ty = self.expr(&mut source)?;
+        let bind = !matches!(source.kind, ExprKind::Var(_));
+        let name = if let ExprKind::Var(name) = &source.kind {
+            name.clone()
+        } else {
+            self.fresh_name("src")
+        };
+        let (result, body) = if let Some(layout) = push_layout {
+            let kind = self.push_add(&name, &ty, aff, layout)?;
+            let mut body = Expr::with_span(kind, e.span);
+            if bind {
+                self.vars.insert(name.clone(), ty.clone());
+            }
+            let result = self.expr(&mut body);
+            if bind {
+                self.vars.remove(&name);
+            }
+            (result?, body.kind)
+        } else {
+            self.pullback(&name, &ty, aff)?
+        };
+        e.kind = if bind {
+            ExprKind::Let {
+                name,
+                ty: Some(ty),
+                value: source,
+                body: Box::new(Expr::with_span(body, e.span)),
+            }
+        } else {
+            body
+        };
+        Ok(result)
+    }
+
+    fn pullback(&mut self, src: &str, ty: &Ty, aff: Box<AffExpr>) -> Result<(Ty, ExprKind)> {
+        let Ty::Table { dom, elem, .. } = ty else {
+            return Err(invalid("pullback requires a table"));
+        };
+        let table_dom = self.r.dom(dom)?;
+        let m = self.r.morphism(&aff)?;
+        if m.target().lattice() != table_dom.lattice() {
+            return Err(invalid(
+                "morphism target lattice does not match table domain lattice",
+            ));
+        }
+        let outside = m
+            .image()?
+            .raw_coords()
+            .clone()
+            .subtract(table_dom.raw_coords())?;
+        if !outside.is_empty()? {
+            return Err(index_failure(
+                &outside,
+                &self.r.names,
+                "mapped index outside table domain",
+            )?);
+        }
+        if !m.source().is_bounded()? {
+            return Err(invalid(
+                "materialized pullback table requires bounded source domain",
+            ));
+        }
+        let dom = self.r.morphism_source(&aff)?;
+        let layout = self.default_layout(&dom);
+        self.layout(m.source(), &layout)?;
+        let var = self.fresh_name("k");
+        let body = Expr::new(ExprKind::AffIndex {
+            table: Box::new(Expr::var(src)),
+            aff,
+            index: IndexExpr::var(&var, m.source().dim()),
+        });
+        Ok((
+            table(&dom, *elem.clone(), &layout),
+            ExprKind::TableFor {
+                var,
+                dom,
+                layout,
+                body: Box::new(body),
+            },
+        ))
+    }
+
+    fn push_add(
+        &mut self,
+        src: &str,
+        ty: &Ty,
+        aff: Box<AffExpr>,
+        mut layout: LayoutHint,
+    ) -> Result<ExprKind> {
+        let Ty::Table { dom, elem, .. } = ty else {
+            return Err(invalid("push_add requires a numeric table"));
+        };
+        if !numeric(elem) {
+            return Err(invalid("push_add requires a numeric table"));
+        }
+        let table_dom = self.r.dom(dom)?;
+        let m = self.r.morphism(&aff)?;
+        if m.source().lattice() != table_dom.lattice() {
+            return Err(invalid(
+                "push_add morphism source lattice does not match table domain lattice",
+            ));
+        }
+        let outside = m.source().subtract(&table_dom)?;
+        if !outside.is_empty()? {
+            return Err(index_failure(
+                outside.raw_coords(),
+                &self.r.names,
+                "push_add morphism source exceeds table domain",
+            )?);
+        }
+        if !m.target().is_bounded()? {
+            return Err(invalid("push_add target domain must be bounded"));
+        }
+        let dom = self.r.morphism_target(&aff)?;
+        if layout == LayoutHint::Affine {
+            layout = self.default_layout(&dom);
+        }
+        self.layout(m.target(), &layout)?;
+        let (y, param_names) = loop {
+            let y = self.fresh_name("y");
+            let params: Vec<_> = (0..m.target().dim())
+                .map(|axis| format_fiber_param(&y, self.next_xi, axis))
+                .collect();
+            if params
+                .iter()
+                .all(|p| !self.r.names.contains(p) && !self.vars.contains_key(p))
+            {
+                break (y, params);
+            }
+        };
+        let x = self.fresh_name("x");
+        let point = param_names.iter().map(ParamAff::var).collect();
+        let read = Expr::new(ExprKind::Index {
+            table: Box::new(Expr::var(src)),
+            index: IndexExpr::var(&x, m.source().dim()),
+        });
+        let sum = Expr::new(ExprKind::Sum {
+            var: x,
+            dom: DomExpr::Fiber { aff, point },
+            body: Box::new(read),
+        });
+        let body = Expr::new(ExprKind::WithIndexParams {
+            index: y.clone(),
+            dom: Box::new(dom.clone()),
+            param_names,
+            body: Box::new(sum),
+        });
+        Ok(ExprKind::TableFor {
+            var: y,
+            dom,
+            layout,
+            body: Box::new(body),
         })
     }
     fn aff_apply(&self, aff: &AffExpr, arg: &IndexExpr) -> Result<(Ty, Map)> {
@@ -1771,10 +1993,15 @@ impl Checker<'_, '_> {
             .ok_or_else(|| invalid("missing recurrence consumer"))?;
         let total = access.map_space().n_domain();
         // Forget enclosing and nested indices, then orient producer -> consumer.
-        let dep = access
+        let mut dep = access
             .project_out(isl::MapDim::In, consumer.end, total - consumer.end)?
             .project_out(isl::MapDim::In, 0, consumer.start)?
             .reverse();
+        // Parameters introduced inside the recurrence are local to this read.
+        let n_params = dep.map_space().n_param();
+        if n_params > rec.n_params {
+            dep = dep.project_out(isl::MapDim::Param, rec.n_params, n_params - rec.n_params)?;
+        }
         rec.deps.push(dep);
         Ok(())
     }
@@ -2416,15 +2643,68 @@ fn take_expr(e: &mut Expr) -> Box<Expr> {
     Box::new(std::mem::replace(e, Expr::int(0)))
 }
 
+// Peel views before checking the operand as a value. A recurrence must still
+// see a direct read, and t.at(f).at(g)[h(p)] applies h, then g, then f.
+fn fuse_pullbacks(kind: &mut ExprKind) {
+    use ExprKind as E;
+    let (E::Index { table, .. } | E::AffIndex { table, .. } | E::Pullback { table, .. }) = kind
+    else {
+        return;
+    };
+    if !matches!(table.kind, E::Pullback { .. }) {
+        return;
+    }
+    let (mut table, mut aff, index) = match std::mem::replace(kind, E::IntLit(0)) {
+        E::Index { table, index } => (table, None, Some(index)),
+        E::AffIndex { table, aff, index } => (table, Some(aff), Some(index)),
+        E::Pullback { table, aff } => (table, Some(aff), None),
+        _ => unreachable!(),
+    };
+    while let E::Pullback {
+        table: source,
+        aff: inner,
+    } = table.kind
+    {
+        table = source;
+        aff = Some(match aff {
+            Some(outer) => Box::new(AffExpr::Then(outer, inner)),
+            None => inner,
+        });
+    }
+    let aff = aff.expect("at least one pullback");
+    *kind = if let Some(index) = index {
+        E::AffIndex { table, aff, index }
+    } else {
+        E::Pullback { table, aff }
+    };
+}
+
 impl Checker<'_, '_> {
-    fn scoped(&mut self, names: Vec<String>, context: Set, body: &mut Expr) -> Result<Ty> {
+    fn scoped(
+        &mut self,
+        names: Vec<String>,
+        context: Set,
+        promoted: Option<usize>,
+        body: &mut Expr,
+    ) -> Result<Ty> {
         let mut indices = Vec::with_capacity(self.indices.len());
-        for (var, d) in &self.indices {
-            let coords = d
+        for (pos, (var, d)) in self.indices.iter().enumerate() {
+            let mut coords = d
                 .raw_coords()
                 .clone()
                 .align_params(context.space())
                 .intersect_params(&context)?;
+            if promoted == Some(pos) {
+                // Keep the index and its new parameters equal in joint access maps.
+                for axis in 0..d.dim() {
+                    coords = coords.equate(
+                        SetDim::Set,
+                        axis,
+                        SetDim::Param,
+                        self.r.names.len() + axis,
+                    )?;
+                }
+            }
             indices.push((
                 var.clone(),
                 Dom::from_lattice_coords(d.lattice().clone(), names.clone(), coords)?,

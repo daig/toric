@@ -1,14 +1,17 @@
 use poly_geom::{
-    AmbientSpace, BijectivityFailure, CoverageError, Lattice, MorphismFailure, Rat, RatVec,
+    AmbientSpace, BijectivityFailure, CoverageError, Dom, Lattice, MorphismFailure, Rat, RatMat,
+    RatVec,
 };
 use poly_ir::{
     AffCoordMode, AffExpr, AffId, ArgDecl, BinaryOp, DomExpr, Expr, ExprKind, FuncDef,
     GeoPredicate, IndexExpr, LatticeId, LayoutHint, ParamAff, ParamConstraint, ParamDecl,
-    ParamStaticAssert, PolyExpr, PresburgerExpr as E, Program, SpaceId, Span, Ty,
+    ParamStaticAssert, PolyExpr, PresburgerExpr as E, Program, SpaceId, Span, Ty, UnaryOp,
+    format_fiber_param, parse_fiber_param,
 };
 use poly_typeck::{
-    CheckedProgram, TypeError, TypeErrorKind as K, TypeckOptions, build_param_context,
-    check_program, resolve_aff_expr, resolve_dom_expr,
+    AnalyticKind, CheckedProgram, TypeError, TypeErrorKind as K, TypeckOptions,
+    build_param_context, check_program, extend_index_param_context, resolve_aff_expr,
+    resolve_dom_expr,
 };
 
 const DECL: Span = Span::new(10, 35);
@@ -331,6 +334,11 @@ fn assertions_infer_constraints_through_morphisms_and_domains() {
         GeoPredicate::DomSubset {
             sub: image(&east, &last),
             sup: first,
+            span: USE,
+        },
+        GeoPredicate::DomSubset {
+            sub: fiber(east, ParamAff::constant(0)),
+            sup: cube(1, 0, ParamAff::var("n")),
             span: USE,
         },
         GeoPredicate::DomDisjoint {
@@ -905,4 +913,872 @@ fn apply_instantiates_a_symbolic_dilation_in_the_target() {
     f.param_constraints = vec![ParamConstraint::ge("n", 1)];
     p.add_function(f);
     check(&p).unwrap();
+}
+
+fn fiber(aff: AffExpr, point: ParamAff) -> DomExpr {
+    DomExpr::Fiber {
+        aff: Box::new(aff),
+        point: vec![point],
+    }
+}
+
+fn double() -> AffExpr {
+    components(
+        &line(0, 4),
+        &line(0, 8),
+        vec![E::Scale(2.into(), Box::new(E::Coord(0)))],
+    )
+}
+
+#[test]
+fn index_parameter_context_preserves_constraints_and_coordinate_order() {
+    let ctx = isl::Context::new();
+    let names = ["M".into(), "N".into()];
+    let context = ctx.read_set("[M,N] -> { [] : M >= 2 and N > M }").unwrap();
+    for (coords, params, expected) in [
+        (
+            "[N] -> { [] : N <= 5 }",
+            vec![],
+            "[M,N] -> { [] : 2 <= M < N <= 5 }",
+        ),
+        (
+            "[N] -> { [u] : 0 <= u < N }",
+            vec!["a".into()],
+            "[M,N,a] -> { [] : 2 <= M < N and 0 <= a < N }",
+        ),
+        (
+            "[N] -> { [u,v] : 0 <= u < v < N }",
+            vec!["a".into(), "b".into()],
+            "[M,N,a,b] -> { [] : 2 <= M < N and 0 <= a < b < N }",
+        ),
+    ] {
+        let dom = Dom::from_lattice_coords(
+            Lattice::standard(AmbientSpace::euclidean(params.len())),
+            vec!["N".into()],
+            ctx.read_set(coords).unwrap(),
+        )
+        .unwrap();
+        let extended = extend_index_param_context(&context, &names, &dom, &params).unwrap();
+        let expected = ctx.read_set(expected).unwrap();
+        assert!(extended.space().is_proper_set());
+        assert_eq!(extended.set_space().n_set(), 0);
+        assert!(extended.space().has_equal_params(expected.space()));
+        assert!(extended.is_equal(expected).unwrap());
+    }
+}
+
+#[test]
+fn index_parameter_context_validates_dimensions_and_names() {
+    let ctx = isl::Context::new();
+    let dom = Dom::universe(&ctx, Lattice::standard(AmbientSpace::euclidean(2)));
+    let context = ctx.read_set("[N] -> { [] }").unwrap();
+    let names = ["N".into()];
+    let valid = ["x".into(), "y".into()];
+    for params in [
+        vec!["x".into()],
+        vec!["x".into(), "x".into()],
+        vec!["N".into(), "y".into()],
+        vec!["x".into(), String::new()],
+    ] {
+        assert!(extend_index_param_context(&context, &names, &dom, &params).is_err());
+    }
+    assert!(extend_index_param_context(&context, &[], &dom, &valid).is_err());
+    let nonempty_tuple = ctx.read_set("[N] -> { [x] }").unwrap();
+    assert!(extend_index_param_context(&nonempty_tuple, &names, &dom, &valid).is_err());
+    let foreign = isl::Context::new().read_set("[N] -> { [] }").unwrap();
+    assert!(extend_index_param_context(&foreign, &names, &dom, &valid).is_err());
+    let unnamed = isl::Set::universe(ctx.set_space(1, 0));
+    assert!(extend_index_param_context(&unnamed, &names, &dom, &valid).is_err());
+}
+
+#[test]
+fn stage_one_addition_fiber_is_the_exact_diagonal_slice() {
+    let mut p = program();
+    let square = cube(2, 0, ParamAff::var("N"));
+    let sums = cube(1, 0, ParamAff::new(vec![("N".into(), 2)], 0));
+    let add = p.add_aff_constrained(
+        "add",
+        vec![ParamDecl::new("N")],
+        vec![ParamConstraint::ge("N", 1)],
+        square.clone(),
+        sums.clone(),
+        components(
+            &square,
+            &sums,
+            vec![E::Add(Box::new(E::Coord(0)), Box::new(E::Coord(1)))],
+        ),
+    );
+    let slice = fiber(reference(add, ParamAff::var("N")), ParamAff::var("k"));
+    let mut f = function(
+        "count",
+        vec![],
+        Ty::Int,
+        Expr::new(ExprKind::Card(slice.clone())),
+    );
+    f.params = vec![ParamDecl::new("N"), ParamDecl::new("k")];
+    f.param_constraints = vec![
+        ParamConstraint::ge("N", 3),
+        ParamConstraint::ge("k", 0),
+        ParamConstraint::le("k", 4),
+    ];
+    let ctx = isl::Context::new();
+    let names = ["N".into(), "k".into()];
+    let params = build_param_context(&ctx, &names, &f.param_constraints).unwrap();
+    let d = resolve_dom_expr(&ctx, &p, &slice, &names, &params).unwrap();
+    let expected = ctx
+        .read_set(
+            "[N,k] -> { [u,v] : N >= 3 and 0 <= k <= 4 and 0 <= u < N and 0 <= v < N and u+v=k }",
+        )
+        .unwrap();
+    assert!(d.raw_coords().is_equal(expected).unwrap());
+    p.add_function(f);
+    check(&p).unwrap();
+}
+
+#[test]
+fn fiber_checks_declared_target_and_samples_the_offending_point() {
+    let mut p = program();
+    let odd = fiber(double(), ParamAff::constant(3));
+    let ctx = isl::Context::new();
+    let params = build_param_context(&ctx, &[], &[]).unwrap();
+    let empty = resolve_dom_expr(&ctx, &p, &odd, &[], &params).unwrap();
+    assert_eq!(empty.count_val().unwrap().to_i64(), Some(0));
+    p.add_function(function(
+        "odd",
+        vec![],
+        Ty::Int,
+        Expr::new(ExprKind::Card(odd)),
+    ));
+    check(&p).unwrap();
+
+    let f = &mut p.functions[0];
+    f.params = vec![ParamDecl::new("k")];
+    f.param_constraints = vec![ParamConstraint::ge("k", 0), ParamConstraint::le("k", 4)];
+    f.body = Expr::with_span(
+        ExprKind::Card(fiber(double(), ParamAff::new(vec![("k".into(), 2)], 1))),
+        USE,
+    );
+    let err = error(&p);
+    assert_eq!(err.span, USE);
+    assert!(
+        matches!(err.kind, K::IndexOutOfBounds { witness_coords: Some(w), message }
+        if w == [9] && message == "fiber point outside morphism target domain at k=4")
+    );
+    let wrong_dim = DomExpr::Fiber {
+        aff: Box::new(double()),
+        point: vec![],
+    };
+    let err = resolve_dom_expr(&ctx, &p, &wrong_dim, &[], &params).unwrap_err();
+    assert!(matches!(err.kind, K::InvalidOperation(_)));
+}
+
+#[test]
+fn calls_substitute_fiber_points_and_reject_unrepresentable_coefficients() {
+    let mut p = program();
+    let id = AffExpr::Identity(Box::new(DomExpr::Universe(LatticeId(0))));
+    let point = fiber(id, ParamAff::new(vec![("k".into(), 2)], 1));
+    let mut f = function(
+        "at_k",
+        vec![ArgDecl::new("i", Ty::Index(point.clone()))],
+        Ty::Index(point),
+        Expr::var("i"),
+    );
+    f.params = vec![ParamDecl::new("k")];
+    p.add_function(f);
+    let call = |scale| {
+        Expr::new(ExprKind::Call {
+            func: "at_k".into(),
+            param_args: vec![ParamAff::new(vec![("n".into(), scale)], 1)],
+            args: vec![Expr::var("j")],
+        })
+    };
+    let mut caller = function(
+        "caller",
+        vec![ArgDecl::new("j", Ty::Index(line(11, 12)))],
+        Ty::Index(line(11, 12)),
+        call(2),
+    );
+    caller.params = vec![ParamDecl::new("n")];
+    caller.param_constraints = vec![ParamConstraint::ge("n", 2), ParamConstraint::le("n", 2)];
+    p.add_function(caller);
+    check(&p).unwrap();
+    p.functions[1].body = call(i64::MAX);
+    assert!(matches!(error(&p).kind, K::InvalidOperation(s) if s.contains("Int range")));
+}
+
+fn promoted(index: &str, dom: &DomExpr, body: Expr) -> Expr {
+    Expr::new(ExprKind::WithIndexParams {
+        index: index.into(),
+        dom: Box::new(dom.clone()),
+        param_names: vec![format_fiber_param(index, 0, 0)],
+        body: Box::new(body),
+    })
+}
+
+fn at_index(aff: AffExpr, index: &str) -> DomExpr {
+    fiber(aff, ParamAff::var(format_fiber_param(index, 0, 0)))
+}
+
+fn coord(var: &str) -> Expr {
+    Expr::new(ExprKind::LatticeCoord {
+        var: var.into(),
+        axis: 0,
+    })
+}
+
+fn index(table: Expr, var: &str) -> Expr {
+    Expr::new(ExprKind::Index {
+        table: Box::new(table),
+        index: IndexExpr::var(var, 1),
+    })
+}
+
+fn sum(var: &str, dom: DomExpr, body: Expr) -> Expr {
+    Expr::new(ExprKind::Sum {
+        var: var.into(),
+        dom,
+        body: Box::new(body),
+    })
+}
+
+fn table_for(var: &str, dom: &DomExpr, body: Expr) -> Expr {
+    Expr::new(ExprKind::TableFor {
+        var: var.into(),
+        dom: dom.clone(),
+        body: Box::new(body),
+        layout: LayoutHint::Affine,
+    })
+}
+
+#[test]
+fn promoted_coordinates_correlate_fiber_and_outer_index() {
+    let mut p = program();
+    let grid = cube(2, 0, ParamAff::constant(4));
+    let zero = cube(2, 0, ParamAff::constant(1));
+    let params = [0, 1].map(|i| format_fiber_param("y", 1, i));
+    let slice = DomExpr::Fiber {
+        aff: Box::new(AffExpr::Identity(Box::new(grid.clone()))),
+        point: params.iter().map(ParamAff::var).collect(),
+    };
+    let mut difference = IndexExpr::var("x", 2);
+    difference.var_terms.push((
+        "y".into(),
+        RatMat::from_int_rows(&[&[-1, 0], &[0, -1]]).unwrap(),
+    ));
+    let lookup = Expr::new(ExprKind::Index {
+        table: Box::new(Expr::var("t")),
+        index: difference,
+    });
+    let body = Expr::new(ExprKind::WithIndexParams {
+        index: "y".into(),
+        dom: Box::new(grid.clone()),
+        param_names: params.to_vec(),
+        body: Box::new(sum("x", slice, lookup)),
+    });
+    p.add_function(function(
+        "delta",
+        vec![
+            ArgDecl::new("t", table(&zero)),
+            ArgDecl::new("y", Ty::Index(grid)),
+        ],
+        Ty::Int,
+        body,
+    ));
+    check(&p).unwrap();
+    p.functions[0].args[0].ty = table(&cube(2, 1, ParamAff::constant(2)));
+    assert!(
+        matches!(error(&p).kind, K::IndexOutOfBounds { witness_coords: Some(w), .. } if w == [0,0])
+    );
+}
+
+#[test]
+fn promotion_uses_the_match_arm_domain() {
+    let mut p = program();
+    let grid = line(0, 5);
+    let inside = line(1, 5);
+    let slice = at_index(AffExpr::Identity(Box::new(inside.clone())), "y");
+    let count = promoted("y", &grid, Expr::new(ExprKind::Card(slice)));
+    p.add_function(function(
+        "interior",
+        vec![],
+        table(&grid),
+        Expr::new(ExprKind::TableMatch {
+            var: "y".into(),
+            dom: grid,
+            arms: vec![(line(0, 1), Expr::int(0)), (inside.clone(), count)],
+            layout: LayoutHint::Affine,
+        }),
+    ));
+    let checked = check(&p).unwrap();
+    let ExprKind::TableMatch { arms, .. } = &checked.elaborated.functions[0].body.kind else {
+        panic!("expected match")
+    };
+    assert!(matches!(&arms[1].1.kind, ExprKind::WithIndexParams { dom, .. } if **dom == inside));
+}
+
+#[test]
+fn promotion_rejects_non_indices_and_shadowing() {
+    let mut p = program();
+    let coset = p.add_coset("trivial", LatticeId(0), LatticeId(0));
+    let dom = line(0, 4);
+    p.add_function(function(
+        "bad",
+        vec![ArgDecl::new("y", Ty::Int)],
+        Ty::Int,
+        promoted("y", &dom, Expr::int(0)),
+    ));
+    for ty in [Ty::Int, Ty::Coset(coset)] {
+        p.functions[0].args[0].ty = ty;
+        assert!(matches!(error(&p).kind, K::InvalidOperation(s) if s.contains("index variable")));
+    }
+    p.functions[0].args[0].ty = Ty::Index(dom);
+    p.functions[0].params.push(ParamDecl::new("N"));
+    for params in [vec!["y".into()], vec!["N".into()], vec![]] {
+        let ExprKind::WithIndexParams { param_names, .. } = &mut p.functions[0].body.kind else {
+            unreachable!()
+        };
+        *param_names = params;
+        assert!(matches!(error(&p).kind, K::InvalidOperation(_)));
+    }
+}
+
+#[test]
+fn promoted_coordinates_and_aliases_feed_both_closed_sum_plans() {
+    let mut p = program();
+    let dom = line(0, 4);
+    let slice = at_index(AffExpr::Identity(Box::new(dom.clone())), "y");
+    let closed = |body| {
+        Expr::new(ExprKind::ClosedSum {
+            var: "x".into(),
+            dom: slice.clone(),
+            body: Box::new(body),
+        })
+    };
+    let poly = |y| closed(Expr::binary(BinaryOp::Mul, coord("x"), y));
+    let wave = |y| {
+        closed(Expr::unary(
+            UnaryOp::ExpI,
+            Expr::unary(
+                UnaryOp::IntToFloat,
+                Expr::binary(BinaryOp::Add, coord("x"), y),
+            ),
+        ))
+    };
+    let body = Expr::new(ExprKind::Let {
+        name: "alias".into(),
+        ty: None,
+        value: Box::new(Expr::var("y")),
+        body: Box::new(Expr::new(ExprKind::Tuple(vec![
+            poly(coord("y")),
+            wave(coord("alias")),
+        ]))),
+    });
+    p.add_function(function(
+        "plans",
+        vec![ArgDecl::new("y", Ty::Index(dom.clone()))],
+        Ty::Tuple(vec![Ty::Int, Ty::Complex]),
+        promoted("y", &dom, body),
+    ));
+    let checked = check(&p).unwrap();
+    assert_eq!(checked.closed_sums.len(), 2);
+    assert!(matches!(
+        checked.closed_sums[0].kind,
+        AnalyticKind::Polynomial(_)
+    ));
+    assert!(matches!(
+        checked.closed_sums[1].kind,
+        AnalyticKind::Oscillatory(_)
+    ));
+    let ExprKind::WithIndexParams {
+        body, param_names, ..
+    } = &checked.elaborated.functions[0].body.kind
+    else {
+        panic!("missing promotion")
+    };
+    let ExprKind::Let { body, .. } = &body.kind else {
+        panic!("missing alias")
+    };
+    let y = Expr::param(&param_names[0]);
+    assert_eq!(body.kind, ExprKind::Tuple(vec![poly(y.clone()), wave(y)]));
+}
+
+#[test]
+fn nested_promotions_restore_the_outer_binding() {
+    let mut p = program();
+    let dom = line(0, 3);
+    let mut inner = promoted("y", &dom, coord("y"));
+    let ExprKind::WithIndexParams { param_names, .. } = &mut inner.kind else {
+        unreachable!()
+    };
+    let inner_name = format_fiber_param("y", 1, 0);
+    param_names[0].clone_from(&inner_name);
+    let outer = promoted("y", &dom, Expr::binary(BinaryOp::Add, inner, coord("y")));
+    p.add_function(function(
+        "nested",
+        vec![ArgDecl::new("y", Ty::Index(dom))],
+        Ty::Int,
+        Expr::binary(BinaryOp::Add, outer, coord("y")),
+    ));
+    let checked = check(&p).unwrap();
+    let ExprKind::Binary(_, outer, original) = &checked.elaborated.functions[0].body.kind else {
+        unreachable!()
+    };
+    assert_eq!(**original, coord("y"));
+    let ExprKind::WithIndexParams {
+        body, param_names, ..
+    } = &outer.kind
+    else {
+        unreachable!()
+    };
+    let ExprKind::Binary(_, inner, restored) = &body.kind else {
+        unreachable!()
+    };
+    assert_eq!(**restored, Expr::param(&param_names[0]));
+    assert!(
+        matches!(&inner.kind, ExprKind::WithIndexParams { body, .. } if **body == Expr::param(inner_name))
+    );
+}
+
+#[test]
+fn fiber_table_may_be_used_locally_but_cannot_escape() {
+    let mut p = program();
+    let target = line(0, 8);
+    let slice = at_index(double(), "y");
+    let tmp = table_for("x", &slice, coord("x"));
+    let local = Expr::new(ExprKind::Let {
+        name: "tmp".into(),
+        ty: None,
+        value: Box::new(tmp.clone()),
+        body: Box::new(sum("x", slice, index(Expr::var("tmp"), "x"))),
+    });
+    p.add_function(function(
+        "local",
+        vec![],
+        table(&target),
+        table_for("y", &target, promoted("y", &target, local)),
+    ));
+    check(&p).unwrap();
+    p.functions[0].body = table_for("y", &target, promoted("y", &target, tmp));
+    assert!(matches!(error(&p).kind, K::InvalidOperation(s)
+        if s.contains("fiber-dependent type") && s.contains("cannot escape promoted index `y`")));
+}
+
+fn recurrence(grid: &DomExpr, step: DomExpr, update: Expr) -> FuncDef {
+    function(
+        "prefix",
+        vec![],
+        table(grid),
+        Expr::new(ExprKind::RecTable {
+            name: "dp".into(),
+            elem_ty: Box::new(Ty::Int),
+            var: "p".into(),
+            dom: Box::new(grid.clone()),
+            arms: vec![(line(0, 1), Expr::int(1)), (step, update)],
+            layout: LayoutHint::Affine,
+            schedule_hint: None,
+        }),
+    )
+}
+
+#[test]
+fn fiber_recurrence_projects_local_parameters_and_checks_causality() {
+    let mut p = program();
+    let grid = cube(1, 0, ParamAff::var("N"));
+    let step = cube(1, 1, ParamAff::var("N"));
+    let producers = cube(1, 0, ParamAff::new(vec![("N".into(), 1)], -1));
+    let pred = components(&producers, &step, vec![shift(0, 1)]);
+    let update = |aff| {
+        Expr::new(ExprKind::LetParam {
+            name: "local".into(),
+            value: Box::new(Expr::int(1)),
+            body: Box::new(promoted(
+                "p",
+                &grid,
+                sum("q", at_index(aff, "p"), index(Expr::var("dp"), "q")),
+            )),
+        })
+    };
+    let mut f = recurrence(&grid, step.clone(), update(pred));
+    f.params = vec![ParamDecl::new("N")];
+    f.param_constraints = vec![ParamConstraint::ge("N", 2)];
+    p.add_function(f);
+    let checked = check(&p).unwrap();
+    assert_eq!(checked.rec_schedules.len(), 1);
+    let map = checked.rec_schedules[0].1.map().unwrap();
+    let schedule = map.entries().next().unwrap();
+    assert_eq!(schedule.map_space().n_param(), 1);
+    let ExprKind::RecTable { arms, .. } = &mut p.functions[0].body.kind else {
+        unreachable!()
+    };
+    arms[1].1 = update(AffExpr::Identity(Box::new(step)));
+    assert!(matches!(error(&p).kind, K::RecurrenceCycle { table, .. } if table == "dp"));
+}
+
+fn pullback(table: Expr, aff: AffExpr) -> Expr {
+    Expr::new(ExprKind::Pullback {
+        table: Box::new(table),
+        aff: Box::new(aff),
+    })
+}
+
+fn push_add(table: Expr, aff: AffExpr) -> Expr {
+    Expr::new(ExprKind::PushAdd {
+        table: Box::new(table),
+        aff: Box::new(aff),
+        layout: LayoutHint::Affine,
+    })
+}
+
+#[test]
+fn indexed_pullback_is_a_direct_recurrence_read() {
+    let mut p = program();
+    let grid = line(0, 5);
+    let step = line(1, 5);
+    let west = components(&step, &grid, vec![shift(0, -1)]);
+    let update = index(pullback(Expr::var("dp"), west.clone()), "p");
+    p.add_function(recurrence(&grid, step, update));
+    let checked = check(&p).unwrap();
+    assert_eq!(checked.rec_schedules.len(), 1);
+    let ExprKind::RecTable { arms, .. } = &checked.elaborated.functions[0].body.kind else {
+        panic!("missing recurrence")
+    };
+    assert_eq!(arms[1].1, read("dp", west, 1));
+}
+
+#[test]
+fn nested_pullbacks_compose_from_the_index_towards_the_table() {
+    let mut p = program();
+    let f = components(&line(3, 5), &line(6, 8), vec![shift(0, 3)]);
+    let g = components(&line(1, 3), &line(3, 5), vec![shift(0, 2)]);
+    let h = components(&line(0, 2), &line(1, 3), vec![shift(0, 1)]);
+    let view = pullback(pullback(Expr::var("t"), f.clone()), g.clone());
+    let access = Expr::new(ExprKind::AffIndex {
+        table: Box::new(view.clone()),
+        aff: Box::new(h.clone()),
+        index: IndexExpr::var("p", 1),
+    });
+    let arg = ArgDecl::new("t", table(&line(6, 8)));
+    p.add_function(function(
+        "lookup",
+        vec![arg.clone(), ArgDecl::new("p", Ty::Index(line(0, 2)))],
+        Ty::Int,
+        access,
+    ));
+    p.add_function(function("view", vec![arg], table(&line(1, 3)), view));
+    let checked = check(&p).unwrap();
+    let then = |a, b| AffExpr::Then(Box::new(a), Box::new(b));
+    assert_eq!(
+        checked.elaborated.functions[0].body,
+        read("t", then(then(h, g.clone()), f.clone()), 1)
+    );
+    let ExprKind::TableFor { var, dom, body, .. } = &checked.elaborated.functions[1].body.kind
+    else {
+        panic!("expected a single materialized view")
+    };
+    assert_eq!(*dom, line(1, 3));
+    assert_eq!(
+        body.kind,
+        ExprKind::AffIndex {
+            table: Box::new(Expr::var("t")),
+            aff: Box::new(then(g, f)),
+            index: IndexExpr::var(var, 1),
+        }
+    );
+}
+
+fn packed_line(p: &mut Program, hi: i64) -> DomExpr {
+    let id = p.add_dom_with_layout(
+        "packed",
+        LatticeId(0),
+        vec![],
+        vec![],
+        line(0, hi),
+        LayoutHint::Packed,
+    );
+    DomExpr::Ref {
+        id,
+        param_args: vec![],
+    }
+}
+
+#[test]
+fn materialized_pullback_checks_the_image_and_inherits_source_layout() {
+    let mut p = program();
+    let src = packed_line(&mut p, 3);
+    let shift = components(&src, &line(0, 5), vec![shift(0, 1)]);
+    p.add_function(function(
+        "view",
+        vec![ArgDecl::new("t", table(&line(1, 4)))],
+        table(&src),
+        pullback(Expr::var("t"), shift.clone()),
+    ));
+    let checked = check(&p).unwrap();
+    let ExprKind::TableFor {
+        var,
+        dom,
+        body,
+        layout,
+    } = &checked.elaborated.functions[0].body.kind
+    else {
+        panic!("missing pullback comprehension")
+    };
+    assert_eq!(*dom, src);
+    assert_eq!(*layout, LayoutHint::Packed);
+    assert_eq!(
+        body.kind,
+        ExprKind::AffIndex {
+            table: Box::new(Expr::var("t")),
+            aff: Box::new(shift),
+            index: IndexExpr::var(var, 1),
+        }
+    );
+    p.functions[0].args[0].ty = table(&line(1, 3));
+    assert!(
+        matches!(error(&p).kind, K::IndexOutOfBounds { witness_coords: Some(w), message }
+        if w == [3] && message.contains("mapped index"))
+    );
+}
+
+#[test]
+fn materialization_coerces_let_bodies_and_checks_source_once() {
+    let mut p = program();
+    let dom = line(0, 4);
+    let id = AffExpr::Identity(Box::new(dom.clone()));
+    let make_t = table_for(
+        "i",
+        &dom,
+        Expr::new(ExprKind::ClosedSum {
+            var: "j".into(),
+            dom: line(0, 2),
+            body: Box::new(coord("j")),
+        }),
+    );
+    p.add_function(function("make_t", vec![], table(&dom), make_t.clone()));
+    let call = Expr::new(ExprKind::Call {
+        func: "make_t".into(),
+        param_args: vec![],
+        args: vec![],
+    });
+    let expected = Ty::Table {
+        dom: dom.clone(),
+        elem: Box::new(Ty::Float),
+        layout: LayoutHint::Packed,
+    };
+    for (name, body) in [
+        ("pull_call", pullback(call.clone(), id.clone())),
+        ("push_call", push_add(call, id.clone())),
+        ("pull_inline", pullback(make_t.clone(), id.clone())),
+        ("push_inline", push_add(make_t, id)),
+    ] {
+        p.add_function(function(name, vec![], expected.clone(), body));
+    }
+    let checked = check(&p).unwrap();
+    // One analysis in make_t and one for each inlined comprehension.
+    assert_eq!(checked.closed_sums.len(), 3);
+    assert_eq!(check(&checked.elaborated).unwrap().closed_sums.len(), 3);
+    for f in &checked.elaborated.functions[1..] {
+        let ExprKind::Let {
+            ty: Some(ty),
+            value,
+            body,
+            ..
+        } = &f.body.kind
+        else {
+            panic!("expected a single evaluation of the table")
+        };
+        assert_eq!(*ty, table(&dom));
+        assert!(matches!(
+            value.kind,
+            ExprKind::Call { .. } | ExprKind::TableFor { .. }
+        ));
+        let ExprKind::TableFor { layout, body, .. } = &body.kind else {
+            panic!("missing result table")
+        };
+        assert_eq!(*layout, LayoutHint::Packed);
+        assert!(matches!(body.kind, ExprKind::Unary(UnaryOp::IntToFloat, _)));
+    }
+}
+
+#[test]
+fn push_add_folds_many_sources_and_zero_fills_empty_fibers() {
+    let mut p = program();
+    let target = packed_line(&mut p, 2);
+    let src = line(0, 4);
+    let fold = components(&src, &target, vec![E::Mod(Box::new(E::Coord(0)), 2)]);
+    let cases = [
+        ("fold", target, fold, LayoutHint::Packed, vec![2, 2]),
+        (
+            "sparse",
+            line(0, 8),
+            double(),
+            LayoutHint::Affine,
+            vec![1, 0, 1, 0, 1, 0, 1, 0],
+        ),
+    ];
+    for (name, dst, aff, _, _) in &cases {
+        p.add_function(function(
+            name,
+            vec![ArgDecl::new("t", table(&src))],
+            table(dst),
+            push_add(Expr::var("t"), aff.clone()),
+        ));
+    }
+    let checked = check(&p).unwrap();
+    let ctx = isl::Context::new();
+    let empty = build_param_context(&ctx, &[], &[]).unwrap();
+    for (f, (_, dst, aff, expected_layout, counts)) in
+        checked.elaborated.functions.iter().zip(cases)
+    {
+        let ExprKind::TableFor {
+            var: y,
+            dom,
+            layout,
+            body,
+        } = &f.body.kind
+        else {
+            panic!("missing push_add table")
+        };
+        assert_eq!(*dom, dst);
+        assert_eq!(*layout, expected_layout);
+        let ExprKind::WithIndexParams {
+            index: promoted_var,
+            dom,
+            param_names,
+            body,
+        } = &body.kind
+        else {
+            panic!("missing promoted output")
+        };
+        assert_eq!(promoted_var, y);
+        assert_eq!(**dom, dst);
+        assert_eq!(param_names.len(), 1);
+        let (var, _, axis) = parse_fiber_param(&param_names[0]).unwrap();
+        assert_eq!((var, axis), (y.as_str(), 0));
+        let ExprKind::Sum {
+            var: x,
+            dom: slice,
+            body,
+        } = &body.kind
+        else {
+            panic!("missing fiber sum")
+        };
+        assert_eq!(*slice, fiber(aff, ParamAff::var(&param_names[0])));
+        assert_eq!(**body, index(Expr::var("t"), x));
+
+        let target = resolve_dom_expr(&ctx, &p, &dst, &[], &empty).unwrap();
+        let params = extend_index_param_context(&empty, &[], &target, param_names).unwrap();
+        let resolved = resolve_dom_expr(&ctx, &p, slice, param_names, &params).unwrap();
+        for (i, count) in counts.into_iter().enumerate() {
+            let d = resolved.fix_param(0, i as i64).unwrap();
+            assert_eq!(d.count_val().unwrap().to_i64(), Some(count));
+        }
+    }
+}
+
+#[test]
+fn push_add_rejects_out_of_bounds_and_non_numeric_sources() {
+    let mut p = program();
+    p.add_function(function(
+        "scatter",
+        vec![ArgDecl::new("t", table(&line(0, 3)))],
+        table(&line(0, 8)),
+        push_add(Expr::var("t"), double()),
+    ));
+    assert!(
+        matches!(error(&p).kind, K::IndexOutOfBounds { witness_coords: Some(w), message }
+        if w == [3] && message.contains("source exceeds table domain"))
+    );
+    p.functions[0].args[0].ty = Ty::Table {
+        dom: line(0, 4),
+        elem: Box::new(Ty::Bool),
+        layout: LayoutHint::Affine,
+    };
+    assert!(
+        matches!(error(&p).kind, K::InvalidOperation(s) if s == "push_add requires a numeric table")
+    );
+}
+
+#[test]
+fn unbounded_endpoints_are_rejected_only_when_materialized() {
+    let mut p = program();
+    let all = DomExpr::Universe(LatticeId(0));
+    let src = line(0, 4);
+    let constant = components(&all, &src, vec![E::Const(0.into())]);
+    let view = pullback(Expr::var("t"), constant);
+    p.add_function(function(
+        "view",
+        vec![
+            ArgDecl::new("t", table(&src)),
+            ArgDecl::new("p", Ty::Index(src.clone())),
+        ],
+        Ty::Int,
+        index(view.clone(), "p"),
+    ));
+    check(&p).unwrap();
+    p.functions[0].ret_ty = table(&all);
+    p.functions[0].body = view;
+    assert!(matches!(error(&p).kind, K::InvalidOperation(s) if s.contains("bounded source")));
+    let include = components(&src, &all, vec![E::Coord(0)]);
+    p.functions[0].body = push_add(Expr::var("t"), include);
+    assert!(
+        matches!(error(&p).kind, K::InvalidOperation(s) if s.contains("target domain must be bounded"))
+    );
+}
+
+#[test]
+fn push_add_to_a_zero_dimensional_target_sums_the_entire_source() {
+    let mut p = program();
+    let space = AmbientSpace::euclidean(0);
+    let id = p.add_space("R0", space.clone());
+    let point = DomExpr::Universe(p.add_lattice("Z0", id, Lattice::standard(space)));
+    let src = line(0, 4);
+    let collapse = components(&src, &point, vec![]);
+    let slice = DomExpr::Fiber {
+        aff: Box::new(collapse.clone()),
+        point: vec![],
+    };
+    let ctx = isl::Context::new();
+    let context = build_param_context(&ctx, &[], &[]).unwrap();
+    let all = resolve_dom_expr(&ctx, &p, &slice, &[], &context).unwrap();
+    assert_eq!(all.count_val().unwrap().to_i64(), Some(4));
+    p.add_function(function(
+        "collapse",
+        vec![ArgDecl::new("t", table(&src))],
+        table(&point),
+        push_add(Expr::var("t"), collapse),
+    ));
+    check(&p).unwrap();
+}
+
+#[test]
+fn coset_table_coercion_reaches_the_comprehension_through_nested_lets() {
+    let mut p = program();
+    let coset = p.add_coset("trivial", LatticeId(0), LatticeId(0));
+    let mut body = Expr::new(ExprKind::CosetFor {
+        var: "g".into(),
+        coset,
+        body: Box::new(Expr::binary(BinaryOp::Add, Expr::var("a"), Expr::var("b"))),
+    });
+    for name in ["b", "a"] {
+        body = Expr::new(ExprKind::Let {
+            name: name.into(),
+            ty: None,
+            value: Box::new(Expr::int(1)),
+            body: Box::new(body),
+        });
+    }
+    let ty = Ty::CosetTable {
+        coset,
+        elem: Box::new(Ty::Float),
+    };
+    p.add_function(function("widen", vec![], ty, body));
+    let checked = check(&p).unwrap();
+    let mut result = &checked.elaborated.functions[0].body;
+    while let ExprKind::Let { body, .. } = &result.kind {
+        result = body;
+    }
+    let ExprKind::CosetFor { body, .. } = &result.kind else {
+        panic!("missing coset table")
+    };
+    assert!(matches!(body.kind, ExprKind::Unary(UnaryOp::IntToFloat, _)));
 }

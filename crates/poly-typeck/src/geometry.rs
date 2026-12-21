@@ -1,5 +1,5 @@
 use crate::{Result, TypeErrorKind};
-use isl::{Aff, LocalSpace, Set, SetDim};
+use isl::{Aff, LocalSpace, Map, MapDim, MapSpace, MultiAff, Set, SetDim};
 use poly_geom::{
     AmbientSpace, ConstraintRel, CosetGroup, Dom, Lattice, Morphism, NncPoly, ParamHalfSpace,
     PresburgerExpr, PresburgerPred, Rat, RatVec,
@@ -29,6 +29,17 @@ pub(crate) fn prefix(names: &[String]) -> String {
     } else {
         format!("[{}] -> ", names.join(", "))
     }
+}
+pub(crate) fn sample_parameters(point: &isl::Point, names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let values = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("{name}={}", point.coordinate(SetDim::Param, i)))
+        .collect::<Vec<_>>();
+    format!(" at {}", values.join(", "))
 }
 /// Construct a parameter context with an explicit zero-dimensional set tuple.
 pub fn build_param_context(
@@ -806,12 +817,16 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// Instantiate only the selected endpoint. A symbolic dilation by an
-    /// expression like 2*n+1 cannot be represented by renaming its parameter.
+    pub fn morphism_source(&self, expr: &AffExpr) -> Result<DomExpr> {
+        self.endpoint(expr, false)
+    }
+
     pub fn morphism_target(&self, expr: &AffExpr) -> Result<DomExpr> {
         self.endpoint(expr, true)
     }
 
+    /// Instantiate only the selected endpoint. A symbolic dilation by an
+    /// expression like 2*n+1 cannot be represented by renaming its parameter.
     fn endpoint(&self, expr: &AffExpr, target: bool) -> Result<DomExpr> {
         use AffExpr as A;
         match expr {
@@ -921,8 +936,70 @@ impl<'a> Resolver<'a> {
             DomExpr::Preimage { aff, dom } => self
                 .aff_in(aff, env, depth + 1, enforce)?
                 .preimage(&self.scoped_dom(dom, env, depth, enforce)?)?,
-            DomExpr::Fiber { .. } => return Err(invalid("fiber domain stub")),
+            DomExpr::Fiber { aff, point } => {
+                let m = self.aff_in(aff, env, depth + 1, enforce)?;
+                self.fiber(&m, point, env)?
+            }
         })
+    }
+
+    fn fiber_coordinate(&self, p: &ParamAff, env: &Env) -> Result<(RatVec, Rat)> {
+        let (coeffs, constant) = self.aff(p, env)?;
+        if !coeffs.is_integer() || !constant.is_integer() {
+            return Err(invalid("fiber point must have integral affine coordinates"));
+        }
+        Ok((coeffs, constant))
+    }
+
+    fn fiber(&self, m: &Morphism, point: &[ParamAff], env: &Env) -> Result<Dom> {
+        let target = m.target();
+        if point.len() != target.dim() {
+            return Err(invalid(
+                "fiber point dimension does not match morphism target",
+            ));
+        }
+        // The map [] -> point is defined even at parameters outside the target.
+        let local = LocalSpace::from(self.context.space().clone());
+        let mut outputs = Vec::with_capacity(point.len());
+        for p in point {
+            let (coeffs, constant) = self.fiber_coordinate(p, env)?;
+            let mut value = Aff::val_on_domain(local.clone(), constant.to_isl_val(self.ctx)?);
+            for (i, k) in coeffs.as_slice().iter().enumerate() {
+                if !k.is_zero() {
+                    let param = Aff::var_on_domain(local.clone(), SetDim::Param, i);
+                    value = value.add(param.scale_val(k.to_isl_val(self.ctx)?));
+                }
+            }
+            outputs.push(value);
+        }
+        let space = MapSpace::from_domain_and_range(
+            self.context.set_space(),
+            target.raw_coords().set_space(),
+        );
+        let point = MultiAff::new(space, outputs);
+        let target_pt = Map::from_multi_aff(point.clone())?.range()?;
+        // Check the declared target, since an in-bounds point can have no preimage.
+        let hit = target_pt
+            .clone()
+            .intersect(target.raw_coords())?
+            .project_out(SetDim::Set, 0, target.dim())?;
+        let bad = self.context.clone().subtract(&hit)?;
+        if let Some(sample) = bad.sample_point()? {
+            return Err(TypeErrorKind::IndexOutOfBounds {
+                witness_coords: point.iter().map(|p| p.eval(&sample).to_i64()).collect(),
+                message: format!(
+                    "fiber point outside morphism target domain{}",
+                    sample_parameters(&sample, &self.names)
+                ),
+            }
+            .into());
+        }
+        let coords = m.graph().clone().intersect_range(target_pt)?.domain()?;
+        Ok(Dom::from_lattice_coords(
+            m.source().lattice().clone(),
+            self.names.clone(),
+            coords,
+        )?)
     }
 }
 
@@ -1468,9 +1545,30 @@ impl Resolver<'_> {
                 aff: Box::new(self.aff_ir(aff, env, depth + 1)?),
                 dom: Box::new(sub(dom)?),
             },
-            DomExpr::Fiber { .. } => return Err(invalid("fiber domain stub")),
+            DomExpr::Fiber { aff, point } => DomExpr::Fiber {
+                aff: Box::new(self.aff_ir(aff, env, depth + 1)?),
+                point: point
+                    .iter()
+                    .map(|p| self.fiber_coordinate_ir(p, env))
+                    .collect::<Result<_>>()?,
+            },
             DomExpr::Empty(_) | DomExpr::Universe(_) => expr.clone(),
         })
+    }
+
+    fn fiber_coordinate_ir(&self, p: &ParamAff, env: &Env) -> Result<ParamAff> {
+        let (coeffs, constant) = self.fiber_coordinate(p, env)?;
+        let integer = |r: &Rat| {
+            i64::try_from(r.num()).map_err(|_| invalid("fiber point coefficient exceeds Int range"))
+        };
+        let terms = self
+            .names
+            .iter()
+            .zip(coeffs.as_slice())
+            .filter(|(_, k)| !k.is_zero())
+            .map(|(name, k)| Ok((name.clone(), integer(k)?)))
+            .collect::<Result<_>>()?;
+        Ok(ParamAff::new(terms, integer(&constant)?))
     }
 }
 
@@ -1601,11 +1699,53 @@ impl Resolver<'_> {
 /// preserving all Presburger constraints on `index_dom` and `context`.
 pub fn extend_index_param_context(
     context: &Set,
-    _existing_names: &[String],
-    _index_dom: &Dom,
-    _new_param_names: &[String],
+    existing_names: &[String],
+    index_dom: &Dom,
+    new_param_names: &[String],
 ) -> Result<Set> {
-    Ok(context.clone())
+    let n = existing_names.len();
+    let dim = index_dom.dim();
+    if context.set_space().n_set() != 0 || context.space().n_param() != n {
+        return Err(invalid("parameter context dimension mismatch"));
+    }
+    if new_param_names.len() != dim {
+        return Err(invalid("index parameter dimension mismatch"));
+    }
+    // isl alignment panics on different contexts or unnamed parameters.
+    if !index_dom.ctx().same_context(context.ctx()) {
+        return Err(poly_geom::GeomError::ContextMismatch.into());
+    }
+    for space in [context.space(), index_dom.raw_coords().space()] {
+        if (0..space.n_param()).any(|i| !space.has_dim_name(isl::SpaceDim::Param, i)) {
+            return Err(invalid(
+                "index parameter alignment requires named parameters",
+            ));
+        }
+    }
+    for (i, name) in new_param_names.iter().enumerate() {
+        if name.is_empty() || existing_names.contains(name) || new_param_names[..i].contains(name) {
+            return Err(invalid("duplicate or empty index parameter name"));
+        }
+    }
+    let coords = index_dom.raw_coords().clone().align_params(context.space());
+    if coords.space().n_param() != n {
+        return Err(invalid(
+            "index domain has parameters outside the active context",
+        ));
+    }
+    let coords = coords.intersect_params(context)?;
+    if dim == 0 {
+        return Ok(coords);
+    }
+    // Name the output tuple of the identity before moving it to parameters.
+    let mut space = MapSpace::from_set(coords.set_space());
+    for (axis, name) in new_param_names.iter().enumerate() {
+        space = space.set_dim_name(MapDim::Out, axis, name.as_str());
+    }
+    let rename = Map::from_multi_aff(MultiAff::identity(space))?;
+    Ok(coords
+        .apply(rename)?
+        .move_dims((SetDim::Param, n), (SetDim::Set, 0), dim))
 }
 
 /// Append an unconstrained parameter while preserving existing constraints.
