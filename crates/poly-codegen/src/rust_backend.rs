@@ -6,7 +6,7 @@ use crate::{
 use poly_geom::{DiscreteBrion, Dom, Morphism, PolyFourier, RatMat};
 use poly_ir::{
     AffExpr, BinaryOp, CosetId, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, LayoutHint,
-    ParamAff, PolyExpr, Program, ScheduleHint, Ty, UnaryOp,
+    ParamAff, PolyExpr, Program, Ty, UnaryOp,
 };
 use poly_typeck::{
     AnalyticKind, CheckedProgram, resolve_aff_expr, resolve_dom_expr, resolve_poly_expr,
@@ -510,78 +510,39 @@ impl Compiler<'_> {
         &self,
         dom: &Dom,
         schedule: Option<&isl::Schedule>,
-        hint: Option<&ScheduleHint>,
     ) -> CodegenResult<Option<isl::AstNode>> {
+        // The checker has already applied the explicit schedule and any tiling.
+        if let Some(s) = schedule {
+            return Ok(Some(isl::AstBuild::new(self.ctx).node_from_schedule(s)?));
+        }
         if dom.is_empty()? {
             return Ok(None);
         }
-        let domain = isl::UnionSet::from_set(dom.raw_coords().clone());
-        let mut schedule =
-            if let Some(s) = schedule.filter(|_| !matches!(hint, Some(ScheduleHint::Affine(_)))) {
-                s.clone()
-            } else {
-                let coordinates = layout::fresh_names("x", dom.dim(), &self.names);
-                let coords = coordinates.join(", ");
-                let output = if let Some(ScheduleHint::Affine(matrix)) = hint {
-                    let (rows, _) = matrix.clear_denominators();
-                    rows.iter()
-                        .map(|row| {
-                            row.iter()
-                                .zip(&coordinates)
-                                .map(|(c, x)| format!("{c} * {x}"))
-                                .collect::<Vec<_>>()
-                                .join(" + ")
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                } else {
-                    coords.clone()
-                };
-                let map = self
-                    .ctx
-                    .read_map(&format!(
-                        "{}{{ [{coords}] -> [{output}] }}",
-                        layout::prefix(&self.names)
-                    ))?
-                    .intersect_domain(dom.raw_coords())?;
-                let partial = isl::MultiUnionPwAff::from_union_map(isl::UnionMap::from_map(map))?
-                    .ok_or_else(|| unsupported("schedule map"))?;
-                isl::Schedule::from_spec(
-                    &domain,
-                    isl::ScheduleSpec::band(&partial, isl::ScheduleSpec::leaf()),
-                )?
-            };
-        if let Some(ScheduleHint::Tile(sizes)) = hint {
-            if sizes
-                .iter()
-                .any(|&size| size == 0 || i64::try_from(size).is_err())
-            {
-                return Err(unsupported("invalid tile size"));
-            }
-            let band = schedule.at([0]);
-            if band.kind() == isl::ScheduleNodeKind::Band
-                && band.band_n_member() == sizes.len()
-                && band.band_is_permutable()
-            {
-                let values = isl::MultiVal::from_iter(
-                    band.band_partial_schedule().set_space(),
-                    sizes.iter().map(|n| self.ctx.val(*n as i64)),
-                );
-                schedule = band.band_tile(&values)?.schedule().clone();
-            }
-        }
+        let set = dom.raw_coords();
+        let domain = isl::UnionSet::from_set(set.clone());
+        let identity = isl::MultiAff::identity(isl::MapSpace::from_set(set.set_space()));
+        let map = isl::Map::from_multi_aff(identity)?.intersect_domain(set)?;
+        let partial = isl::MultiUnionPwAff::from_union_map(isl::UnionMap::from_map(map))?
+            .ok_or_else(|| unsupported("schedule map"))?;
+        let schedule = isl::Schedule::from_spec(
+            &domain,
+            isl::ScheduleSpec::band(&partial, isl::ScheduleSpec::leaf()),
+        )?;
         let node = isl::AstBuild::new(self.ctx).node_from_schedule(&schedule)?;
         Ok(Some(node))
     }
     fn table_init(&mut self, dom: &Dom, hint: &LayoutHint, elem: &Ty) -> CodegenResult<String> {
-        let sub = if let LayoutHint::Coset { sublattice } = hint {
-            Some(&self.program.lattice(*sublattice).lattice)
-        } else {
-            None
+        let storage = match hint {
+            LayoutHint::CustomAff(aff) => layout::plan_morphism_layout(dom, &self.morphism(aff)?)?,
+            LayoutHint::Coset { sublattice } => layout::plan_layout_with_sublattice(
+                dom,
+                hint,
+                Some(&self.program.lattice(*sublattice).lattice),
+            )?,
+            _ => layout::plan_layout(dom, hint)?,
         };
-        let storage = layout::plan_layout_with_sublattice(dom, hint, sub)?;
         let contains = math::predicate(dom.raw_coords(), dom.n_params(), dom.dim())?;
-        let visitor = self.add_loop(dom, None, None)?;
+        let visitor = self.add_loop(dom, None)?;
         let mut name = format!("__poly_layout_{}", self.layouts.len());
         while ["size", "index", "contains"]
             .iter()
@@ -604,13 +565,8 @@ impl Compiler<'_> {
             default_value(elem)
         ))
     }
-    fn add_loop(
-        &mut self,
-        dom: &Dom,
-        schedule: Option<&isl::Schedule>,
-        hint: Option<&ScheduleHint>,
-    ) -> CodegenResult<String> {
-        let ast = self.schedule_ast(dom, schedule, hint)?;
+    fn add_loop(&mut self, dom: &Dom, schedule: Option<&isl::Schedule>) -> CodegenResult<String> {
+        let ast = self.schedule_ast(dom, schedule)?;
         let mut name = format!("__poly_loop_{}", self.loops.len());
         while self.program.function(&name).is_some() {
             name.push('_');
@@ -626,10 +582,9 @@ impl Compiler<'_> {
         &mut self,
         dom: &Dom,
         schedule: Option<&isl::Schedule>,
-        hint: Option<&ScheduleHint>,
         body: &str,
     ) -> CodegenResult<String> {
-        let name = self.add_loop(dom, schedule, hint)?;
+        let name = self.add_loop(dom, schedule)?;
         Ok(format!(
             "{name}(&[{}], &mut |k| {{ {body} }});",
             self.params().join(", ")
@@ -728,7 +683,7 @@ impl Compiler<'_> {
         hint: &LayoutHint,
         body: Option<&Expr>,
         arms: &[(DomExpr, Expr)],
-        rec: Option<(&str, &Ty, Option<&ScheduleHint>)>,
+        rec: Option<(&str, &Ty)>,
         env: &Env,
     ) -> CodegenResult<Binding> {
         let dom = self.dom(domain)?;
@@ -736,7 +691,7 @@ impl Compiler<'_> {
         inner.insert(var.into(), (format!("v_{var}"), Ty::Index(domain.clone())));
         let buffer = format!("buffer_{}", self.next_buffer);
         self.next_buffer += 1;
-        if let Some((name, elem, _)) = rec {
+        if let Some((name, elem)) = rec {
             inner.insert(
                 name.into(),
                 (
@@ -751,6 +706,12 @@ impl Compiler<'_> {
         }
         let (value, elem) = if let Some(expr) = body {
             self.expr(expr, &inner)?
+        } else if arms.is_empty()
+            && let Some((_, elem)) = rec
+        {
+            // Only an empty checked recurrence can have no arms. Its loop
+            // never runs, but the generated closure still needs a typed value.
+            (default_value(elem), elem.clone())
         } else {
             let mut result = String::new();
             let mut elem = None;
@@ -770,7 +731,7 @@ impl Compiler<'_> {
             result.push_str("{ panic!(\"nonexhaustive table\") }");
             (result, elem.ok_or_else(|| unsupported("empty arms"))?)
         };
-        let (schedule, schedule_hint) = if let Some((name, _, hint)) = rec {
+        let schedule = if let Some((name, _)) = rec {
             let (checked_name, s) = self
                 .checked
                 .rec_schedules
@@ -782,15 +743,14 @@ impl Compiler<'_> {
                 ));
             }
             self.rec_index += 1;
-            (Some(s.clone()), hint)
+            Some(s)
         } else {
-            (None, None)
+            None
         };
         let init = self.table_init(&dom, hint, &elem)?;
         let statements = self.loops(
             &dom,
-            schedule.as_ref(),
-            schedule_hint,
+            schedule,
             &format!("let v_{var} = k; let value = {value}; {buffer}.set(k,value);"),
         )?;
         Ok((
@@ -1423,16 +1383,8 @@ impl Compiler<'_> {
                 dom,
                 arms,
                 layout,
-                schedule_hint,
-            } => self.table(
-                var,
-                dom,
-                layout,
-                None,
-                arms,
-                Some((name, elem_ty, schedule_hint.as_ref())),
-                env,
-            ),
+                ..
+            } => self.table(var, dom, layout, None, arms, Some((name, elem_ty)), env),
             _ => unreachable!("expected a table expression"),
         }
     }
@@ -1450,7 +1402,6 @@ impl Compiler<'_> {
                 let (value, ty) = self.expr(body, &inner)?;
                 let loops = self.loops(
                     &domain,
-                    None,
                     None,
                     &format!("let v_{var}=k; total = total + {value};"),
                 )?;
@@ -1613,7 +1564,6 @@ impl Compiler<'_> {
             let loops = self.loops(
                 &dom,
                 None,
-                None,
                 &format!("samples.set(&k, *lhs.samples.get(&k) {op} *rhs.samples.get(&k));"),
             )?;
             let (field, ty) = self.field(&poly, lattice, &window, "samples", env)?;
@@ -1624,7 +1574,6 @@ impl Compiler<'_> {
         } else {
             let loops = self.loops(
                 &dom,
-                None,
                 None,
                 "total = total + *lhs.samples.get(&k) * (*rhs.samples.get(&k)).conj();",
             )?;
@@ -1654,7 +1603,6 @@ impl Compiler<'_> {
                 let x = matrix_vector(dom.lattice().basis(), "k");
                 let loops = self.loops(
                     &dom,
-                    None,
                     None,
                     &format!("let x = {x}; samples.set(&k, src.eval(&x));"),
                 )?;
@@ -1691,7 +1639,7 @@ impl Compiler<'_> {
                      let value = *f.samples.get(&k) * Complex::exp_i(angle);
                      f.samples.set(&k, value);"
                 );
-                let loops = self.loops(&dom, None, None, &body)?;
+                let loops = self.loops(&dom, None, &body)?;
                 (
                     format!(
                         "{{ let mut f={f}; let phase = vec!{covec:?}; {loops}
@@ -1748,7 +1696,6 @@ impl Compiler<'_> {
         let x = matrix_vector(dom.lattice().basis(), "k");
         let loops = self.loops(
             &dom,
-            None,
             None,
             &format!("let x = {x}; samples.set(&k,lhs.eval(&x)*rhs.eval(&x));"),
         )?;

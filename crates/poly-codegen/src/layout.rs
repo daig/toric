@@ -108,6 +108,60 @@ pub fn plan_layout(dom: &Dom, hint: &LayoutHint) -> CodegenResult<StorageLayout>
     plan_layout_with_sublattice(dom, hint, None)
 }
 
+/// Plan storage for a morphism checked to be injective on the table domain.
+pub fn plan_morphism_layout(
+    dom: &Dom,
+    morphism: &poly_geom::Morphism,
+) -> CodegenResult<StorageLayout> {
+    let restricted = morphism.restrict(dom)?;
+    let strategy = LayoutStrategy::CustomAffine;
+    if dom.is_empty()? {
+        return Ok(StorageLayout::single(
+            strategy,
+            I::Constant(0),
+            I::Constant(0),
+        ));
+    }
+    let active_params = dom
+        .raw_coords()
+        .clone()
+        .project_out(isl::SetDim::Set, 0, dom.dim())?;
+    let target_dim = restricted.target().dim();
+    if target_dim == 0 {
+        let size = I::Select(
+            Box::new(math::predicate(&active_params, dom.n_params(), 0)?),
+            Box::new(I::Constant(1)),
+            Box::new(I::Constant(0)),
+        );
+        return Ok(StorageLayout::single(
+            strategy,
+            size.simplify(),
+            I::Constant(0),
+        ));
+    }
+
+    // A bounded target declares the capacity, including any unused padding.
+    // For an unbounded target, only the image of this table needs storage.
+    let base = if morphism.target().is_bounded()? {
+        morphism.target().raw_coords().clone()
+    } else {
+        restricted.image()?.raw_coords().clone()
+    };
+    let footprint = base
+        .align_params(dom.raw_coords().space())
+        .intersect_params(active_params)?;
+    let pma = restricted.as_pw_multi_aff()?;
+    let transformed = (0..target_dim)
+        .map(|j| math::integer_pw_aff(&pma.pw_aff_at(j)?, dom.n_params(), dom.dim()))
+        .collect::<CodegenResult<Vec<_>>>()?;
+    let (size, box_index) = affine_box(&footprint, dom.param_names())?;
+    Ok(StorageLayout::single(
+        strategy,
+        size.simplify(),
+        box_index.substitute_coordinates(&transformed).simplify(),
+    ))
+}
+
 pub fn plan_layout_with_sublattice(
     dom: &Dom,
     hint: &LayoutHint,
@@ -204,11 +258,11 @@ pub fn plan_layout_with_sublattice(
             ))
         }
         LayoutHint::CustomAff(_) => Err(CodegenError::Unsupported(
-            "custom morphism layout stub".into(),
+            "resolve the layout morphism and use plan_morphism_layout".into(),
         )),
     }
 }
-pub(crate) fn prefix(names: &[String]) -> String {
+fn prefix(names: &[String]) -> String {
     if names.is_empty() {
         String::new()
     } else {
@@ -222,22 +276,21 @@ fn affine_box(set: &isl::Set, names: &[String]) -> CodegenResult<(I, I)> {
     let mut size = I::Constant(1);
     let mut index = I::Constant(0);
     let dim = set.set_space().n_set();
-    let coords = fresh_names("x", dim, names);
     for j in 0..dim {
-        let projection = set.ctx().read_map(&format!(
-            "{}{{ [{}] -> [{}] }}",
-            prefix(names),
-            coords.join(", "),
-            coords[..=j].join(", ")
-        ))?;
-        let projected = set.clone().apply(projection)?;
+        let projected = set
+            .clone()
+            .project_out(isl::SetDim::Set, j + 1, dim - (j + 1))?;
         let map = isl::Map::from_range(projected).move_dims(
             (isl::MapDim::In, 0),
             (isl::MapDim::Out, 0),
             j,
         );
         let fixed = map.range_simple_fixed_box_hull()?;
-        let (extent, lo) = if fixed.is_valid() {
+        // A fixed extent can cover the worst case across all parameter values.
+        // Keep it for skewed fibers, but use per-instance bounds on independent axes.
+        let (extent, lo) = if fixed.is_valid()
+            && (names.is_empty() || fixed.offset().at(0).involves_dims(isl::SetDim::Set, 0, j))
+        {
             (
                 I::Constant(math::integer(&fixed.size().at(0))?),
                 math::integer_affine(fixed.offset().at(0), names.len(), j)?,

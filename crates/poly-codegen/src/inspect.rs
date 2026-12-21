@@ -175,9 +175,11 @@ fn default_layout(p: &Program, hint: &LayoutHint) -> Option<String> {
         LayoutHint::Coset { sublattice } => {
             Some(format!("coset({})", p.format_lattice(*sublattice)))
         }
-        LayoutHint::Custom { matrix: m, offset } => {
-            Some(format!("custom({}, {})", matrix(m), vector(offset)))
-        }
+        LayoutHint::Custom { matrix: m, offset } => Some(format!(
+            "custom({}, {})",
+            matrix(&m.transpose()),
+            vector(offset)
+        )),
         LayoutHint::CustomAff(aff) => Some(format!("custom({})", p.format_aff(aff))),
     }
 }
@@ -721,14 +723,48 @@ impl<'a> Walker<'a> {
             schedule.map()?.to_str()?
         )
         .unwrap();
+        let mut bands = Vec::new();
+        let mut band = schedule.at([0]);
+        while band.kind() == isl::ScheduleNodeKind::Band {
+            let coincident = (0..band.band_n_member())
+                .map(|i| band.band_member_is_coincident(i))
+                .collect::<Vec<_>>();
+            bands.push((coincident, band.band_is_permutable()));
+            band = band.first_child();
+        }
+        match bands.as_slice() {
+            [] => (),
+            [(coincident, permutable)] => {
+                writeln!(
+                    self.out,
+                    "    coincident: {coincident:?}, permutable: {permutable}"
+                )
+                .unwrap();
+            }
+            [(tile, _), (point, _)] => {
+                writeln!(
+                    self.out,
+                    "    tile_coincident: {tile:?}, point_coincident: {point:?}"
+                )
+                .unwrap();
+            }
+            _ => {
+                let flags = bands.iter().map(|(c, _)| c).collect::<Vec<_>>();
+                writeln!(self.out, "    bands_coincident: {flags:?}").unwrap();
+            }
+        }
         if let Some(h) = hint {
+            let format_tile =
+                |sizes: &[usize]| format!("tile({})", join(sizes.iter().map(ToString::to_string)));
             let text = match h {
-                ScheduleHint::Tile(sizes) => {
-                    format!("tile({})", join(sizes.iter().map(ToString::to_string)))
-                }
+                ScheduleHint::Tile(sizes) => format_tile(sizes),
                 ScheduleHint::Affine(m) => format!("affine({})", matrix(&m.transpose())),
-                ScheduleHint::Morph { aff, .. } => {
-                    format!("schedule({})", self.checked.elaborated.format_aff(aff))
+                ScheduleHint::Morph { aff, tile } => {
+                    let mut text = format!("schedule({})", self.checked.elaborated.format_aff(aff));
+                    if let Some(sizes) = tile {
+                        write!(text, ", {}", format_tile(sizes)).unwrap();
+                    }
+                    text
                 }
             };
             writeln!(self.out, "    schedule_hint: {text}").unwrap();
@@ -739,12 +775,18 @@ impl<'a> Walker<'a> {
         let Some(s) = s else { return Ok(()) };
         let p = &self.checked.elaborated;
         let dom = s.resolve(self.ctx, p, expr)?;
-        let sub = if let LayoutHint::Coset { sublattice } = hint {
-            Some(&p.lattice(*sublattice).lattice)
-        } else {
-            None
+        let storage = match hint {
+            LayoutHint::CustomAff(aff) => {
+                let m = resolve_aff_expr(self.ctx, p, aff, &s.names, &s.context)?;
+                layout::plan_morphism_layout(&dom, &m)?
+            }
+            LayoutHint::Coset { sublattice } => layout::plan_layout_with_sublattice(
+                &dom,
+                hint,
+                Some(&p.lattice(*sublattice).lattice),
+            )?,
+            _ => layout::plan_layout(&dom, hint)?,
         };
-        let storage = layout::plan_layout_with_sublattice(&dom, hint, sub)?;
         let n = storage.num_buffers();
         let suffix = if n == 1 { "" } else { "s" };
         let out = &mut self.out;
@@ -755,6 +797,9 @@ impl<'a> Walker<'a> {
             storage.strategy
         )
         .unwrap();
+        if let LayoutHint::CustomAff(aff) = hint {
+            writeln!(out, "    layout_morphism: {}", p.format_aff(aff)).unwrap();
+        }
         let card = ehrhart_card(&dom)?;
         pieces(out, "    card", &card, &s.display)?;
         let count = math::integer_polynomial(&card, s.names.len(), 0, None)?;

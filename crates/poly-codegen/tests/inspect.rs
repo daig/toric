@@ -1,8 +1,8 @@
 use isl::Context;
 use poly_codegen::{IntegerExpr as I, Predicate as P, inspect_program, inspect_targets};
 use poly_ir::{
-    AffCoordMode, AffExpr, DomExpr, ExplainTarget, ParamAff, ParamConstraint, ParamDecl,
-    PresburgerExpr, Program,
+    AffCoordMode, AffExpr, DomExpr, ExplainTarget, LayoutHint, ParamAff, ParamConstraint,
+    ParamDecl, PresburgerExpr, Program, ScheduleHint,
 };
 use poly_typeck::{CheckedProgram, TypeckOptions, check_program};
 
@@ -201,7 +201,6 @@ fn math_precedence() {
 #[test]
 fn domain_default_layouts() {
     use poly_geom::{RatMat, RatVec};
-    use poly_ir::LayoutHint;
 
     let ctx = Context::new();
     let (mut p, _) = checked(&ctx, "dom Line = { [i]: R^1 | 0 <= i < 4 } @ Z^1;");
@@ -236,11 +235,15 @@ fn domain_default_layouts() {
 }
 
 fn line_map(source: &DomExpr, target: &DomExpr, output: PresburgerExpr) -> AffExpr {
+    component_map(source, target, vec![output])
+}
+
+fn component_map(source: &DomExpr, target: &DomExpr, outputs: Vec<PresburgerExpr>) -> AffExpr {
     AffExpr::QuasiAffine {
         source: source.clone().into(),
         target: target.clone().into(),
         param_names: vec![],
-        outputs: vec![output],
+        outputs,
         mode: AffCoordMode::Component,
     }
 }
@@ -357,9 +360,7 @@ fn piecewise_aff_guards_and_declared_ranges() {
 
 fn fiber_program() -> Program {
     use PresburgerExpr::{Add, Coord};
-    use poly_ir::{
-        ArgDecl, BinaryOp, Expr, ExprKind as E, FuncDef, LayoutHint, Span, Ty, format_fiber_param,
-    };
+    use poly_ir::{ArgDecl, BinaryOp, Expr, ExprKind as E, FuncDef, Span, Ty, format_fiber_param};
     let mut p = poly_syntax::parse_program(
         "dom Grid[N: Int] = { [i,j]: R^2 | 0 <= i < N and 0 <= j < N } @ Z^2;
          dom SumDom[N: Int] = { [y]: R^1 | 0 <= y < 2*N-1 } @ Z^1;",
@@ -557,6 +558,202 @@ fn empty_fibers_keep_guards_and_filtered_inspection_keeps_analysis_order() {
     let out = report("after");
     assert!(
         out.contains("- card SumDom[4] &") && out.contains("=> 7"),
+        "{out}"
+    );
+}
+
+#[test]
+fn custom_default_layout_prints_matrix_rows() {
+    use poly_geom::{RatMat, RatVec};
+    let ctx = Context::new();
+    let mut p =
+        poly_syntax::parse_program("dom Grid = { [i,j]: R^2 | 0 <= i < 8 and 0 <= j < 8 } @ Z^2;")
+            .unwrap();
+    p.doms[0].default_layout = LayoutHint::Custom {
+        matrix: RatMat::from_int_rows(&[&[1, 2], &[0, 1]]).unwrap(),
+        offset: RatVec::zeros(2),
+    };
+    let options = TypeckOptions::default();
+    let c = check_program(&ctx, &p, options).unwrap();
+    let out = inspect_program(&ctx, &p, &c, Some("Grid"), options).unwrap();
+    assert!(
+        out.contains("default_layout: custom([[1, 2], [0, 1]], [0, 0])"),
+        "{out}"
+    );
+}
+
+#[test]
+fn morphism_layouts_report_capacity_density_and_index() {
+    use PresburgerExpr::{Add, Coord, Div, Mod, Scale};
+    use poly_ir::{ExprKind, Ty};
+    let ctx = Context::new();
+    let options = TypeckOptions::default();
+    let base = poly_syntax::parse_program(
+        "dom Grid = { [i,j]: R^2 | 0 <= i < 8 and 0 <= j < 8 } @ Z^2;
+         dom Tiles = { [a,b,c,d]: R^4 | 0 <= a < 2 and 0 <= b < 2 and 0 <= c < 4 and 0 <= d < 4 } @ Z^4;
+         dom Buffer = { [k]: R^1 | 0 <= k < 72 } @ Z^1;
+         fn store() -> Grid => Int { for [i,j] in Grid => i+j }",
+    ).unwrap();
+    let [grid, tiles, buffer] = [0, 1, 2].map(|i| DomExpr::Ref {
+        id: poly_ir::DomId(i),
+        param_args: vec![],
+    });
+    let tile = vec![
+        Div(Coord(0).into(), 4),
+        Div(Coord(1).into(), 4),
+        Mod(Coord(0).into(), 4),
+        Mod(Coord(1).into(), 4),
+    ];
+    let bank = Mod(Add(Coord(1).into(), Coord(0).into()).into(), 8);
+    let stride = Add(Scale(9.into(), Coord(0).into()).into(), Coord(1).into());
+    for (name, target, outputs, size, density, formula) in [
+        ("tile4", tiles, tile, 64, "100%", "floor(i / 4)"),
+        (
+            "swizzle",
+            grid.clone(),
+            vec![Coord(0), bank],
+            64,
+            "100%",
+            "floor((i + j) / 8)",
+        ),
+        ("padded", buffer, vec![stride], 72, "88.89%", "9*i + j"),
+    ] {
+        let mut p = base.clone();
+        let map = component_map(&grid, &target, outputs);
+        let id = p.add_aff(name, vec![], grid.clone(), target, map);
+        let hint = LayoutHint::CustomAff(
+            AffExpr::Ref {
+                id,
+                param_args: vec![],
+            }
+            .into(),
+        );
+        p.doms[0].default_layout = hint.clone();
+        let f = &mut p.functions[0];
+        let Ty::Table { layout, .. } = &mut f.ret_ty else {
+            unreachable!()
+        };
+        *layout = hint.clone();
+        let ExprKind::TableFor { layout, .. } = &mut f.body.kind else {
+            unreachable!()
+        };
+        *layout = hint;
+        let c = check_program(&ctx, &p, options).unwrap();
+        let out = inspect_program(&ctx, &p, &c, None, options).unwrap();
+        assert!(
+            out.contains(&format!("default_layout: custom({name})")),
+            "{out}"
+        );
+        let plan = format!(
+            "table Grid: CustomAffine, 1 buffer
+    layout_morphism: {name}
+    card: 64
+    density: {density} dense
+    buffer 0 alloc: {size}"
+        );
+        assert!(out.contains(&plan), "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("index(i, j): ") && line.contains(formula)),
+            "{out}"
+        );
+    }
+}
+
+fn inspect_morph_schedule(update: &str, columns: bool, tiled: bool) -> String {
+    use PresburgerExpr::{Add, Coord};
+    use poly_ir::ExprKind;
+    let mut p = poly_syntax::parse_program(&format!(
+        r"dom Grid[N: Int] = {{ [i,j]: R^2 | 0 <= i < N and 0 <= j < N }} @ Z^2;
+          dom Interior[N: Int] = {{ [i,j]: R^2 | 1 <= i < N and 1 <= j < N-1 }} @ Z^2;
+          dom Boundary[N: Int] = Grid[N] \ Interior[N];
+          fn solve[N: Int | N >= 4]() -> Grid[N] => Int {{
+              rec dp: Grid[N] => Int = match [i,j] in Grid[N] {{
+              | Boundary[N] => 1,
+              | Interior[N] => {update},
+              }};
+              dp
+          }}"
+    ))
+    .unwrap();
+    let grid = DomExpr::Ref {
+        id: poly_ir::DomId(0),
+        param_args: vec![ParamAff::var("N")],
+    };
+    let target = DomExpr::Universe(p.doms[0].lattice);
+    let (name, outputs) = if columns {
+        ("columns", vec![Coord(0), Coord(1)])
+    } else {
+        (
+            "wave2d",
+            vec![Add(Coord(0).into(), Coord(1).into()), Coord(0)],
+        )
+    };
+    let map = component_map(&grid, &target, outputs);
+    let id = p.add_aff(name, vec![ParamDecl::new("N")], grid, target, map);
+    let ExprKind::Let { value, .. } = &mut p.functions[0].body.kind else {
+        unreachable!()
+    };
+    let ExprKind::RecTable { schedule_hint, .. } = &mut value.kind else {
+        unreachable!()
+    };
+    *schedule_hint = Some(ScheduleHint::Morph {
+        aff: AffExpr::Ref {
+            id,
+            param_args: vec![ParamAff::var("N")],
+        }
+        .into(),
+        tile: tiled.then(|| vec![2, 2]),
+    });
+    let ctx = Context::new();
+    let options = TypeckOptions::default();
+    let c = check_program(&ctx, &p, options).unwrap();
+    inspect_program(&ctx, &p, &c, Some("solve"), options).unwrap()
+}
+
+#[test]
+fn morphism_schedule_reports_checked_band_coincidence() {
+    let wave = "dp[i-1,j] + dp[i,j-1]";
+    let out = inspect_morph_schedule(wave, false, false);
+    assert!(out.contains("schedule: "), "{out}");
+    assert!(
+        out.contains("coincident: [false, true], permutable: true"),
+        "{out}"
+    );
+    assert!(
+        out.contains("schedule_hint: schedule(wave2d[N])\n"),
+        "{out}"
+    );
+
+    let out = inspect_morph_schedule(wave, false, true);
+    assert!(
+        out.contains("tile_coincident: [false, false], point_coincident: [false, true]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("schedule_hint: schedule(wave2d[N]), tile(2, 2)"),
+        "{out}"
+    );
+
+    // An additional edge within an antidiagonal carries a dependence in
+    // the final point dimension, even after both tile coordinates are fixed.
+    let out = inspect_morph_schedule("dp[i-1,j] + dp[i,j-1] + dp[i-1,j+1]", false, true);
+    assert!(
+        out.contains("tile_coincident: [false, false], point_coincident: [false, false]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("schedule_hint: schedule(wave2d[N]), tile(2, 2)"),
+        "{out}"
+    );
+
+    let out = inspect_morph_schedule("dp[i-1,j]", true, true);
+    assert!(
+        out.contains("tile_coincident: [false, true], point_coincident: [false, true]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("schedule_hint: schedule(columns[N]), tile(2, 2)"),
         "{out}"
     );
 }
