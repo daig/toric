@@ -1,0 +1,217 @@
+// v3.0 Flagship Showcase — First-Class Piecewise Quasi-Affine Morphisms (`aff`):
+// 1. Toroidal & Neumann-clamped stencil algebra, zero-copy contravariant `.at(f)` views,
+//    and scatter-free `.push_add(f)` linear adjoints (<L u, v> == <u, L* v>).
+// 2. O(1) vector partition functions & Discrete Brion Fejer convolution over `f.fiber(y)`.
+// 3. Automatic 5-point stencil halo synthesis (`f.image() \ Tile`) & cross-lattice `ambient` maps.
+// 4. Verified CuTe-style bank-swizzled custom layouts (`#[layout(custom(m))]`) and unified
+//    parallel tiled wavefront schedules (`#[schedule(wave2d[N])] #[tile(2, 2)]`).
+
+// ============================================================================
+// 1. Piecewise Stencil Algebra, Zero-Copy `.at(f)` Views, & `.push_add(f)` Adjoints
+// ============================================================================
+
+dom Grid[N: Int | N >= 3] = [0..N]^2 @ Z^2;
+dom EastEdge[N: Int | N >= 3] = [N - 1..N, 0..N] @ Z^2;
+dom WestBulk[N: Int | N >= 3] = Grid[N] \ EastEdge[N];
+dom WestEdge[N: Int | N >= 3] = [0..1, 0..N] @ Z^2;
+dom EastBulk[N: Int | N >= 3] = Grid[N] \ WestEdge[N];
+dom SouthEdge[N: Int | N >= 3] = [0..N, 0..1] @ Z^2;
+dom NorthBulk[N: Int | N >= 3] = Grid[N] \ SouthEdge[N];
+
+// Toroidal east shift, its exact group inverse, and conjugated north shift:
+aff wrap_east[N: Int | N >= 3]: Grid[N] -> Grid[N] = match [i, j] in Grid[N] {
+    | EastEdge[N] => [0, j],
+    | WestBulk[N] => [i + 1, j],
+};
+aff wrap_west[N: Int | N >= 3] = wrap_east[N].inv();
+aff transpose[N: Int | N >= 3]: Grid[N] -> Grid[N] = [i, j] -> [j, i];
+aff wrap_north[N: Int | N >= 3] = transpose[N].then(wrap_east[N]).then(transpose[N]);
+
+// Many-to-one Neumann boundary clamping (non-injective along clamped edges):
+aff clamp_west[N: Int | N >= 3]: Grid[N] -> Grid[N] = match [i, j] in Grid[N] {
+    | WestEdge[N] => [0, j],
+    | EastBulk[N] => [i - 1, j],
+};
+aff clamp_south[N: Int | N >= 3]: Grid[N] -> Grid[N] = match [i, j] in Grid[N] {
+    | SouthEdge[N] => [i, 0],
+    | NorthBulk[N] => [i, j - 1],
+};
+
+// Non-surjective stride-2 multigrid injection (odd targets have empty fibers):
+aff inject2[N: Int | N >= 3]: Grid[N] -> Grid[2 * N] = [i, j] -> [2 * i, 2 * j];
+
+static_assert!(bijective(wrap_east[N]));
+static_assert!(bijective(wrap_north[N]));
+static_assert!(injective(inject2[N]));
+
+// Forward mixed toroidal/Neumann stencil via chained zero-copy pullback views:
+// `w.at(clamp_south)` fuses contravariantly into `u.at(clamp_south.then(clamp_west))`.
+fn apply_mixed_stencil[N: Int | N >= 3](u: Grid[N] => Float) -> Grid[N] => Float {
+    let e = u.at(wrap_east[N]);
+    let w = u.at(clamp_west[N]);
+    let sw = w.at(clamp_south[N]);
+    for p in Grid[N] => 4.0 * u[p] - e[p] - 2.0 * w[p] - sw[p]
+}
+
+// Exact linear transpose L* synthesized scatter-free by pushing `v` along each morphism's fibers:
+fn adjoint_mixed_stencil[N: Int | N >= 3](v: Grid[N] => Float) -> Grid[N] => Float {
+    let adj_e = v.push_add(wrap_east[N]);
+    let adj_w = v.push_add(clamp_west[N]);
+    let adj_sw = v.push_add(clamp_south[N].then(clamp_west[N]));
+    for q in Grid[N] => 4.0 * v[q] - adj_e[q] - 2.0 * adj_w[q] - adj_sw[q]
+}
+
+// Verifies <L u, v> == <u, L* v> and <fine.at(inject2), coarse> == <fine, coarse.push_add(inject2)>:
+fn stencil_and_multigrid_adjoint_residual[N: Int | N >= 3]() -> Float {
+    let u = for [i, j] in Grid[N] => 0.35 * (i + 1) - 0.2 * j^2 + 0.1 * i * j;
+    let v = for [i, j] in Grid[N] => -0.25 * i^2 + 0.45 * (j + 2) - 0.15 * i;
+    let lu = apply_mixed_stencil[N](u);
+    let ltv = adjoint_mixed_stencil[N](v);
+    let stencil_err = (sum p in Grid[N] => lu[p] * v[p]) - (sum q in Grid[N] => u[q] * ltv[q]);
+
+    let fine = for [i, j] in Grid[2 * N] => 0.1 * (i + 1) * (j + 2) - 0.05 * i;
+    let restricted = fine.at(inject2[N]);
+    let prolonged = u.push_add(inject2[N]);
+    let mg_err = (sum p in Grid[N] => restricted[p] * u[p]) - (sum q in Grid[2 * N] => fine[q] * prolonged[q]);
+
+    aff torus_roundtrip = wrap_east[N].then(wrap_west[N]);
+    let group_err = sum p in Grid[N] => (u[torus_roundtrip(p)] - u[p])^2;
+    norm(complex(stencil_err, mg_err)) + group_err
+}
+
+// ============================================================================
+// 2. O(1) Vector Partition Functions & Discrete Brion Convolution via `f.fiber(y)`
+// ============================================================================
+
+dom Line[N: Int | N >= 3] = [0..N] @ Z^1;
+dom ConvDom[N: Int | N >= 3] = [0..2 * N - 1] @ Z^1;
+aff pair_sum[N: Int | N >= 3]: Grid[N] -> ConvDom[N] = [i, j] -> [i + j];
+
+static_assert!(surjective(pair_sum[N]));
+
+// Discrete 2-fold box-spline / tent partition distribution (compiled to chamber-wise Ehrhart O(1)):
+fn partition_tent[N: Int | N >= 3]() -> ConvDom[N] => Int {
+    for y in ConvDom[N] => card(pair_sum[N].fiber(y))
+}
+
+// Single-fiber O(1) symbolic moment over `pair_sum[N].fiber(y)` (scales to N = 10000+):
+fn single_fiber_moment[N: Int | N >= 3](y: Index<ConvDom[N]>) -> Int {
+    closed_sum [i, j] in pair_sum[N].fiber(y) => i * j + y.0
+}
+
+// Correlated polynomial moment table over all fibers (compiled to symbolic Ehrhart/Brion O(1)):
+fn fiber_interaction_moment[N: Int | N >= 3]() -> ConvDom[N] => Int {
+    for y in ConvDom[N] => single_fiber_moment[N](y)
+}
+
+// Fejer kernel identity via oscillatory Discrete Brion sums over fibers of `pair_sum`:
+// sum_y (sum_{i + j = y} e^{2 pi i theta (i - j)}) == |sum_{k=0}^{N-1} e^{2 pi i theta k}|^2.
+fn fejer_fiber_residual[N: Int | N >= 3](theta: Float) -> Float {
+    let by_fibers = sum y in ConvDom[N] => closed_sum [i, j] in pair_sum[N].fiber(y) => e2pi(theta * (i - j));
+    let dirichlet_sq = norm_sq(closed_sum [k] in Line[N] => e2pi(theta * k));
+    norm(by_fibers - dirichlet_sq)
+}
+
+// ============================================================================
+// 3. Automatic 5-Point Stencil Halo Synthesis & Cross-Lattice `ambient` Morphisms
+// ============================================================================
+
+dom OwnedTile[N: Int | N >= 4] = [1..N - 1]^2 @ Z^2;
+aff halo_e[N: Int | N >= 4]: OwnedTile[N] -> Grid[N] = [i, j] -> [i + 1, j];
+aff halo_w[N: Int | N >= 4]: OwnedTile[N] -> Grid[N] = [i, j] -> [i - 1, j];
+aff halo_n[N: Int | N >= 4]: OwnedTile[N] -> Grid[N] = [i, j] -> [i, j + 1];
+aff halo_s[N: Int | N >= 4]: OwnedTile[N] -> Grid[N] = [i, j] -> [i, j - 1];
+
+// Exact ghost-zone apron for a 5-point von Neumann cross stencil (excluding unused corners):
+dom Halo5Pt[N: Int | N >= 4] = (halo_e[N].image() | halo_w[N].image() | halo_n[N].image() | halo_s[N].image()) \ OwnedTile[N];
+
+static_assert!(disjoint(OwnedTile[N], Halo5Pt[N]));
+static_assert!(subset(Halo5Pt[N], Grid[N]));
+
+fn halo_cardinality[N: Int | N >= 4]() -> Int {
+    card(Halo5Pt[N])
+}
+
+// Physical ambient-space isomorphism between sublattice `Even2 = 2 * Z^2` and `Z^2`:
+lattice Even2 = (Z^2).scale(2);
+dom EvenBox[N: Int | N >= 3] = [0..2 * N - 1]^2 @ Even2;
+aff even_to_unit[N: Int | N >= 3]: EvenBox[N] -> Grid[N] = ambient [x, y] -> [x / 2, y / 2];
+
+static_assert!(bijective(even_to_unit[N]));
+
+fn ambient_sublattice_roundtrip[N: Int | N >= 3]() -> Int {
+    let coarse = for [x, y] in EvenBox[N] => x + 10 * y;
+    let unit_view = coarse.at(even_to_unit[N].inv());
+    (sum p in Grid[N] => unit_view[p]) - (sum q in EvenBox[N] => coarse[q])
+}
+
+// ============================================================================
+// 4. CuTe Bank-Swizzled Custom Layouts & Parallel Tiled Wavefront Schedules
+// ============================================================================
+
+// 8x8 tile mapped into 2x2 outer tiles of 4x4 threads with bank-conflict-free `(c + r) % 4` swizzle:
+dom Tile8 = [0..8]^2 @ Z^2;
+dom CuTe4D = [0..2, 0..2, 0..4, 0..4] @ Z^4;
+aff cute_swizzle_8x8: Tile8 -> CuTe4D = [r, c] -> [r / 4, c / 4, r % 4, (c + r) % 4];
+
+static_assert!(bijective(cute_swizzle_8x8));
+
+#[layout(custom(cute_swizzle_8x8))]
+dom SwizzledTile8 = Tile8;
+
+fn build_cute_tile() -> SwizzledTile8 => Int {
+    for [r, c] in SwizzledTile8 => 100 * r + c
+}
+
+fn cute_swizzle_roundtrip_check() -> Int {
+    let tile = build_cute_tile();
+    aff unswizzle = cute_swizzle_8x8.inv();
+    aff roundtrip = cute_swizzle_8x8.then(unswizzle);
+    sum p in SwizzledTile8 => tile[roundtrip(p)] - tile[p]
+}
+
+// Parametric rotated custom storage + parallel tiled wavefront schedule for central Delannoy numbers:
+aff mirror_transpose[N: Int | N >= 3]: Grid[N] -> Grid[N] = [i, j] -> [j, N - 1 - i];
+
+#[layout(custom(mirror_transpose[N]))]
+dom SwizzledGrid[N: Int | N >= 3] = Grid[N];
+
+dom Interior[N: Int | N >= 3] = [1..N]^2 @ Z^2;
+dom AxesBoundary[N: Int | N >= 3] = SwizzledGrid[N] \ Interior[N];
+aff step_w[N: Int | N >= 3]: Interior[N] -> SwizzledGrid[N] = [i, j] -> [i - 1, j];
+aff step_s[N: Int | N >= 3]: Interior[N] -> SwizzledGrid[N] = [i, j] -> [i, j - 1];
+aff step_sw[N: Int | N >= 3]: Interior[N] -> SwizzledGrid[N] = [i, j] -> [i - 1, j - 1];
+aff wave2d[N: Int | N >= 3]: SwizzledGrid[N] -> [0..2 * N - 1, 0..N] @ Z^2 = [i, j] -> [i + j, i];
+
+static_assert!(bijective(mirror_transpose[N]));
+static_assert!(injective(wave2d[N]));
+
+fn delannoy_corner[N: Int | N >= 3]() -> Int {
+    #[schedule(wave2d[N])] #[tile(2, 2)] rec dp: SwizzledGrid[N] => Int = match p in SwizzledGrid[N] {
+        | AxesBoundary[N] => 1,
+        | Interior[N] => dp.at(step_w[N])[p] + dp.at(step_s[N])[p] + dp.at(step_sw[N])[p],
+    };
+    dp[N - 1, N - 1]
+}
+
+test "first-class morphisms, adjoints, fibers, halo synthesis, and cute schedules" {
+    assert_near!(stencil_and_multigrid_adjoint_residual[5](), 0.0);
+
+    let tent = partition_tent[6]();
+    assert_eq!(tent[0], 1);
+    assert_eq!(tent[5], 6);
+    assert_eq!(tent[10], 1);
+    assert_eq!(sum y in ConvDom[6] => tent[y], 36);
+    assert_eq!(fiber_interaction_moment[8]()[7], 112);
+    assert_eq!(single_fiber_moment[10000](pair_sum[10000](5000, 4999)), 166716660000,);
+    assert_near!(fejer_fiber_residual[12](0.17), 0.0);
+
+    assert_eq!(halo_cardinality[10](), 32);
+    assert_eq!(halo_cardinality[1000](), 3992);
+    assert_eq!(ambient_sublattice_roundtrip[6](), 0);
+
+    assert_eq!(cute_swizzle_roundtrip_check(), 0);
+    assert_eq!(build_cute_tile()[7, 5], 705);
+    assert_eq!(delannoy_corner[4](), 63);
+    assert_eq!(delannoy_corner[5](), 321);
+}

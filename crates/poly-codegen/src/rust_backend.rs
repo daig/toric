@@ -8,9 +8,8 @@ use poly_ir::{
     AffExpr, BinaryOp, CosetId, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, LayoutHint,
     ParamAff, PolyExpr, Program, Ty, UnaryOp,
 };
-use poly_typeck::{
-    AnalyticKind, CheckedProgram, resolve_aff_expr, resolve_dom_expr, resolve_poly_expr,
-};
+use poly_typeck::{AnalyticKind, CheckedProgram};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -332,10 +331,21 @@ fn matrix_vector(matrix: &RatMat, input: &str) -> String {
 }
 type Binding = (String, Ty);
 type Env = HashMap<String, Binding>;
+type AstCache = RefCell<HashMap<(Vec<String>, String), Option<isl::AstNode>>>;
+type StorageCacheEntry = (
+    Vec<String>,
+    String,
+    LayoutHint,
+    layout::StorageLayout,
+    crate::Predicate,
+);
 struct Compiler<'a> {
     ctx: &'a isl::Context,
     program: &'a Program,
     checked: &'a CheckedProgram,
+    cache: poly_typeck::GeometryCache,
+    ast_cache: AstCache,
+    storage_cache: Vec<StorageCacheEntry>,
     names: Vec<String>,
     context: isl::Set,
     helpers: Vec<LoweredFourier>,
@@ -348,22 +358,14 @@ struct Compiler<'a> {
 }
 impl Compiler<'_> {
     fn dom(&self, expr: &DomExpr) -> CodegenResult<Dom> {
-        Ok(resolve_dom_expr(
-            self.ctx,
-            self.program,
-            expr,
-            &self.names,
-            &self.context,
-        )?)
+        Ok(self
+            .cache
+            .resolve_dom(self.ctx, self.program, expr, &self.names, &self.context)?)
     }
     fn morphism(&self, expr: &AffExpr) -> CodegenResult<Morphism> {
-        Ok(resolve_aff_expr(
-            self.ctx,
-            self.program,
-            expr,
-            &self.names,
-            &self.context,
-        )?)
+        Ok(self
+            .cache
+            .resolve_aff(self.ctx, self.program, expr, &self.names, &self.context)?)
     }
     fn lattice_id(&self, expr: &DomExpr) -> LatticeId {
         poly_ir::analytic::domain_lattice(self.program, expr)
@@ -390,13 +392,9 @@ impl Compiler<'_> {
         self.names.iter().map(|n| format!("p_{n}")).collect()
     }
     fn poly(&self, expr: &PolyExpr) -> CodegenResult<poly_geom::NncPoly> {
-        Ok(resolve_poly_expr(
-            self.ctx,
-            self.program,
-            expr,
-            &self.names,
-            &self.context,
-        )?)
+        Ok(self
+            .cache
+            .resolve_poly(self.ctx, self.program, expr, &self.names, &self.context)?)
     }
     fn volume(&self, expr: &PolyExpr) -> CodegenResult<String> {
         let poly = self.poly(expr)?;
@@ -515,7 +513,12 @@ impl Compiler<'_> {
         if let Some(s) = schedule {
             return Ok(Some(isl::AstBuild::new(self.ctx).node_from_schedule(s)?));
         }
+        let key = (self.names.clone(), dom.raw_coords().to_string());
+        if let Some(cached) = self.ast_cache.borrow().get(&key) {
+            return Ok(cached.clone());
+        }
         if dom.is_empty()? {
+            self.ast_cache.borrow_mut().insert(key, None);
             return Ok(None);
         }
         let set = dom.raw_coords();
@@ -528,20 +531,40 @@ impl Compiler<'_> {
             &domain,
             isl::ScheduleSpec::band(&partial, isl::ScheduleSpec::leaf()),
         )?;
-        let node = isl::AstBuild::new(self.ctx).node_from_schedule(&schedule)?;
-        Ok(Some(node))
+        let node = Some(isl::AstBuild::new(self.ctx).node_from_schedule(&schedule)?);
+        self.ast_cache.borrow_mut().insert(key, node.clone());
+        Ok(node)
     }
     fn table_init(&mut self, dom: &Dom, hint: &LayoutHint, elem: &Ty) -> CodegenResult<String> {
-        let storage = match hint {
-            LayoutHint::CustomAff(aff) => layout::plan_morphism_layout(dom, &self.morphism(aff)?)?,
-            LayoutHint::Coset { sublattice } => layout::plan_layout_with_sublattice(
-                dom,
-                hint,
-                Some(&self.program.lattice(*sublattice).lattice),
-            )?,
-            _ => layout::plan_layout(dom, hint)?,
+        let dom_key = dom.raw_coords().to_string();
+        let (storage, contains) = if let Some((_, _, _, s, c)) = self
+            .storage_cache
+            .iter()
+            .find(|(n, d, h, _, _)| n == &self.names && d == &dom_key && h == hint)
+        {
+            (s.clone(), c.clone())
+        } else {
+            let storage = match hint {
+                LayoutHint::CustomAff(aff) => {
+                    layout::plan_morphism_layout(dom, &self.morphism(aff)?)?
+                }
+                LayoutHint::Coset { sublattice } => layout::plan_layout_with_sublattice(
+                    dom,
+                    hint,
+                    Some(&self.program.lattice(*sublattice).lattice),
+                )?,
+                _ => layout::plan_layout(dom, hint)?,
+            };
+            let contains = math::predicate(dom.raw_coords(), dom.n_params(), dom.dim())?;
+            self.storage_cache.push((
+                self.names.clone(),
+                dom_key,
+                hint.clone(),
+                storage.clone(),
+                contains.clone(),
+            ));
+            (storage, contains)
         };
-        let contains = math::predicate(dom.raw_coords(), dom.n_params(), dom.dim())?;
         let visitor = self.add_loop(dom, None)?;
         let mut name = format!("__poly_layout_{}", self.layouts.len());
         while ["size", "index", "contains"]
@@ -1725,7 +1748,7 @@ impl Compiler<'_> {
             poly: window.clone(),
             lattice,
         })?;
-        let sim = poly_typeck::resolve_similarity_expr(
+        let sim = self.cache.resolve_similarity(
             self.ctx,
             self.program,
             poly,
@@ -1909,6 +1932,9 @@ pub(crate) fn lower(
         ctx,
         program,
         checked,
+        cache: poly_typeck::GeometryCache::default(),
+        ast_cache: RefCell::default(),
+        storage_cache: vec![],
         names: vec![],
         context: poly_typeck::build_param_context(ctx, &[], &[])?,
         helpers: vec![],

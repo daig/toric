@@ -100,11 +100,7 @@ fn simple_arguments(args: &[ParamAff]) -> bool {
 type Env = HashMap<String, (RatVec, Rat)>;
 // Raw geometry is independent of the parameter space. Instantiated references
 // are cached separately for each proof context.
-#[derive(Default)]
-pub(crate) struct Primitives {
-    vertices: HashMap<(SpaceId, Vec<RatVec>), NncPoly>,
-    voronoi: HashMap<LatticeId, NncPoly>,
-}
+type ScopeKey = (Vec<String>, String);
 type RefKey<I> = (I, Vec<(RatVec, Rat)>, bool);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Definition {
@@ -112,21 +108,77 @@ enum Definition {
     Aff(AffId),
 }
 #[derive(Default)]
-struct References {
+struct ScopedReferences {
     polys: HashMap<RefKey<PolyId>, NncPoly>,
     doms: HashMap<RefKey<DomId>, Dom>,
     affs: HashMap<RefKey<AffId>, Morphism>,
-    active: HashSet<Definition>,
+    custom_layouts: Vec<(String, AffExpr)>,
+}
+#[derive(Default)]
+pub(crate) struct Primitives {
+    vertices: HashMap<(SpaceId, Vec<RatVec>), NncPoly>,
+    voronoi: HashMap<LatticeId, NncPoly>,
+    scoped: HashMap<ScopeKey, ScopedReferences>,
 }
 pub(crate) struct Resolver<'a> {
     pub ctx: &'a isl::Context,
     pub program: &'a Program,
     pub names: Vec<String>,
     pub context: isl::Set,
+    scope_key: ScopeKey,
     primitives: &'a RefCell<Primitives>,
-    references: RefCell<References>,
+    active: RefCell<HashSet<Definition>>,
     pub enforce_unconstrained_dilation: bool,
 }
+/// Reusable per-program geometry resolution cache across lowering and inspection passes.
+#[derive(Default)]
+pub struct GeometryCache(RefCell<Primitives>);
+
+impl GeometryCache {
+    pub fn resolve_poly(
+        &self,
+        ctx: &isl::Context,
+        program: &Program,
+        expr: &PolyExpr,
+        param_names: &[String],
+        param_context: &isl::Set,
+    ) -> Result<NncPoly> {
+        Resolver::new(ctx, program, param_names, param_context, &self.0).poly(expr)
+    }
+    pub fn resolve_dom(
+        &self,
+        ctx: &isl::Context,
+        program: &Program,
+        expr: &DomExpr,
+        param_names: &[String],
+        param_context: &isl::Set,
+    ) -> Result<Dom> {
+        Resolver::new(ctx, program, param_names, param_context, &self.0).dom(expr)
+    }
+    pub fn resolve_aff(
+        &self,
+        ctx: &isl::Context,
+        program: &Program,
+        expr: &AffExpr,
+        param_names: &[String],
+        param_context: &isl::Set,
+    ) -> Result<Morphism> {
+        Resolver::new(ctx, program, param_names, param_context, &self.0).morphism(expr)
+    }
+    pub fn resolve_similarity(
+        &self,
+        ctx: &isl::Context,
+        program: &Program,
+        expr: &PolyExpr,
+        param_names: &[String],
+        param_context: &isl::Set,
+        op: &str,
+    ) -> Result<SimilaritySpec> {
+        Resolver::new(ctx, program, param_names, param_context, &self.0)
+            .similarity_with_shift(op, expr)
+    }
+}
+
 /// Resolve a continuous polyhedron in the supplied named parameter context.
 pub fn resolve_poly_expr(
     ctx: &isl::Context,
@@ -186,14 +238,41 @@ impl<'a> Resolver<'a> {
         context: &isl::Set,
         primitives: &'a RefCell<Primitives>,
     ) -> Self {
+        let names = names.to_vec();
+        let scope_key = (names.clone(), context.to_string());
         Self {
             ctx,
             program,
-            names: names.to_vec(),
+            names,
             context: context.clone(),
+            scope_key,
             primitives,
-            references: RefCell::default(),
+            active: RefCell::default(),
             enforce_unconstrained_dilation: true,
+        }
+    }
+
+    pub fn is_custom_layout_verified(&self, dom_key: &str, aff: &AffExpr) -> bool {
+        self.primitives
+            .borrow()
+            .scoped
+            .get(&self.scope_key)
+            .is_some_and(|s| {
+                s.custom_layouts
+                    .iter()
+                    .any(|(d, a)| d == dom_key && a == aff)
+            })
+    }
+
+    pub fn mark_custom_layout_verified(&self, dom_key: String, aff: AffExpr) {
+        let mut cache = self.primitives.borrow_mut();
+        let layouts = &mut cache
+            .scoped
+            .entry(self.scope_key.clone())
+            .or_default()
+            .custom_layouts;
+        if !layouts.iter().any(|(d, a)| d == &dom_key && a == &aff) {
+            layouts.push((dom_key, aff));
         }
     }
 
@@ -466,16 +545,26 @@ impl<'a> Resolver<'a> {
                     d.params.iter().map(|p| args[&p.name].clone()).collect(),
                     enforce,
                 );
-                if let Some(value) = self.references.borrow().polys.get(&key) {
-                    return Ok(value.clone());
+                if let Some(value) = self
+                    .primitives
+                    .borrow()
+                    .scoped
+                    .get(&self.scope_key)
+                    .and_then(|s| s.polys.get(&key))
+                    .cloned()
+                {
+                    return Ok(value);
                 }
                 self.require(&d.name, d.span, &d.param_constraints, &args)?;
                 let resolved = self.poly_in(&d.expr, &args, depth + 1, true)?;
                 if resolved.space() != &self.space(d.space)? {
                     return Err(invalid("polytope definition ambient space mismatch"));
                 }
-                self.references
+                self.primitives
                     .borrow_mut()
+                    .scoped
+                    .entry(self.scope_key.clone())
+                    .or_default()
                     .polys
                     .insert(key, resolved.clone());
                 resolved
@@ -662,11 +751,11 @@ impl<'a> Resolver<'a> {
     // A reference cycle is invalid even if each step changes its arguments.
     // Release the borrow before descending into other domains or morphisms.
     fn resolving<T>(&self, id: Definition, resolve: impl FnOnce() -> Result<T>) -> Result<T> {
-        if !self.references.borrow_mut().active.insert(id) {
+        if !self.active.borrow_mut().insert(id) {
             return Err(invalid("recursive domain or morphism definition"));
         }
         let result = resolve();
-        self.references.borrow_mut().active.remove(&id);
+        self.active.borrow_mut().remove(&id);
         result
     }
 
@@ -692,8 +781,15 @@ impl<'a> Resolver<'a> {
             def.params.iter().map(|p| args[&p.name].clone()).collect(),
             enforce,
         );
-        if let Some(value) = self.references.borrow().affs.get(&key) {
-            return Ok(value.clone());
+        if let Some(value) = self
+            .primitives
+            .borrow()
+            .scoped
+            .get(&self.scope_key)
+            .and_then(|s| s.affs.get(&key))
+            .cloned()
+        {
+            return Ok(value);
         }
         self.require(&def.name, def.span, &def.param_constraints, &args)?;
         let source = self.scoped_dom(&def.source, &args, depth, true)?;
@@ -706,8 +802,11 @@ impl<'a> Resolver<'a> {
             )));
         }
         let resolved = m.with_target(target)?;
-        self.references
+        self.primitives
             .borrow_mut()
+            .scoped
+            .entry(self.scope_key.clone())
+            .or_default()
             .affs
             .insert(key, resolved.clone());
         Ok(resolved)
@@ -890,8 +989,15 @@ impl<'a> Resolver<'a> {
                     d.params.iter().map(|p| args[&p.name].clone()).collect(),
                     enforce,
                 );
-                if let Some(value) = self.references.borrow().doms.get(&key) {
-                    return Ok(value.clone());
+                if let Some(value) = self
+                    .primitives
+                    .borrow()
+                    .scoped
+                    .get(&self.scope_key)
+                    .and_then(|s| s.doms.get(&key))
+                    .cloned()
+                {
+                    return Ok(value);
                 }
                 self.require(&d.name, d.span, &d.param_constraints, &args)?;
                 let resolved = self.resolving(Definition::Dom(*id), || {
@@ -900,8 +1006,11 @@ impl<'a> Resolver<'a> {
                 if resolved.lattice() != self.lattice(d.lattice)? {
                     return Err(invalid("domain definition lattice mismatch"));
                 }
-                self.references
+                self.primitives
                     .borrow_mut()
+                    .scoped
+                    .entry(self.scope_key.clone())
+                    .or_default()
                     .doms
                     .insert(key, resolved.clone());
                 resolved
@@ -1958,10 +2067,12 @@ pub fn resolve_similarity_expr(
 
 impl Resolver<'_> {
     pub fn with_scope(&self, names: Vec<String>, context: Set) -> Self {
+        let scope_key = (names.clone(), context.to_string());
         Self {
             names,
             context,
-            references: RefCell::default(),
+            scope_key,
+            active: RefCell::default(),
             ..*self
         }
     }

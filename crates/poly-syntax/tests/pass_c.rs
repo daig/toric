@@ -221,7 +221,7 @@ fn examples() {
         assert_eq!(types(&source), types(&formatted));
         count += 1;
     }
-    assert_eq!(count, 7);
+    assert_eq!(count, 8);
 }
 
 #[test]

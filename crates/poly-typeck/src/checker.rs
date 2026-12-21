@@ -1132,6 +1132,10 @@ impl Checker<'_, '_> {
             }
         }
         if let LayoutHint::CustomAff(aff) = layout {
+            let dom_key = d.raw_coords().to_string();
+            if self.r.is_custom_layout_verified(&dom_key, aff) {
+                return Ok(());
+            }
             let restricted = self.restricted_morphism(
                 d,
                 aff,
@@ -1152,6 +1156,7 @@ impl Checker<'_, '_> {
                     "custom layout morphism produces an unbounded physical storage footprint",
                 ));
             }
+            self.r.mark_custom_layout_verified(dom_key, (**aff).clone());
         }
         Ok(())
     }

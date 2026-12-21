@@ -12,9 +12,9 @@ use std::fmt;
 mod checker;
 mod geometry;
 pub use geometry::{
-    SimilaritySpec, build_param_context, extend_index_param_context, extend_param_context,
-    refine_param_condition, resolve_aff_expr, resolve_dom_expr, resolve_poly_expr,
-    resolve_similarity_expr,
+    GeometryCache, SimilaritySpec, build_param_context, extend_index_param_context,
+    extend_param_context, refine_param_condition, resolve_aff_expr, resolve_dom_expr,
+    resolve_poly_expr, resolve_similarity_expr,
 };
 
 #[derive(Clone, Copy, Debug)]

@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const EXAMPLES: [&str; 7] = [
+const EXAMPLES: [&str; 8] = [
     "01_bcc_shannon_dealiasing.poly",
     "02_hexagonal_a2_sampling.poly",
     "03_robins_ehrhart_brion.poly",
@@ -16,6 +16,7 @@ const EXAMPLES: [&str; 7] = [
     "05_permutohedron_stokes_polar.poly",
     "06_cosets_congruences_dft.poly",
     "07_poisson_hilbert_e8.poly",
+    "08_affine_morphisms_adjoints_cute.poly",
 ];
 
 struct Scratch(PathBuf);
@@ -650,7 +651,7 @@ fn poly_test_examples_and_compiled_rust_tests() {
     let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let report = success(cli("test", &examples_dir, &[]));
     assert!(
-        report.contains("Summary: 7 test(s) passed, 9 static_assert!s verified across 7 file(s)."),
+        report.contains("Summary: 8 test(s) passed, 19 static_assert!s verified across 8 file(s)."),
         "{report}"
     );
 
@@ -674,7 +675,7 @@ fn poly_test_examples_and_compiled_rust_tests() {
     assert!(stderr.contains("Summary: 1 passed; 1 failed."), "{stderr}");
 
     let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    for idx in [4, 5, 6] {
+    for idx in [4, 5, 6, 7] {
         let rs_path = scratch.0.join(format!("test_bin_{idx}.rs"));
         let bin_path = scratch.0.join(format!("test_bin_{idx}"));
         success(cli(
@@ -761,7 +762,7 @@ fn expression_run_repl_and_fmt_cli() {
     let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let fmt_check = success(cli("fmt", &examples_dir, &["--check"]));
     assert!(
-        fmt_check.contains("All 7 file(s) formatted."),
+        fmt_check.contains("All 8 file(s) formatted."),
         "{fmt_check}"
     );
 
@@ -1096,5 +1097,91 @@ test "phase4 custom layouts and wavefront schedules" {
         bin_out.status.success(),
         "{}",
         String::from_utf8_lossy(&bin_out.stdout)
+    );
+}
+
+#[test]
+fn run_and_inspect_example_08_morphisms_showcase() {
+    near(
+        run(
+            7,
+            &[
+                "--fn",
+                "stencil_and_multigrid_adjoint_residual",
+                "--params",
+                "5",
+            ],
+        )
+        .parse()
+        .unwrap(),
+        0.0,
+    );
+    near(
+        run(
+            7,
+            &[
+                "--fn",
+                "fejer_fiber_residual",
+                "--params",
+                "12",
+                "--arg",
+                "0.17",
+            ],
+        )
+        .parse()
+        .unwrap(),
+        0.0,
+    );
+    assert_eq!(
+        run(
+            7,
+            &["single_fiber_moment[10000](pair_sum[10000](5000, 4999))"],
+        ),
+        "166716660000"
+    );
+    assert_eq!(
+        run(7, &["--fn", "halo_cardinality", "--params", "1000"]),
+        "3992"
+    );
+    assert_eq!(
+        run(
+            7,
+            &["--fn", "ambient_sublattice_roundtrip", "--params", "6"],
+        ),
+        "0"
+    );
+    assert_eq!(run(7, &["--fn", "cute_swizzle_roundtrip_check"]), "0");
+    assert_eq!(run(7, &["--fn", "delannoy_corner", "--params", "5"]), "321");
+
+    let swizzle_info = success(cli("inspect", &example(7), &["--item", "cute_swizzle_8x8"]));
+    assert!(
+        swizzle_info.contains("injective: true, surjective: true, bijective: true"),
+        "{swizzle_info}"
+    );
+
+    let tent_info = success(cli("inspect", &example(7), &["--item", "partition_tent"]));
+    assert!(
+        tent_info.contains("card pair_sum[N].fiber(y)")
+            && tent_info.contains("1 + y.0")
+            && tent_info.contains("-1 + 2*N - y.0"),
+        "{tent_info}"
+    );
+
+    let cute_info = success(cli("inspect", &example(7), &["--item", "build_cute_tile"]));
+    assert!(
+        cute_info.contains("CustomAffine, 1 buffer")
+            && cute_info.contains("layout_morphism: cute_swizzle_8x8")
+            && cute_info.contains("100% dense")
+            && cute_info.contains("buffer 0 alloc: 64"),
+        "{cute_info}"
+    );
+
+    let delannoy_info = success(cli("inspect", &example(7), &["--item", "delannoy_corner"]));
+    assert!(
+        delannoy_info.contains("layout_morphism: mirror_transpose[N]")
+            && delannoy_info
+                .contains("tile_coincident: [false, false], point_coincident: [false, true]")
+            && delannoy_info.contains("schedule_hint: schedule(wave2d[N]), tile(2, 2)"),
+        "{delannoy_info}"
     );
 }

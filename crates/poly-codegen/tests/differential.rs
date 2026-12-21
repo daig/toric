@@ -3944,3 +3944,62 @@ fn empty_morphism_recurrence_has_no_band_or_allocation() {
     let expected = table(eval_function(&ctx, &p, "empty_wave", &[], &[]).unwrap());
     execute_lowered(&module, &checks(&expected, "empty_wave()", 0));
 }
+
+#[test]
+fn example_08_brute_force_vs_compiled_rust_differential() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/08_affine_morphisms_adjoints_cute.poly");
+    let source = std::fs::read_to_string(path).unwrap();
+    let raw = poly_syntax::parse_program(&source).unwrap();
+    let ctx = Context::new();
+    let checked =
+        poly_typeck::check_program(&ctx, &raw, poly_typeck::TypeckOptions::default()).unwrap();
+    let module = poly_codegen::lower_program(&ctx, &raw, &checked).unwrap();
+    let mut brute =
+        Evaluator::new(&ctx, &checked.elaborated).with_closed_sum_mode(ClosedSumMode::BruteForce);
+
+    let mut driver = String::new();
+    for (fn_name, params, args, rust_call) in [
+        (
+            "stencil_and_multigrid_adjoint_residual",
+            &[5_i64][..],
+            &[][..],
+            "stencil_and_multigrid_adjoint_residual(5)",
+        ),
+        ("partition_tent", &[6], &[], "partition_tent(6)"),
+        (
+            "fiber_interaction_moment",
+            &[6],
+            &[],
+            "fiber_interaction_moment(6)",
+        ),
+        (
+            "fejer_fiber_residual",
+            &[6],
+            &[Value::Float(0.17)],
+            "fejer_fiber_residual(6, 0.17f64)",
+        ),
+        ("halo_cardinality", &[10], &[], "halo_cardinality(10)"),
+        (
+            "ambient_sublattice_roundtrip",
+            &[6],
+            &[],
+            "ambient_sublattice_roundtrip(6)",
+        ),
+        ("build_cute_tile", &[], &[], "build_cute_tile()"),
+        (
+            "cute_swizzle_roundtrip_check",
+            &[],
+            &[],
+            "cute_swizzle_roundtrip_check()",
+        ),
+        ("delannoy_corner", &[4], &[], "delannoy_corner(4)"),
+        ("delannoy_corner", &[5], &[], "delannoy_corner(5)"),
+    ] {
+        let expected = brute.call(fn_name, params, args).unwrap();
+        writeln!(driver, "{{ let actual = {rust_call};").unwrap();
+        compare_value(&mut driver, "actual", &expected);
+        writeln!(driver, "}}").unwrap();
+    }
+    execute_lowered(&module, &driver);
+}
