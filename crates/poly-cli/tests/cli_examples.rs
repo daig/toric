@@ -912,3 +912,102 @@ test "morphisms end to end" {
         String::from_utf8_lossy(&bin_out.stdout)
     );
 }
+
+#[test]
+fn phase3_views_fibers_and_push_add_cli_and_build() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("morphisms_p3.poly");
+    let source = r#"
+dom Grid[N: Int | N >= 3] = [0..N]^2 @ Z^2;
+dom Interior[N: Int | N >= 3] = [1..N]^2 @ Z^2;
+dom Boundary[N: Int | N >= 3] = Grid[N] \ Interior[N];
+dom SumDom[N: Int | N >= 3] = [0..=2 * N - 2] @ Z^1;
+dom LeftCol[N: Int | N >= 3] = { [i, j] in Z^2 | i == 0 and 0 <= j < N };
+dom NonLeft[N: Int | N >= 3] = Grid[N] \ LeftCol[N];
+
+aff west[N: Int | N >= 3]: Interior[N] -> Grid[N] = [i, j] -> [i - 1, j];
+aff south[N: Int | N >= 3]: Interior[N] -> Grid[N] = [i, j] -> [i, j - 1];
+aff add[N: Int | N >= 3]: Grid[N] -> SumDom[N] = [i, j] -> [i + j];
+aff clamp_west[N: Int | N >= 3]: Grid[N] -> Grid[N] = match [i, j] in Grid[N] {
+    | LeftCol[N] => [0, j],
+    | NonLeft[N] => [i - 1, j],
+};
+
+#[explain]
+fn partition_counts[N: Int | N >= 3]() -> SumDom[N] => Int {
+    for y in SumDom[N] => card(add[N].fiber(y))
+}
+
+#[explain]
+fn fiber_moments[N: Int | N >= 3]() -> Int {
+    let per_sum = for y in SumDom[N] => closed_sum x in add[N].fiber(y) => x.0 + y.0;
+    sum y in SumDom[N] => per_sum[y]
+}
+
+fn view_wavefront[N: Int | N >= 3]() -> Int {
+    rec dp: Grid[N] => Int = match p in Grid[N] {
+        | Boundary[N] => 1,
+        | Interior[N] => {
+            let w = dp.at(west[N]);
+            w[p] + dp.at(south[N])[p]
+        },
+    };
+    dp[N - 1, N - 1]
+}
+
+test "phase3 views fibers and adjoints" {
+    assert_eq!(view_wavefront[5](), 70);
+    let counts = partition_counts[4]();
+    assert_eq!(counts[0], 1);
+    assert_eq!(counts[3], 4);
+    assert_eq!(counts[6], 1);
+
+    let u = for [i, j] in Grid[5] => float(3 * i - 2 * j + 1) * 0.25;
+    let v = for [i, j] in Grid[5] => float(i * i + j + 2) * 0.125;
+    let lu = u.at(clamp_west[5]);
+    let adj_v = v.push_add(clamp_west[5]);
+    let lhs = sum p in Grid[5] => lu[p] * v[p];
+    let rhs = sum q in Grid[5] => u[q] * adj_v[q];
+    assert_near!(lhs, rhs, 1e-12);
+}
+"#;
+    fs::write(&file, source).unwrap();
+    success(cli("fmt", &file, &[]));
+    success(cli("fmt", &file, &["--check"]));
+
+    let inspect_out = success(cli("inspect", &file, &[]));
+    assert!(
+        inspect_out.contains("card add[N].fiber(y)")
+            && inspect_out.contains("y.0")
+            && inspect_out.contains("closed_sum add[N].fiber(y)")
+            && !inspect_out.contains("__fib_"),
+        "{inspect_out}"
+    );
+
+    let test_out = success(cli("test", &file, &[]));
+    assert!(test_out.contains("PASS"), "{test_out}");
+
+    let rs_path = scratch.0.join("morphisms_p3.rs");
+    let bin_path = scratch.0.join("morphisms_p3_bin");
+    success(cli(
+        "build",
+        &file,
+        &["--tests", "-o", rs_path.to_str().unwrap()],
+    ));
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    success(
+        Command::new(compiler)
+            .args(["--edition", "2024", "--test", "-O", "-D", "warnings"])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .unwrap(),
+    );
+    let bin_out = Command::new(&bin_path).output().unwrap();
+    assert!(
+        bin_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bin_out.stdout)
+    );
+}
