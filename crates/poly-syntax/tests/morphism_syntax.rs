@@ -2,23 +2,27 @@ use poly_eval::{Value, eval_all_tests_with_max_ops, eval_function};
 use poly_geom::Complex;
 use poly_ir::{
     AffCoordMode, AffExpr, AffId, DomExpr, ExplainTarget, ExprKind, LayoutHint, ParamAff, Program,
-    Ty,
+    ScheduleHint, Ty,
 };
-use poly_syntax::{format_source, parse_program, render_type_error};
-use poly_typeck::{TypeckOptions, check_program};
+use poly_syntax::{format_source, parse_program, render_diagnostic, render_type_error};
+use poly_typeck::{CheckedProgram, TypeckOptions, check_program};
 
 fn checked(source: &str) -> Program {
+    checked_program(source).elaborated
+}
+
+fn checked_program(source: &str) -> CheckedProgram {
     let program = parse_program(source).unwrap();
     let formatted = format_source(source).unwrap();
     assert_eq!(format_source(&formatted).unwrap(), formatted);
-    check_program(&isl::Context::new(), &program, TypeckOptions::default())
-        .unwrap_or_else(|errors| {
+    check_program(&isl::Context::new(), &program, TypeckOptions::default()).unwrap_or_else(
+        |errors| {
             for e in errors {
                 eprintln!("{}", render_type_error(source, "test.poly", &e));
             }
             panic!("type checking failed")
-        })
-        .elaborated
+        },
+    )
 }
 
 fn run(program: &Program, name: &str, params: &[i64]) -> Value {
@@ -1148,4 +1152,402 @@ fn probe() -> (Int,Int,Int) {{ outer[5](add[5](2,2)) }}"
     );
     let expected = [2, 5, 9].into_iter().map(Value::Int).collect();
     assert_eq!(run(&checked(&source), "probe", &[]), Value::Tuple(expected));
+}
+
+#[test]
+fn hierarchical_layouts_keep_logical_indices() {
+    let p = checked(
+        r"
+dom Grid = [0..8]^2 @ Z^2;
+dom Blocks = [0..2,0..2,0..4,0..4] @ Z^4;
+dom Sub = [4..8]^2 @ Z^2;
+aff tile4: Grid -> Blocks = [i,j] -> [i/4,j/4,i%4,j%4];
+fn tiled() -> Grid => Int {
+    #[layout(custom(tile4))] for [i,j] in Grid => 10*i+j
+}
+fn probe() -> (Int,Int,Int) {
+    let a = tiled();
+    let b = #[layout(custom(tile4.inv()))] for p in Blocks => a[tile4.inv()(p)];
+    let c = #[layout(custom(tile4.restrict(Sub).then(tile4.inv())))]
+        match p in Sub { | Sub => b[tile4(p)] };
+    let d = #[layout(custom([[0,1],[1,0]],[0,0]))] for p in Sub => c[p];
+    (a[3,4], b[1,0,2,3], d[7,5])
+}",
+    );
+    assert!(matches!(&p.function("tiled").unwrap().body.kind,
+        ExprKind::TableFor { layout: LayoutHint::CustomAff(aff), .. }
+            if matches!(**aff, AffExpr::Ref { id: AffId(0), .. })));
+    let expected = [34, 63, 75].into_iter().map(Value::Int).collect();
+    assert_eq!(run(&p, "probe", &[]), Value::Tuple(expected));
+}
+
+const SWIZZLE: &str = r"
+dom Grid[N:Int] = [0..N]^2 @ Z^2;
+dom Padded[N:Int] = [0..N,0..N+3] @ Z^2;
+aff swizzle[N:Int | N>=1]: Grid -> Padded = [i,j] -> [i,4*(j/4)+(i+j)%4];
+";
+
+#[test]
+fn custom_domain_layouts_bind_and_instantiate_their_own_parameters() {
+    let source = format!(
+        r"{SWIZZLE}
+dom Other[K:Int] = [0..K] @ Z^1;
+#[layout(custom(swizzle[N]))] dom Tile[N:Int | N>=1] = [0..N]^2 @ Z^2;
+fn transform[N:Int | N>=1](a: #[layout(custom(swizzle[N]))] Tile[N] => Float)
+    -> #[layout(custom(swizzle[N]))] Tile[N] => Float {{
+    #[layout(custom(swizzle[N]))] match p in Tile[N] {{ | Tile[N] => a[p]+1.0 }}
+}}
+fn build[M:Int | M>=1]() -> Tile[2*M] => Float {{
+    for [i,j] in Tile[2*M] => float(10*i+j)
+}}
+fn probe[M:Int | M>=1]() -> Float {{
+    let a = build[M]();
+    let b = transform[2*M](a);
+    b[2*M-1,2*M-1]
+}}"
+    );
+    let p = checked(&source);
+    let transform = p.function("transform").unwrap();
+    let tile = &p.doms.last().unwrap().default_layout;
+    assert!(matches!(tile, LayoutHint::CustomAff(_)));
+    for ty in [&transform.args[0].ty, &transform.ret_ty] {
+        assert!(matches!(ty, Ty::Table { layout, .. } if layout == tile));
+    }
+    assert!(matches!(&transform.body.kind, ExprKind::TableMatch { layout, .. } if layout == tile));
+
+    let build = p.function("build").unwrap();
+    let expected = LayoutHint::CustomAff(Box::new(AffExpr::Ref {
+        id: AffId(0),
+        param_args: vec![ParamAff::new(vec![("M".into(), 2)], 0)],
+    }));
+    assert!(matches!(&build.ret_ty, Ty::Table { layout, .. } if *layout == expected));
+    assert!(matches!(&build.body.kind, ExprKind::TableFor { layout, .. } if *layout == expected));
+    assert_eq!(run(&p, "probe", &[3]), Value::Float(56.0));
+
+    // Implicit arguments require the new declaration's scope even before its body.
+    let implicit = source.replace("custom(swizzle[N]))] dom", "custom(swizzle))] dom");
+    assert_eq!(
+        checked(&implicit).doms.last().unwrap().default_layout,
+        *tile
+    );
+    let leak = format!("{SWIZZLE}#[layout(custom(swizzle))] dom Plain = Grid[2];");
+    assert!(
+        parse_program(&leak).unwrap_err()[0]
+            .message
+            .contains("parameter arity")
+    );
+}
+
+#[test]
+fn local_morphism_layout_materializes_a_view_and_push_add() {
+    for annotation in ["", ": Grid => Int"] {
+        let source = format!(
+            r"{SWIZZLE}
+aff swap[N:Int]: Grid -> Grid = [i,j] -> [j,i];
+fn probe[N:Int | N>=2]() -> (Int,Int) {{
+    aff local_swizzle = swap.then(swizzle[N]);
+    let a = for [i,j] in Grid => 10*i+j;
+    #[layout(custom(local_swizzle))] let v{annotation} = a.at(swap);
+    let b = #[layout(custom(swizzle[N]))] v.push_add(swap);
+    (v[0,1],b[0,1])
+}}"
+        );
+        let p = checked(&source);
+        let ExprKind::Let { body, .. } = &p.function("probe").unwrap().body.kind else {
+            panic!("missing source")
+        };
+        let ExprKind::Let { value, body, .. } = &body.kind else {
+            panic!("missing view binding")
+        };
+        assert!(
+            matches!(&value.kind, ExprKind::TableFor { layout: LayoutHint::CustomAff(aff), .. }
+                if matches!(**aff, AffExpr::Then(..)))
+        );
+        let ExprKind::Let { value, .. } = &body.kind else {
+            panic!("missing pushforward")
+        };
+        assert!(
+            matches!(&value.kind, ExprKind::TableFor { layout: LayoutHint::CustomAff(aff), .. }
+                if matches!(**aff, AffExpr::Ref { id: AffId(0), .. }))
+        );
+        assert_eq!(
+            run(&p, "probe", &[3]),
+            Value::Tuple(vec![Value::Int(10), Value::Int(1)])
+        );
+    }
+}
+
+#[test]
+fn colliding_layout_reports_both_logical_coordinates_and_storage_location() {
+    let error = diagnostic(
+        r"
+dom Grid = [0..1,0..2] @ Z^2;
+aff bad_swizzle: Grid -> Grid = [i,j] -> [i,(i+2*j)%2];
+#[layout(custom(bad_swizzle))] dom Tile = Grid;
+",
+    );
+    assert!(
+        error.contains("custom layout morphism `bad_swizzle` is not injective"),
+        "{error}"
+    );
+    let (sources, target) = error.split_once(" both map to ").unwrap();
+    assert!(sources.contains("lattice [0, 0]"), "{error}");
+    assert!(sources.contains("lattice [0, 1]"), "{error}");
+    assert!(target.starts_with("lattice [0, 0]"), "{error}");
+}
+
+fn scheduled_paths(leading: &str, before_match: &str) -> String {
+    format!(
+        r"
+dom Grid[N:Int] = [0..N]^2 @ Z^2;
+dom Step[N:Int] = [1..N]^2 @ Z^2;
+dom Base[N:Int] = Grid \ Step;
+dom Times[N:Int] = [0..2*N,-N..N] @ Z^2;
+aff wave1d[N:Int]: Grid -> [0..2*N] @ Z^1 = [i,j] -> [i+j];
+aff wave2d[N:Int]: Grid -> Times = [i,j] -> [i+j,i];
+aff bad_wave[N:Int]: Grid -> Times = [i,j] -> [j,-i];
+aff neg_skew[N:Int]: Grid -> Times = [i,j] -> [i+j,-i];
+fn paths[N:Int | N>=1]() -> Int {{
+    {leading} rec dp: Grid => Int = {before_match} match [i,j] in Grid {{
+        | Base => 1,
+        | Step => dp[i-1,j] + dp[i,j-1],
+    }};
+    dp[N-1,N-1]
+}}"
+    )
+}
+
+#[test]
+fn wavefront_schedules_allow_shared_times_and_mark_parallel_members() {
+    for (name, dim) in [("wave1d", 1), ("wave2d", 2)] {
+        let source = scheduled_paths(&format!("#[schedule({name}[N])]"), "");
+        let checked = checked_program(&source);
+        assert_eq!(checked.rec_schedules.len(), 1);
+        let (table, schedule) = &checked.rec_schedules[0];
+        assert_eq!(table, "dp");
+        let band = schedule.at([0]);
+        assert_eq!(band.kind(), isl::ScheduleNodeKind::Band);
+        assert_eq!(band.band_n_member(), dim);
+        assert!(!band.band_member_is_coincident(0));
+        if dim == 2 {
+            assert!(band.band_member_is_coincident(1));
+        }
+        for (n, expected) in [(1, 1), (2, 2), (4, 20), (6, 252)] {
+            assert_eq!(
+                run(&checked.elaborated, "paths", &[n]),
+                Value::Int(expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn local_schedule_and_custom_layout_share_a_recurrence() {
+    let source = scheduled_paths(
+        r"aff local_wave: Grid -> Times = [i,j] -> [i+j,i];
+    #[layout(custom(Aff::id(Grid)))] #[schedule(local_wave)]",
+        "",
+    );
+    let checked = checked_program(&source);
+    let ExprKind::Let { value, .. } = &checked.elaborated.function("paths").unwrap().body.kind
+    else {
+        panic!("missing recurrence binding")
+    };
+    assert!(
+        matches!(&value.kind, ExprKind::RecTable { layout: LayoutHint::CustomAff(aff), .. }
+        if matches!(**aff, AffExpr::Identity(_)))
+    );
+    assert!(
+        checked.rec_schedules[0]
+            .1
+            .at([0])
+            .band_member_is_coincident(1)
+    );
+    assert_eq!(run(&checked.elaborated, "paths", &[5]), Value::Int(70));
+}
+
+#[test]
+fn schedule_and_tile_compose_in_either_order_across_rec_and_match() {
+    for (leading, before_match) in [
+        ("#[schedule(wave2d[N])] #[tile(2,2)]", ""),
+        ("#[tile(2,2)] #[schedule(wave2d[N])]", ""),
+        ("#[schedule(wave2d[N])]", "#[tile(2,2)]"),
+        ("#[tile(2,2)]", "#[schedule(wave2d[N])]"),
+        ("", "#[schedule(wave2d[N])] #[tile(2,2)]"),
+        ("#[schedule(Aff::id(Grid).then(wave2d[N]))]", "#[tile(2,2)]"),
+    ] {
+        let source = scheduled_paths(leading, before_match);
+        let checked = checked_program(&source);
+        let ExprKind::Let { value, .. } = &checked.elaborated.function("paths").unwrap().body.kind
+        else {
+            panic!("missing recurrence binding")
+        };
+        assert!(matches!(&value.kind, ExprKind::RecTable {
+            schedule_hint: Some(ScheduleHint::Morph { tile: Some(sizes), .. }), ..
+        } if sizes == &[2, 2]));
+        let schedule = &checked.rec_schedules[0].1;
+        let outer = schedule.at([0]);
+        let inner = schedule.at([0, 0]);
+        for band in [&outer, &inner] {
+            assert_eq!(band.kind(), isl::ScheduleNodeKind::Band);
+            assert_eq!(band.band_n_member(), 2);
+        }
+        assert!(!outer.band_member_is_coincident(1));
+        assert!(inner.band_member_is_coincident(1));
+        assert_eq!(schedule.at([0, 0, 0]).kind(), isl::ScheduleNodeKind::Leaf);
+        assert_eq!(run(&checked.elaborated, "paths", &[4]), Value::Int(20));
+    }
+}
+
+#[test]
+fn invalid_schedules_identify_the_edge_times_and_negative_step() {
+    // At N=2 the interior has one point, with just one offending predecessor.
+    let source = scheduled_paths("#[schedule(bad_wave[N])]", "").replace("N>=1", "N==2");
+    let error = diagnostic(&source);
+    assert!(error.contains("schedule morphism `bad_wave[N]`"), "{error}");
+    assert!(
+        error.contains(
+            "violates dependence [0, 1] -> [1, 1] (schedule [1, 0] is not strictly before [1, -1])"
+        ),
+        "{error}"
+    );
+
+    let skew = "#[schedule(neg_skew[N])]";
+    let checked = checked_program(&scheduled_paths(skew, ""));
+    assert!(!checked.rec_schedules[0].1.at([0]).band_is_permutable());
+    let source = scheduled_paths(skew, "#[tile(2,2)]").replace("N>=1", "N==2");
+    let error = diagnostic(&source);
+    assert!(error.contains("schedule morphism `neg_skew[N]`"), "{error}");
+    assert!(
+        error.contains(
+            "is not tilable: dependence [0, 1] -> [1, 1] has negative step in schedule dimension 1"
+        ),
+        "{error}"
+    );
+}
+
+fn assert_syntax_error(source: &str, expected: &str) {
+    let errors = parse_program(source).unwrap_err();
+    let err = &errors[0];
+    let rendered = render_diagnostic(source, "attrs.poly", err.span, "syntax error", &err.message);
+    assert_eq!(err.message, expected, "{rendered}");
+    assert!(rendered.contains("^ syntax error"), "{rendered}");
+}
+
+#[test]
+fn schedules_and_tiles_only_annotate_recurrences() {
+    let base = "dom D = [0..2]^2 @ Z^2; aff s = Aff::id(D);";
+    for attr in ["#[schedule(s)]", "#[tile(2,2)]"] {
+        for invalid in [
+            "ATTR dom E = D;",
+            "fn f(a: ATTR D => Int) -> Int { 1 }",
+            "fn f() -> ATTR D => Int { for p in D => 1 }",
+            "fn f() -> Int { ATTR aff local = s; 1 }",
+            "fn f() -> Int { ATTR let x = 1; x }",
+            "fn f() -> Int { let ATTR x = 1; x }",
+            "fn f() -> Int { let x: ATTR Int = 1; x }",
+            "fn f() -> Int { let t = ATTR for p in D => 1; t[0,0] }",
+            "fn f() -> Int { ATTR for p in D => 1; 1 }",
+            "fn f() -> D => Int { ATTR for p in D => 1 }",
+            "fn f() -> D => Int { ATTR match p in D { | D => 1 } }",
+            "fn f() -> D => Int { for p in D => ATTR 1 }",
+            "fn f() -> Int { rec dp: ATTR D => Int = match p in D { | D => 1 }; 1 }",
+        ] {
+            assert_syntax_error(
+                &format!("{base}{}", invalid.replace("ATTR", attr)),
+                "#[schedule(...)] and #[tile(...)] attributes are only valid on `rec` recurrence tables",
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_attributes_are_rejected_even_across_rec_and_match() {
+    let schedule = "#[schedule(wave2d[N])]";
+    let tile = "#[tile(2,2)]";
+    let layout = "#[layout(packed)]";
+    for (attr, message) in [
+        (schedule, "duplicate schedule attribute"),
+        (tile, "duplicate tile attribute"),
+        (layout, "duplicate layout attribute"),
+    ] {
+        assert_syntax_error(&scheduled_paths(&format!("{attr} {attr}"), ""), message);
+        assert_syntax_error(&scheduled_paths(attr, attr), message);
+    }
+    let both = format!("{schedule} {tile}");
+    for (leading, rhs) in [(both.as_str(), tile), (tile, both.as_str())] {
+        assert_syntax_error(&scheduled_paths(leading, rhs), "duplicate tile attribute");
+    }
+    assert_syntax_error(
+        &scheduled_paths(&both, schedule),
+        "duplicate schedule attribute",
+    );
+}
+
+#[test]
+fn formatting_morphism_attributes_is_idempotent() {
+    let source = r"dom Grid[N:Int]=[0..N]^2@Z^2;
+aff swizzle[N:Int]:Grid->Grid=[i,j]->[j,i];
+aff wave[N:Int]:Grid->[0..2*N,0..N]@Z^2=[i,j]->[i+j,i];
+#[layout ( custom(swizzle [ N ] ) )]dom Tile[N:Int]=Grid;
+fn f[N:Int](a:#[layout(custom(swizzle[N]))]Tile[N]=>Int)->#[layout(custom(swizzle[N]))]Tile[N]=>Int{
+let b=#[layout(custom(swizzle[N]))]for p in Tile=>a[p];
+#[layout(custom(swizzle[N]))]let v=b.at(swizzle[N]);
+#[schedule (wave [N])]#[tile(4,4)]rec dp:Tile=>Int=match p in Tile{|Tile=>v[p]};
+dp}";
+    let expected = r"dom Grid[N: Int] = [0..N]^2 @ Z^2;
+aff swizzle[N: Int]: Grid -> Grid = [i, j] -> [j, i];
+aff wave[N: Int]: Grid -> [0..2 * N, 0..N] @ Z^2 = [i, j] -> [i + j, i];
+#[layout(custom(swizzle[N]))]
+dom Tile[N: Int] = Grid;
+fn f[N: Int](a: #[layout(custom(swizzle[N]))] Tile[N] => Int) -> #[layout(custom(swizzle[N]))] Tile[N] => Int {
+    let b = #[layout(custom(swizzle[N]))] for p in Tile => a[p];
+    #[layout(custom(swizzle[N]))] let v = b.at(swizzle[N]);
+    #[schedule(wave[N])] #[tile(4, 4)] rec dp: Tile => Int = match p in Tile {
+        | Tile => v[p]
+    };
+    dp
+}
+";
+    let formatted = format_source(source).unwrap();
+    assert_eq!(formatted, expected);
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    checked(&formatted);
+}
+
+#[test]
+fn inline_coordinate_attributes_use_stage_one_parameters() {
+    let source = r"
+dom Grid[K:Int] = [0..K]^2 @ Z^2;
+#[layout(custom([i,j] in Grid[N] -> [j,N-1-i] in Grid[N]))]
+dom Rotated[N:Int] = Grid[N];
+fn build[M:Int | M>=1]() -> Rotated[2*M] => Int {
+    for [i,j] in Rotated[2*M] => i*10+j
+}";
+    let p = checked(source);
+    let Ty::Table { layout, .. } = &p.function("build").unwrap().ret_ty else {
+        panic!("missing table")
+    };
+    assert!(layout.mentions_param("M") && !layout.mentions_param("N"));
+    let Value::Table(table) = run(&p, "build", &[2]) else {
+        panic!("missing table")
+    };
+    assert_eq!(table.get(&[2, 3]), Some(&Value::Int(23)));
+
+    let paths = scheduled_paths(
+        "#[layout(custom([i,j] -> [i,j/4,(i+j)%4]))]",
+        "#[schedule([i,j] -> [i+j,i])]",
+    );
+    let checked = checked_program(&paths);
+    assert!(
+        checked.rec_schedules[0]
+            .1
+            .at([0])
+            .band_member_is_coincident(1)
+    );
+    assert_eq!(run(&checked.elaborated, "paths", &[4]), Value::Int(20));
+    assert_syntax_error(
+        &paths.replace("schedule([i,j]", "schedule([i,i]"),
+        "duplicate coordinate name `i`",
+    );
 }

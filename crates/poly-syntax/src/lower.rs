@@ -457,6 +457,49 @@ fn call(n: &Node) -> Result<(&str, &[Node])> {
         Err(n.error("expected call"))
     }
 }
+
+const REC_ONLY: &str =
+    "#[schedule(...)] and #[tile(...)] attributes are only valid on `rec` recurrence tables";
+
+#[derive(Clone, Copy)]
+enum AttributeSite {
+    BlockItem,
+    AfterLet,
+    RecMatch,
+    TypeOrValue,
+}
+
+#[derive(Default)]
+struct Attributes {
+    layout: Option<LayoutHint>,
+    schedule: Option<ScheduleHint>,
+    param: bool,
+}
+
+fn merge_schedules(
+    first: Option<ScheduleHint>,
+    second: Option<ScheduleHint>,
+    span: Span,
+) -> Result<Option<ScheduleHint>> {
+    use ScheduleHint::{Morph, Tile};
+    match (first, second) {
+        (None, hint) | (hint, None) => Ok(hint),
+        (Some(Morph { aff, tile: None }), Some(Tile(sizes)))
+        | (Some(Tile(sizes)), Some(Morph { aff, tile: None })) => Ok(Some(Morph {
+            aff,
+            tile: Some(sizes),
+        })),
+        (Some(Tile(_)), _) | (_, Some(Tile(_))) => Err(SyntaxError {
+            span,
+            message: "duplicate tile attribute".into(),
+        }),
+        _ => Err(SyntaxError {
+            span,
+            message: "duplicate schedule attribute".into(),
+        }),
+    }
+}
+
 impl Lower {
     fn space_id(&mut self, space: AmbientSpace) -> SpaceId {
         if let Some(i) = self.program.spaces.iter().position(|s| s.space == space) {
@@ -1227,13 +1270,16 @@ impl Lower {
                     matrix: matrix(m, false)?,
                     offset: vector(v)?,
                 },
+                ("custom", [aff]) => LayoutHint::CustomAff(Box::new(self.aff_expr(aff)?)),
                 _ => return Err(hint.error("invalid layout")),
             },
         })
     }
     fn default_dom_layout(&self, dom: &DomExpr) -> LayoutHint {
-        if let DomExpr::Ref { id, .. } = dom {
-            self.program.dom(*id).default_layout.clone()
+        if let DomExpr::Ref { id, param_args } = dom {
+            let def = self.program.dom(*id);
+            def.default_layout
+                .substitute_params(&def.params, param_args)
         } else {
             LayoutHint::Affine
         }
@@ -1246,19 +1292,62 @@ impl Lower {
         Ok((path, self.parser.since(start)))
     }
 
+    // An inline coordinate map uses `->`, which is not a general expression
+    // operator. Keep both endpoints as syntax until the parameters are in scope.
+    fn attribute_expr(&mut self) -> Result<Node> {
+        if !matches!(self.parser.peek(), "layout" | "custom" | "schedule") {
+            return self.parser.expr(0);
+        }
+        let span = self.parser.span();
+        let name = self.parser.take()?;
+        self.parser.expect("(")?;
+        let mut args = Vec::new();
+        while !self.parser.eat(")") {
+            let mut arg = if name == "layout" && self.parser.peek() == "custom" {
+                self.attribute_expr()?
+            } else {
+                self.parser.expr(0)?
+            };
+            if name != "layout" && self.parser.eat("->") {
+                let target = self.parser.expr(0)?;
+                arg = Node {
+                    span: self.parser.since(arg.span.start),
+                    kind: Kind::Binary("->".into(), Box::new(arg), Box::new(target)),
+                };
+            }
+            args.push(arg);
+            if !self.parser.eat(",") {
+                self.parser.expect(")")?;
+                break;
+            }
+        }
+        let base = Node {
+            span,
+            kind: Kind::Atom(name),
+        };
+        Ok(Node {
+            span: self.parser.since(span.start),
+            kind: Kind::Call(Box::new(base), args),
+        })
+    }
+
     fn declaration(&mut self) -> Result<()> {
         let mut explain = false;
-        let mut layout = None;
+        let mut layout_node = None;
         while self.parser.eat("#") {
             self.parser.expect("[")?;
-            let n = self.parser.expr(0)?;
+            let n = self.attribute_expr()?;
             self.parser.expect("]")?;
             if let Ok(("layout", [hint])) = call(&n) {
-                if layout.is_some() {
+                if layout_node.is_some() {
                     return Err(n.error("duplicate layout attribute"));
                 }
-                layout = Some(self.layout_hint(hint)?);
+                // The domain's parameters are in scope in its layout.
+                layout_node = Some(hint.clone());
                 continue;
+            }
+            if matches!(call(&n), Ok(("schedule" | "tile", _))) {
+                return Err(n.error(REC_ONLY));
             }
             if n.atom() != Some("explain") {
                 return Err(n.error("unsupported top-level attribute"));
@@ -1269,7 +1358,7 @@ impl Lower {
             explain = true;
         }
         if self.parser.peek() == "test" {
-            if explain || layout.is_some() {
+            if explain || layout_node.is_some() {
                 return Err(self
                     .parser
                     .error("attributes are not valid on `test` blocks"));
@@ -1289,7 +1378,7 @@ impl Lower {
             });
             return Ok(());
         }
-        if layout.is_some() && self.parser.peek() != "dom" {
+        if layout_node.is_some() && self.parser.peek() != "dom" {
             return Err(self
                 .parser
                 .error("layout attributes on declarations are only valid on `dom`"));
@@ -1302,7 +1391,7 @@ impl Lower {
             self.parser.take()?;
             return self.static_assertion(start);
         }
-        let target = self.named_declaration(layout.unwrap_or(LayoutHint::Affine))?;
+        let target = self.named_declaration(layout_node.as_ref())?;
         if explain {
             self.program.add_explain(target);
         }
@@ -1340,7 +1429,7 @@ impl Lower {
         };
         Ok(space)
     }
-    fn named_declaration(&mut self, default_layout: LayoutHint) -> Result<ExplainTarget> {
+    fn named_declaration(&mut self, layout_node: Option<&Node>) -> Result<ExplainTarget> {
         let start = self.parser.span().start;
         let kind = self.parser.take()?;
         let name = self.parser.name()?;
@@ -1404,6 +1493,10 @@ impl Lower {
                 ExplainTarget::Poly(PolyId(self.program.polys.len() - 1))
             }
             "dom" => {
+                let default_layout = layout_node
+                    .map(|hint| self.layout_hint(hint))
+                    .transpose()?
+                    .unwrap_or_default();
                 let (lattice, expr) = self.dom(&n)?;
                 self.program.doms.push(DomDef {
                     name,
@@ -1419,54 +1512,65 @@ impl Lower {
             _ => return Err(n.error("unknown declaration")),
         })
     }
-    fn attributes(&mut self) -> Result<(Option<LayoutHint>, Option<ScheduleHint>)> {
-        let (layout, schedule, param) = self.block_attributes()?;
-        if param {
-            return Err(self
-                .parser
-                .error("#[param] is only valid on `let` bindings"));
-        }
-        Ok((layout, schedule))
+    fn layout_attribute(&mut self) -> Result<Option<LayoutHint>> {
+        Ok(self.block_attributes(AttributeSite::TypeOrValue)?.layout)
     }
-    fn block_attributes(&mut self) -> Result<(Option<LayoutHint>, Option<ScheduleHint>, bool)> {
-        let mut layout = None;
-        let mut schedule = None;
-        let mut has_hint = false;
+    fn block_attributes(&mut self, site: AttributeSite) -> Result<Attributes> {
+        // Inspect the following binding before resolving any schedule names.
+        let mut nodes = Vec::new();
         while self.parser.eat("#") {
             self.parser.expect("[")?;
-            let n = self.parser.expr(0)?;
+            nodes.push(self.attribute_expr()?);
             self.parser.expect("]")?;
+        }
+        let recurrence = match site {
+            AttributeSite::BlockItem => self.parser.peek() == "rec",
+            AttributeSite::RecMatch => true,
+            AttributeSite::AfterLet | AttributeSite::TypeOrValue => false,
+        };
+        let mut attrs = Attributes::default();
+        for n in &nodes {
             if n.atom() == Some("explain") {
                 return Err(n.error("#[explain] is only valid on top-level declarations"));
             }
             if n.atom() == Some("param") {
-                if has_hint || self.parser.peek() == "#" {
+                if nodes.len() != 1
+                    || !matches!(site, AttributeSite::BlockItem | AttributeSite::AfterLet)
+                {
                     return Err(n.error("#[param] is only valid on `let` bindings"));
                 }
-                return Ok((layout, schedule, true));
+                attrs.param = true;
+                continue;
             }
-            has_hint = true;
-            match call(&n)? {
+            let hint = match call(n)? {
                 ("layout", [hint]) => {
-                    layout = Some(self.layout_hint(hint)?);
+                    if attrs.layout.is_some() {
+                        return Err(n.error("duplicate layout attribute"));
+                    }
+                    attrs.layout = Some(self.layout_hint(hint)?);
+                    continue;
                 }
-                ("tile", args) => {
-                    schedule = Some(ScheduleHint::Tile(
-                        args.iter()
-                            .map(|n| {
-                                usize::try_from(integer(&constant(n)?, n)?)
-                                    .map_err(|_| n.error("invalid tile size"))
-                            })
-                            .collect::<Result<_>>()?,
-                    ));
-                }
+                ("schedule" | "tile", _) if !recurrence => return Err(n.error(REC_ONLY)),
+                ("schedule", [aff]) => ScheduleHint::Morph {
+                    aff: Box::new(self.aff_expr(aff)?),
+                    tile: None,
+                },
+                ("tile", args) => ScheduleHint::Tile(
+                    args.iter()
+                        .map(|n| {
+                            usize::try_from(integer(&constant(n)?, n)?)
+                                .map_err(|_| n.error("invalid tile size"))
+                        })
+                        .collect::<Result<_>>()?,
+                ),
                 _ => return Err(n.error("unknown attribute")),
-            }
+            };
+            attrs.schedule = merge_schedules(attrs.schedule, Some(hint), n.span)?;
         }
-        Ok((layout, schedule, false))
+        Ok(attrs)
     }
     fn ty(&mut self) -> Result<Ty> {
-        let (layout, _) = self.attributes()?;
+        let layout = self.layout_attribute()?;
         match self.parser.peek() {
             "Int" | "i64" => {
                 self.parser.take()?;
@@ -1675,7 +1779,11 @@ impl Lower {
             return Ok(Expr::with_span(ExprKind::Tuple(vec![]), self.parser.span()));
         }
         let leading = self.parser.peek() == "#";
-        let (layout, schedule, param) = self.block_attributes()?;
+        let Attributes {
+            layout,
+            schedule,
+            param,
+        } = self.block_attributes(AttributeSite::BlockItem)?;
         let has_let = self.parser.eat("let");
         if param && !has_let {
             return Err(self.parser.error("#[param] requires a `let` binding"));
@@ -1684,29 +1792,31 @@ impl Lower {
             if leading {
                 return Err(self
                     .parser
-                    .error("layout and tile attributes cannot annotate a local `aff`"));
+                    .error("layout attributes cannot annotate a local `aff`"));
             }
             return self.local_aff(expected);
         }
         if has_let {
             let trailing = self.parser.peek() == "#";
-            let (after_layout, after_schedule, after_param) = self.block_attributes()?;
+            let after = self.block_attributes(AttributeSite::AfterLet)?;
             let pattern = matches!(self.parser.peek(), "(" | "[" | "_");
-            let layout = layout.or(after_layout);
-            if (leading && trailing)
-                || schedule.or(after_schedule).is_some()
-                || (pattern && layout.is_some())
-            {
-                return Err(self.parser.error(if param || after_param {
+            if leading && trailing {
+                return Err(self.parser.error(if param || after.param {
                     "#[param] is only valid on `let` bindings"
                 } else {
-                    "layout and tile attributes cannot annotate this `let` binding"
+                    "duplicate layout attribute"
                 }));
             }
-            if param || after_param {
+            if param || after.param {
                 return self.let_param(expected, start);
             }
+            let layout = layout.or(after.layout);
             if pattern {
+                if layout.is_some() {
+                    return Err(self
+                        .parser
+                        .error("layout attributes cannot annotate this `let` binding"));
+                }
                 return self.pattern_let(expected, start);
             }
             return self.named_let(expected, start, layout);
@@ -1752,7 +1862,7 @@ impl Lower {
             let value = self.runtime(&n, ty.as_ref())?;
             return self.let_tail(&name, ty, value, expected, start);
         }
-        let (rhs_layout, _) = self.attributes()?;
+        let rhs_layout = self.layout_attribute()?;
         let annotated = layout.is_some();
         if annotated && rhs_layout.is_some() {
             return Err(self.parser.error("duplicate layout attribute"));
@@ -1769,14 +1879,19 @@ impl Lower {
                 .parser
                 .error("layout attributes cannot annotate this `let` binding"));
         }
-        if ty.is_none() && matches!(value.kind, ExprKind::Pullback { .. }) {
-            let Some(layout) = hint else {
-                return self.view_tail(&name, value, expected, start);
-            };
+        if matches!(value.kind, ExprKind::Pullback { .. }) {
             // Pullback carries no layout field. A table annotation conveys the
             // requested layout when the checker materializes the view.
-            if let Some(Ty::Table { dom, elem, .. }) = self.expr_ty(&value) {
-                ty = Some(Ty::Table { dom, elem, layout });
+            if let Some(layout) = hint {
+                ty = ty.or_else(|| self.expr_ty(&value));
+                if let Some(Ty::Table {
+                    layout: current, ..
+                }) = &mut ty
+                {
+                    *current = layout;
+                }
+            } else if ty.is_none() {
+                return self.view_tail(&name, value, expected, start);
             }
         }
         self.let_tail(&name, ty, value, expected, start)
@@ -1801,7 +1916,15 @@ impl Lower {
             return Err(self.parser.error("rec requires a table type"));
         };
         self.parser.expect("=")?;
-        let (match_layout, match_schedule) = self.attributes()?;
+        let span = self.parser.span();
+        let attrs = self.block_attributes(AttributeSite::RecMatch)?;
+        let schedule_hint = merge_schedules(schedule, attrs.schedule, span)?;
+        if layout.is_some() && attrs.layout.is_some() {
+            return Err(SyntaxError {
+                span,
+                message: "duplicate layout attribute".into(),
+            });
+        }
         self.parser.expect("match")?;
         let (var, names, domain) = self.parser.pattern()?;
         let mut bindings = FiberBindings::default();
@@ -1818,10 +1941,11 @@ impl Lower {
             var,
             dom: Box::new(match_dom),
             arms,
-            layout: match_layout
+            layout: attrs
+                .layout
                 .or(layout)
                 .unwrap_or_else(|| type_layout.clone()),
-            schedule_hint: match_schedule.or(schedule),
+            schedule_hint,
         };
         let span = self.parser.since(start);
         let value = Expr::with_span(bindings.wrap(kind, span), span);
@@ -1972,7 +2096,7 @@ impl Lower {
         Ok((ir_var, arms))
     }
     fn value(&mut self, expected: Option<&Ty>) -> Result<Expr> {
-        let (layout, _) = self.attributes()?;
+        let layout = self.layout_attribute()?;
         self.value_with_layout(expected, layout)
     }
     fn value_with_layout(

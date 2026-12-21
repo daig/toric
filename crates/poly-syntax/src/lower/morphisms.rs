@@ -1,6 +1,7 @@
 use super::{
     Kind, Lower, Node, Presburger, Result, SyntaxError, expected_layout, param_aff, reference,
 };
+use poly_geom::{AmbientSpace, Lattice};
 use poly_ir::{
     AffCoordMode, AffDef, AffExpr, AffId, DomExpr, ExplainTarget, Expr, ExprKind, IndexExpr,
     LatticeId, LayoutHint, ParamAff, ParamConstraint, Span, Ty, format_fiber_param,
@@ -226,11 +227,17 @@ impl Lower {
 
     fn aff_binders(&mut self, source: &DomExpr) -> Result<Vec<String>> {
         let start = self.parser.span().start;
-        let mut names = self.parser.names()?;
-        let error = |message| SyntaxError {
-            span: self.parser.since(start),
-            message,
-        };
+        let names = self.parser.names()?;
+        self.check_aff_binders(source, names, self.parser.since(start))
+    }
+
+    fn check_aff_binders(
+        &self,
+        source: &DomExpr,
+        mut names: Vec<String>,
+        span: Span,
+    ) -> Result<Vec<String>> {
+        let error = |message| SyntaxError { span, message };
         let dim = self.program.lattice(self.dom_lattice(source)).lattice.dim();
         if names.len() != dim {
             return Err(error(format!(
@@ -323,7 +330,42 @@ impl Lower {
         })
     }
 
+    // An explicit `in D` supplies the lattice and bounds. Bare vectors denote
+    // standard integer coordinates, restricted to the table by the checker.
+    fn inline_endpoint<'a>(&mut self, node: &'a Node) -> Result<(&'a Node, DomExpr)> {
+        if let Kind::Binary(op, coords, domain) = &node.kind
+            && op == "in"
+        {
+            return Ok((coords, self.dom(domain)?.1));
+        }
+        let dim = node.list()?.len();
+        let lattice = Lattice::standard(AmbientSpace::euclidean(dim));
+        Ok((node, DomExpr::Universe(self.intern_lattice(lattice, None))))
+    }
+
+    fn inline_aff(&mut self, input: &Node, output: &Node) -> Result<AffExpr> {
+        let (binders, source) = self.inline_endpoint(input)?;
+        let (outputs, target) = self.inline_endpoint(output)?;
+        let names = binders
+            .list()?
+            .iter()
+            .map(|n| {
+                n.atom()
+                    .filter(|s| s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+                    .map(str::to_owned)
+                    .ok_or_else(|| n.error("expected coordinate name"))
+            })
+            .collect::<Result<_>>()?;
+        let names = self.check_aff_binders(&source, names, binders.span)?;
+        self.aff_coordinates(&source, &target, &names, AffCoordMode::Component, outputs)
+    }
+
     pub(super) fn aff_expr(&mut self, n: &Node) -> Result<AffExpr> {
+        if let Kind::Binary(op, input, output) = &n.kind
+            && op == "->"
+        {
+            return self.inline_aff(input, output);
+        }
         if let Some((op, first, args)) = combinator(n) {
             return Ok(match (op, args) {
                 ("Aff::id", []) => AffExpr::Identity(Box::new(self.dom(first)?.1)),
