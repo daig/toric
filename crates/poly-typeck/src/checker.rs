@@ -808,6 +808,12 @@ impl Checker<'_, '_> {
                         }
                     }),
             ),
+            GeoPredicate::AffInjective { span, .. }
+            | GeoPredicate::AffSurjective { span, .. }
+            | GeoPredicate::AffBijective { span, .. } => (
+                *span,
+                Err(invalid("morphism predicate not yet implemented")),
+            ),
         };
         result.map_err(|mut e| {
             e.span = span;
@@ -1212,6 +1218,9 @@ impl Checker<'_, '_> {
             | E::BandlimitedEval { .. }
             | E::BandlimitedSamples { .. }
             | E::BandlimitedMulResample { .. } => self.infer_sampling(e),
+            E::AffApply { .. } | E::AffIndex { .. } => {
+                Err(invalid("morphism expression not yet implemented"))
+            }
         }
     }
     fn infer_literal(&mut self, e: &mut Expr) -> Result<Ty> {

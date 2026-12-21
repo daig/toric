@@ -597,7 +597,7 @@ impl Evaluator<'_> {
                     dim: ambient_coords.len(),
                 }
             }
-            BandlimitedMulResample { .. } => return None,
+            BandlimitedMulResample { .. } | AffApply { .. } | AffIndex { .. } => return None,
         })
     }
 }

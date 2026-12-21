@@ -676,6 +676,9 @@ impl<'a> Resolver<'a> {
             DomExpr::Union(a, b) => sub(a)?.union(&sub(b)?)?,
             DomExpr::Subtract(a, b) => sub(a)?.subtract(&sub(b)?)?,
             DomExpr::Translate { dom, shift } => sub(dom)?.translate(shift)?,
+            DomExpr::Image { .. } | DomExpr::Preimage { .. } => {
+                return Err(invalid("morphism domain not yet implemented"));
+            }
         })
     }
 }
@@ -750,6 +753,11 @@ impl Resolver<'_> {
                     .collect::<Result<_>>()?,
                 span: *span,
             },
+            P::AffInjective { .. } | P::AffSurjective { .. } | P::AffBijective { .. } => {
+                return Err(invalid(
+                    "morphism predicate instantiation not yet implemented",
+                ));
+            }
         })
     }
 
@@ -910,6 +918,7 @@ impl Resolver<'_> {
                 doms.push(target);
                 doms.extend(pieces);
             }
+            G::AffInjective { .. } | G::AffSurjective { .. } | G::AffBijective { .. } => {}
         }
         let env = self.env();
         let mut context = self.context.clone();
@@ -938,7 +947,10 @@ impl Resolver<'_> {
                     doms.extend([a.as_ref(), b.as_ref()]);
                 }
                 D::ShiftCoset { var, .. } => return Err(unbound_shift(var)),
-                D::Sublattice { dom, .. } | D::Translate { dom, .. } => doms.push(dom),
+                D::Sublattice { dom, .. }
+                | D::Translate { dom, .. }
+                | D::Image { dom, .. }
+                | D::Preimage { dom, .. } => doms.push(dom),
                 D::Presburger { .. } | D::Universe(_) | D::Empty(_) => {}
             }
         }

@@ -3,7 +3,9 @@
 #![allow(clippy::result_large_err)]
 //! Static verification of the geometric and runtime stages of poly IR.
 
-use poly_geom::{CoverageError, OverlapWitness, TilingFailure};
+use poly_geom::{
+    BijectivityFailure, CoverageError, MorphismFailure, OverlapWitness, TilingFailure,
+};
 use poly_ir::{Program, Span, Ty};
 use std::fmt;
 
@@ -81,6 +83,12 @@ pub enum TypeErrorKind {
     NonInjectiveLayout {
         message: String,
     },
+    MorphismInvalid {
+        failure: MorphismFailure,
+    },
+    MorphismNotBijective {
+        failure: BijectivityFailure,
+    },
     PredicateFailed {
         message: String,
     },
@@ -134,6 +142,10 @@ impl fmt::Display for TypeError {
             }
             TypeErrorKind::NonInjectiveLayout { message }
             | TypeErrorKind::PredicateFailed { message } => f.write_str(message),
+            TypeErrorKind::MorphismInvalid { failure } => write!(f, "invalid morphism: {failure}"),
+            TypeErrorKind::MorphismNotBijective { failure } => {
+                write!(f, "morphism is not bijective: {failure}")
+            }
         }
     }
 }
@@ -189,6 +201,12 @@ impl From<poly_geom::GeomError> for TypeError {
         match error {
             poly_geom::GeomError::Limit(e) => e.into(),
             poly_geom::GeomError::Isl(e) => e.into(),
+            poly_geom::GeomError::Morphism(failure) => {
+                TypeErrorKind::MorphismInvalid { failure: *failure }.into()
+            }
+            poly_geom::GeomError::NotBijective(failure) => {
+                TypeErrorKind::MorphismNotBijective { failure: *failure }.into()
+            }
             _ => TypeErrorKind::GeoError(error.to_string()).into(),
         }
     }

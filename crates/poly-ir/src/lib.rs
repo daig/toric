@@ -15,8 +15,8 @@ mod format;
 
 use std::fmt;
 
+pub use poly_geom::{AffCoordMode, ConstraintRel, ParamHalfSpace, PresburgerExpr, PresburgerPred};
 use poly_geom::{AmbientSpace, Complex, Lattice, Rat, RatMat, RatVec};
-pub use poly_geom::{ConstraintRel, ParamHalfSpace, PresburgerExpr, PresburgerPred};
 
 /// Byte offset span in source code (optional for programmatically built IR).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -59,6 +59,10 @@ pub struct PolyId(pub usize);
 /// Identifier of a named discrete domain definition in a `Program`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DomId(pub usize);
+
+/// Identifier of a named Stage-1 affine morphism definition in a `Program`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AffId(pub usize);
 
 /// Symbolic Stage-1 integer parameter declaration.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -293,6 +297,70 @@ pub enum DomExpr {
         dom: Box<Self>,
         shift: RatVec,
     },
+    /// Image of a subdomain `dom` under a Stage-1 morphism `aff` (`aff.image(dom)`).
+    Image {
+        aff: Box<AffExpr>,
+        dom: Box<Self>,
+    },
+    /// Preimage of a target subset `dom` under a Stage-1 morphism `aff` (`aff.preimage(dom)`).
+    Preimage {
+        aff: Box<AffExpr>,
+        dom: Box<Self>,
+    },
+}
+
+/// Stage-1 piecewise quasi-affine morphism expression `source -> target`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AffExpr {
+    /// Reference to a declared `AffDef` with Stage-1 affine parameter arguments.
+    Ref {
+        id: AffId,
+        param_args: Vec<ParamAff>,
+    },
+    /// Identity morphism `Aff::id(dom)` (`dom -> dom`).
+    Identity(Box<DomExpr>),
+    /// Quasi-affine literal `[i, j] -> [...]` (`Component`) or `ambient [x, y] -> [...]` (`Ambient`).
+    QuasiAffine {
+        source: Box<DomExpr>,
+        target: Box<DomExpr>,
+        param_names: Vec<String>,
+        outputs: Vec<PresburgerExpr>,
+        mode: AffCoordMode,
+    },
+    /// Piecewise morphism `match [i, j] in source { | arm_dom => arm_aff, ... }`.
+    Piecewise {
+        source: Box<DomExpr>,
+        target: Box<DomExpr>,
+        arms: Vec<(DomExpr, Self)>,
+    },
+    /// Sequential composition `first.then(second)` (`x -> second(first(x))`).
+    Then(Box<Self>, Box<Self>),
+    /// Inverse `aff.inv()` (`target -> source`, requires bijectivity onto `target`).
+    Inverse(Box<Self>),
+    /// Source restriction `aff.restrict(subdomain)` (`subdomain -> target`).
+    Restrict {
+        aff: Box<Self>,
+        subdomain: Box<DomExpr>,
+    },
+    /// Narrow declared codomain to exact image `aff.onto_image()`.
+    OntoImage(Box<Self>),
+    /// Replace declared codomain `aff.with_target(target)` (requires `image(aff) ⊆ target`).
+    WithTarget {
+        aff: Box<Self>,
+        target: Box<DomExpr>,
+    },
+}
+
+/// Named Stage-1 piecewise quasi-affine morphism definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffDef {
+    pub name: String,
+    pub params: Vec<ParamDecl>,
+    pub param_constraints: Vec<ParamConstraint>,
+    pub source: DomExpr,
+    pub target: DomExpr,
+    pub expr: AffExpr,
+    pub span: Span,
 }
 
 /// Named discrete lattice domain definition.
@@ -336,6 +404,18 @@ pub enum GeoPredicate {
         pieces: Vec<DomExpr>,
         span: Span,
     },
+    AffInjective {
+        aff: AffExpr,
+        span: Span,
+    },
+    AffSurjective {
+        aff: AffExpr,
+        span: Span,
+    },
+    AffBijective {
+        aff: AffExpr,
+        span: Span,
+    },
 }
 
 impl GeoPredicate {
@@ -345,7 +425,10 @@ impl GeoPredicate {
             | Self::Tiles { span, .. }
             | Self::DomSubset { span, .. }
             | Self::DomDisjoint { span, .. }
-            | Self::DomPartition { span, .. } => *span,
+            | Self::DomPartition { span, .. }
+            | Self::AffInjective { span, .. }
+            | Self::AffSurjective { span, .. }
+            | Self::AffBijective { span, .. } => *span,
         }
     }
 }
@@ -789,6 +872,17 @@ pub enum ExprKind {
         table: Box<Expr>,
         index: IndexExpr,
     },
+    /// Apply a Stage-1 morphism `aff` to an affine source index expression (`-> Index<target>`).
+    AffApply {
+        aff: Box<AffExpr>,
+        arg: IndexExpr,
+    },
+    /// Statically verified morphism table lookup `table[aff(index)]`.
+    AffIndex {
+        table: Box<Expr>,
+        aff: Box<AffExpr>,
+        index: IndexExpr,
+    },
     /// General reduction `sum var in dom => body` over `Int`, `Float`, or `Complex`.
     Sum {
         var: String,
@@ -1207,6 +1301,9 @@ impl DomExpr {
             Self::Intersect(a, b) | Self::Union(a, b) | Self::Subtract(a, b) => {
                 a.mentions_param(param) || b.mentions_param(param)
             }
+            Self::Image { aff, dom } | Self::Preimage { aff, dom } => {
+                aff.mentions_param(param) || dom.mentions_param(param)
+            }
             Self::Empty(_) | Self::Universe(_) => false,
         }
     }
@@ -1300,7 +1397,139 @@ impl DomExpr {
             Self::Intersect(a, b) => Self::Intersect(sub(a), sub(b)),
             Self::Union(a, b) => Self::Union(sub(a), sub(b)),
             Self::Subtract(a, b) => Self::Subtract(sub(a), sub(b)),
+            Self::Image { aff, dom } => Self::Image {
+                aff: Box::new(aff.substitute_params(params, args)),
+                dom: sub(dom),
+            },
+            Self::Preimage { aff, dom } => Self::Preimage {
+                aff: Box::new(aff.substitute_params(params, args)),
+                dom: sub(dom),
+            },
             Self::Empty(_) | Self::Universe(_) => self.clone(),
+        }
+    }
+}
+
+fn subst_param_name_list(
+    param_names: &[String],
+    params: &[ParamDecl],
+    args: &[ParamAff],
+) -> Vec<String> {
+    let mut names = Vec::<String>::new();
+    for name in param_names {
+        if let Some(idx) = params.iter().position(|p| p.name == *name)
+            && let Some(arg) = args.get(idx)
+        {
+            for (n, _) in &arg.terms {
+                if !names.contains(n) {
+                    names.push(n.clone());
+                }
+            }
+        } else if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+impl AffExpr {
+    /// Whether this morphism references the symbolic parameter `param`.
+    pub fn mentions_param(&self, param: &str) -> bool {
+        match self {
+            Self::Ref { param_args, .. } => param_args.iter().any(|a| a.mentions_param(param)),
+            Self::Identity(dom) => dom.mentions_param(param),
+            Self::QuasiAffine {
+                source,
+                target,
+                outputs,
+                ..
+            } => {
+                source.mentions_param(param)
+                    || target.mentions_param(param)
+                    || outputs.iter().any(|o| expr_mentions_param(o, param))
+            }
+            Self::Piecewise {
+                source,
+                target,
+                arms,
+            } => {
+                source.mentions_param(param)
+                    || target.mentions_param(param)
+                    || arms
+                        .iter()
+                        .any(|(d, a)| d.mentions_param(param) || a.mentions_param(param))
+            }
+            Self::Then(a, b) => a.mentions_param(param) || b.mentions_param(param),
+            Self::Inverse(a) | Self::OntoImage(a) => a.mentions_param(param),
+            Self::Restrict { aff, subdomain } => {
+                aff.mentions_param(param) || subdomain.mentions_param(param)
+            }
+            Self::WithTarget { aff, target } => {
+                aff.mentions_param(param) || target.mentions_param(param)
+            }
+        }
+    }
+
+    /// Substitute formal Stage-1 parameters `params` with `args`.
+    pub fn substitute_params(&self, params: &[ParamDecl], args: &[ParamAff]) -> Self {
+        if params.is_empty() {
+            return self.clone();
+        }
+        let sub = |a: &Self| Box::new(a.substitute_params(params, args));
+        let sub_dom = |d: &DomExpr| Box::new(d.substitute_params(params, args));
+        match self {
+            Self::Ref { id, param_args } => Self::Ref {
+                id: *id,
+                param_args: param_args
+                    .iter()
+                    .map(|a| a.substitute_params(params, args))
+                    .collect(),
+            },
+            Self::Identity(dom) => Self::Identity(sub_dom(dom)),
+            Self::QuasiAffine {
+                source,
+                target,
+                param_names,
+                outputs,
+                mode,
+            } => Self::QuasiAffine {
+                source: sub_dom(source),
+                target: sub_dom(target),
+                param_names: subst_param_name_list(param_names, params, args),
+                outputs: outputs
+                    .iter()
+                    .map(|o| subst_presburger_expr(o, params, args))
+                    .collect(),
+                mode: *mode,
+            },
+            Self::Piecewise {
+                source,
+                target,
+                arms,
+            } => Self::Piecewise {
+                source: sub_dom(source),
+                target: sub_dom(target),
+                arms: arms
+                    .iter()
+                    .map(|(d, a)| {
+                        (
+                            d.substitute_params(params, args),
+                            a.substitute_params(params, args),
+                        )
+                    })
+                    .collect(),
+            },
+            Self::Then(a, b) => Self::Then(sub(a), sub(b)),
+            Self::Inverse(a) => Self::Inverse(sub(a)),
+            Self::OntoImage(a) => Self::OntoImage(sub(a)),
+            Self::Restrict { aff, subdomain } => Self::Restrict {
+                aff: sub(aff),
+                subdomain: sub_dom(subdomain),
+            },
+            Self::WithTarget { aff, target } => Self::WithTarget {
+                aff: sub(aff),
+                target: sub_dom(target),
+            },
         }
     }
 }
@@ -1545,7 +1774,48 @@ impl Substitution<'_> {
                 }
             }
             D::Sublattice { dom, .. } | D::Translate { dom, .. } => self.dom(dom),
+            D::Image { aff, dom } | D::Preimage { aff, dom } => {
+                self.aff(aff);
+                self.dom(dom);
+            }
             D::Presburger { .. } | D::Ref { .. } | D::Empty(_) | D::Universe(_) => {}
+        }
+    }
+
+    fn aff(&self, a: &mut AffExpr) {
+        use AffExpr as A;
+        match a {
+            A::Identity(d) => self.dom(d),
+            A::QuasiAffine { source, target, .. } => {
+                self.dom(source);
+                self.dom(target);
+            }
+            A::Piecewise {
+                source,
+                target,
+                arms,
+            } => {
+                self.dom(source);
+                self.dom(target);
+                for (d, arm) in arms {
+                    self.dom(d);
+                    self.aff(arm);
+                }
+            }
+            A::Then(x, y) => {
+                self.aff(x);
+                self.aff(y);
+            }
+            A::Inverse(x) | A::OntoImage(x) => self.aff(x),
+            A::Restrict { aff, subdomain } => {
+                self.aff(aff);
+                self.dom(subdomain);
+            }
+            A::WithTarget { aff, target } => {
+                self.aff(aff);
+                self.dom(target);
+            }
+            A::Ref { .. } => {}
         }
     }
 
@@ -1602,6 +1872,15 @@ impl Substitution<'_> {
         match &mut e.kind {
             E::Index { table, index } => {
                 self.expr(table);
+                self.index(index);
+            }
+            E::AffApply { aff, arg } => {
+                self.aff(aff);
+                self.index(arg);
+            }
+            E::AffIndex { table, aff, index } => {
+                self.expr(table);
+                self.aff(aff);
                 self.index(index);
             }
             E::CosetProject { index, .. } => self.index(index),
@@ -1776,6 +2055,7 @@ pub enum ExplainTarget {
     Coset(CosetId),
     Poly(PolyId),
     Dom(DomId),
+    Aff(AffId),
     Func(String),
 }
 
@@ -1788,6 +2068,7 @@ pub struct Program {
     pub cosets: Vec<CosetDef>,
     pub polys: Vec<PolyDef>,
     pub doms: Vec<DomDef>,
+    pub affs: Vec<AffDef>,
     pub static_asserts: Vec<GeoPredicate>,
     pub param_static_asserts: Vec<ParamStaticAssert>,
     pub functions: Vec<FuncDef>,
@@ -1962,6 +2243,87 @@ impl Program {
 
     pub fn dom(&self, id: DomId) -> &DomDef {
         &self.doms[id.0]
+    }
+
+    pub fn add_aff(
+        &mut self,
+        name: impl Into<String>,
+        params: Vec<ParamDecl>,
+        source: DomExpr,
+        target: DomExpr,
+        expr: AffExpr,
+    ) -> AffId {
+        self.add_aff_constrained(name, params, Vec::new(), source, target, expr)
+    }
+
+    pub fn add_aff_constrained(
+        &mut self,
+        name: impl Into<String>,
+        params: Vec<ParamDecl>,
+        param_constraints: Vec<ParamConstraint>,
+        source: DomExpr,
+        target: DomExpr,
+        expr: AffExpr,
+    ) -> AffId {
+        let id = AffId(self.affs.len());
+        self.affs.push(AffDef {
+            name: name.into(),
+            params,
+            param_constraints,
+            source,
+            target,
+            expr,
+            span: Span::default(),
+        });
+        id
+    }
+
+    pub fn aff(&self, id: AffId) -> &AffDef {
+        &self.affs[id.0]
+    }
+
+    /// Return the symbolic `(source, target)` domain expressions of `aff`.
+    pub fn aff_endpoints(&self, aff: &AffExpr) -> (DomExpr, DomExpr) {
+        match aff {
+            AffExpr::Ref { id, param_args } => {
+                let def = self.aff(*id);
+                (
+                    def.source.substitute_params(&def.params, param_args),
+                    def.target.substitute_params(&def.params, param_args),
+                )
+            }
+            AffExpr::Identity(dom) => ((**dom).clone(), (**dom).clone()),
+            AffExpr::QuasiAffine { source, target, .. }
+            | AffExpr::Piecewise { source, target, .. } => ((**source).clone(), (**target).clone()),
+            AffExpr::Then(first, second) => {
+                (self.aff_endpoints(first).0, self.aff_endpoints(second).1)
+            }
+            AffExpr::Inverse(inner) => {
+                let (source, target) = self.aff_endpoints(inner);
+                (target, source)
+            }
+            AffExpr::Restrict { aff, subdomain } => {
+                ((**subdomain).clone(), self.aff_endpoints(aff).1)
+            }
+            AffExpr::OntoImage(inner) => {
+                let (source, _) = self.aff_endpoints(inner);
+                let image = DomExpr::Image {
+                    aff: inner.clone(),
+                    dom: Box::new(source.clone()),
+                };
+                (source, image)
+            }
+            AffExpr::WithTarget { aff, target } => (self.aff_endpoints(aff).0, (**target).clone()),
+        }
+    }
+
+    /// Return the `(source_lattice, target_lattice)` arena IDs of `aff`.
+    pub fn aff_lattices(&self, aff: &AffExpr) -> (LatticeId, LatticeId) {
+        let (source, target) = self.aff_endpoints(aff);
+        (
+            analytic::domain_lattice(self, &source),
+            analytic::domain_lattice(self, &target),
+        )
     }
 
     pub fn function(&self, name: &str) -> Option<&FuncDef> {

@@ -923,6 +923,9 @@ impl<'a> Evaluator<'a> {
             | BandlimitedEval { .. }
             | BandlimitedSamples(_)
             | BandlimitedMulResample { .. } => self.eval_bandlimited_op(&expr.kind, params, env)?,
+            AffApply { .. } | AffIndex { .. } => {
+                return Err(invalid("morphism evaluation not yet implemented"));
+            }
         })
     }
 

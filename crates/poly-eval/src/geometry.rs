@@ -203,6 +203,9 @@ impl Evaluator<'_> {
                 let (l, d) = resolve(dom)?;
                 (l, d.translate(shift)?)
             }
+            Image { .. } | Preimage { .. } => {
+                return Err(crate::invalid("morphism domain not yet implemented"));
+            }
         })
     }
     pub(super) fn fourier(

@@ -345,22 +345,7 @@ impl Compiler<'_> {
         )?)
     }
     fn lattice_id(&self, expr: &DomExpr) -> LatticeId {
-        match expr {
-            DomExpr::Ref { id, .. } => self.program.dom(*id).lattice,
-            DomExpr::Presburger { lattice, .. }
-            | DomExpr::Sublattice {
-                sublattice: lattice,
-                ..
-            }
-            | DomExpr::PolyAtLattice { lattice, .. }
-            | DomExpr::Empty(lattice)
-            | DomExpr::Universe(lattice) => *lattice,
-            DomExpr::Intersect(a, _)
-            | DomExpr::Union(a, _)
-            | DomExpr::Subtract(a, _)
-            | DomExpr::ShiftCoset { dom: a, .. }
-            | DomExpr::Translate { dom: a, .. } => self.lattice_id(a),
-        }
+        poly_ir::analytic::domain_lattice(self.program, expr)
     }
     fn source_id(&self, ty: &Ty) -> CodegenResult<LatticeId> {
         match ty {
@@ -1548,6 +1533,9 @@ impl Compiler<'_> {
                     ),
                     ty,
                 )
+            }
+            AffApply { .. } | AffIndex { .. } => {
+                return Err(unsupported("morphism codegen not yet implemented"));
             }
         })
     }

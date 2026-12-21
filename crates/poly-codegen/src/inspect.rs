@@ -153,6 +153,17 @@ fn report(
                     pieces(&mut out, "  card", &ehrhart_card(&dom)?, &scope.names)?;
                 }
             }
+            Target::Aff(id) => {
+                let d = p.aff(*id);
+                writeln!(
+                    out,
+                    "aff {}: {} -> {}",
+                    d.name,
+                    p.format_dom(&d.source),
+                    p.format_dom(&d.target)
+                )
+                .unwrap();
+            }
             Target::Func(n) => out.push_str(functions.get(n.as_str()).ok_or_else(|| unknown(n))?),
         }
     }
@@ -509,6 +520,7 @@ impl<'a> Walker<'a> {
             | E::Assert(poly_ir::AssertKind::Bool(a))
             | E::CosetToVecR(a)
             | E::Index { table: a, .. }
+            | E::AffIndex { table: a, .. }
             | E::CosetFor { body: a, .. }
             | E::CosetRuntimeSum { body: a, .. }
             | E::Sum { body: a, .. }

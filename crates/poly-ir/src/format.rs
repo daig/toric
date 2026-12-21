@@ -285,6 +285,76 @@ impl Program {
             D::Presburger { lattice, .. } => {
                 format!("{{ ... in {} }}", self.format_lattice(*lattice))
             }
+            D::Image { aff, dom } => {
+                format!(
+                    "{}.image({})",
+                    self.format_aff_atom(aff),
+                    self.format_dom(dom)
+                )
+            }
+            D::Preimage { aff, dom } => format!(
+                "{}.preimage({})",
+                self.format_aff_atom(aff),
+                self.format_dom(dom)
+            ),
+        }
+    }
+    fn format_aff_atom(&self, a: &crate::AffExpr) -> String {
+        self.format_aff(a)
+    }
+    pub fn format_aff(&self, a: &crate::AffExpr) -> String {
+        use crate::AffExpr as A;
+        match a {
+            A::Ref { id, param_args } => self.reference(
+                self.affs
+                    .get(id.0)
+                    .map_or_else(|| format!("aff#{}", id.0), |d| d.name.clone()),
+                param_args,
+            ),
+            A::Identity(dom) => format!("Aff::id({})", self.format_dom(dom)),
+            A::QuasiAffine {
+                source,
+                target,
+                mode,
+                ..
+            } => {
+                let tag = if *mode == crate::AffCoordMode::Ambient {
+                    "ambient "
+                } else {
+                    ""
+                };
+                format!(
+                    "({tag}{} -> {})",
+                    self.format_dom(source),
+                    self.format_dom(target)
+                )
+            }
+            A::Piecewise { source, target, .. } => {
+                format!(
+                    "(match {} -> {})",
+                    self.format_dom(source),
+                    self.format_dom(target)
+                )
+            }
+            A::Then(first, second) => {
+                format!(
+                    "{}.then({})",
+                    self.format_aff_atom(first),
+                    self.format_aff(second)
+                )
+            }
+            A::Inverse(inner) => format!("{}.inv()", self.format_aff_atom(inner)),
+            A::Restrict { aff, subdomain } => format!(
+                "{}.restrict({})",
+                self.format_aff_atom(aff),
+                self.format_dom(subdomain)
+            ),
+            A::OntoImage(inner) => format!("{}.onto_image()", self.format_aff_atom(inner)),
+            A::WithTarget { aff, target } => format!(
+                "{}.with_target({})",
+                self.format_aff_atom(aff),
+                self.format_dom(target)
+            ),
         }
     }
     pub fn format_ty(&self, t: &Ty) -> String {

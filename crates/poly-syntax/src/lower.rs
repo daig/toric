@@ -1852,22 +1852,7 @@ impl Lower {
         Ok(body)
     }
     fn dom_lattice(&self, d: &DomExpr) -> LatticeId {
-        match d {
-            DomExpr::Ref { id, .. } => self.program.dom(*id).lattice,
-            DomExpr::Presburger { lattice, .. }
-            | DomExpr::Sublattice {
-                sublattice: lattice,
-                ..
-            }
-            | DomExpr::PolyAtLattice { lattice, .. }
-            | DomExpr::Empty(lattice)
-            | DomExpr::Universe(lattice) => *lattice,
-            DomExpr::Intersect(a, _)
-            | DomExpr::Union(a, _)
-            | DomExpr::Subtract(a, _)
-            | DomExpr::ShiftCoset { dom: a, .. }
-            | DomExpr::Translate { dom: a, .. } => self.dom_lattice(a),
-        }
+        poly_ir::analytic::domain_lattice(&self.program, d)
     }
     fn vector_ty(&self, space: SpaceId) -> Ty {
         Ty::VecR {
@@ -1995,6 +1980,8 @@ impl Lower {
             | ExprKind::TableMatch { .. }
             | ExprKind::TableFor { .. }
             | ExprKind::Index { .. }
+            | ExprKind::AffApply { .. }
+            | ExprKind::AffIndex { .. }
             | ExprKind::IndexToVecR(_)
             | ExprKind::CosetIndex { .. }
             | ExprKind::CosetLit { .. }
@@ -2083,12 +2070,13 @@ impl Lower {
                 elem: Box::new(self.body_ty(var, Ty::Index(dom.clone()), body)?),
                 layout: layout.clone(),
             }),
-            ExprKind::CosetIndex { table, .. } | ExprKind::Index { table, .. } => {
-                match self.expr_ty(table)? {
-                    Ty::CosetTable { elem, .. } | Ty::Table { elem, .. } => Some(*elem),
-                    _ => None,
-                }
-            }
+            ExprKind::AffApply { aff, .. } => Some(Ty::Index(self.program.aff_endpoints(aff).1)),
+            ExprKind::CosetIndex { table, .. }
+            | ExprKind::Index { table, .. }
+            | ExprKind::AffIndex { table, .. } => match self.expr_ty(table)? {
+                Ty::CosetTable { elem, .. } | Ty::Table { elem, .. } => Some(*elem),
+                _ => None,
+            },
             _ => None,
         }
     }

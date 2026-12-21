@@ -65,7 +65,36 @@ fn dom_uses(dom: &DomExpr, target: &str) -> bool {
         D::Intersect(a, b) | D::Union(a, b) | D::Subtract(a, b) => {
             dom_uses(a, target) || dom_uses(b, target)
         }
+        D::Image { aff, dom } | D::Preimage { aff, dom } => {
+            aff_uses(aff, target) || dom_uses(dom, target)
+        }
         D::Ref { .. } | D::Presburger { .. } | D::Universe(_) | D::Empty(_) => false,
+    }
+}
+
+fn aff_uses(aff: &crate::AffExpr, target: &str) -> bool {
+    use crate::AffExpr as A;
+    match aff {
+        A::Identity(d) => dom_uses(d, target),
+        A::QuasiAffine {
+            source, target: t, ..
+        } => dom_uses(source, target) || dom_uses(t, target),
+        A::Piecewise {
+            source,
+            target: t,
+            arms,
+        } => {
+            dom_uses(source, target)
+                || dom_uses(t, target)
+                || arms
+                    .iter()
+                    .any(|(d, a)| dom_uses(d, target) || aff_uses(a, target))
+        }
+        A::Then(a, b) => aff_uses(a, target) || aff_uses(b, target),
+        A::Inverse(a) | A::OntoImage(a) => aff_uses(a, target),
+        A::Restrict { aff, subdomain } => aff_uses(aff, target) || dom_uses(subdomain, target),
+        A::WithTarget { aff, target: t } => aff_uses(aff, target) || dom_uses(t, target),
+        A::Ref { .. } => false,
     }
 }
 
@@ -133,6 +162,12 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         }
         E::Index { table, index } => {
             free(table) || index.var_terms.iter().any(|(v, _)| v == target)
+        }
+        E::AffApply { aff, arg } => {
+            aff_uses(aff, target) || arg.var_terms.iter().any(|(v, _)| v == target)
+        }
+        E::AffIndex { table, aff, index } => {
+            free(table) || aff_uses(aff, target) || index.var_terms.iter().any(|(v, _)| v == target)
         }
         E::LetParam { .. }
         | E::Let { .. }
@@ -223,6 +258,8 @@ pub fn domain_lattice(program: &Program, dom: &DomExpr) -> LatticeId {
         | DomExpr::Subtract(d, _)
         | DomExpr::ShiftCoset { dom: d, .. }
         | DomExpr::Translate { dom: d, .. } => domain_lattice(program, d),
+        DomExpr::Image { aff, .. } => program.aff_lattices(aff).1,
+        DomExpr::Preimage { aff, .. } => program.aff_lattices(aff).0,
     }
 }
 
@@ -511,7 +548,8 @@ impl Normalizer<'_> {
                 };
                 xs[*i].clone()
             }
-            E::Index { table, .. } => {
+            E::AffApply { aff, .. } => Ty::Index(self.program.aff_endpoints(aff).1),
+            E::Index { table, .. } | E::AffIndex { table, .. } => {
                 let Ty::Table { elem, .. } = ty(table)? else {
                     return Err("expected table".into());
                 };
