@@ -2687,3 +2687,208 @@ fn coercion_rejects_narrowing_and_wrong_domains() {
     );
     assert!(check(&p).is_err());
 }
+
+fn test_block(body: Expr) -> TestDef {
+    TestDef {
+        name: "example".into(),
+        body,
+        span: Span::new(1, 20),
+    }
+}
+
+fn near(lhs: Expr, rhs: Expr, tol: Expr) -> Expr {
+    Expr::new(ExprKind::Assert(AssertKind::Near {
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        tol: Box::new(tol),
+    }))
+}
+
+fn equality(lhs: Expr, rhs: Expr) -> Expr {
+    Expr::new(ExprKind::Assert(AssertKind::Eq(
+        Box::new(lhs),
+        Box::new(rhs),
+    )))
+}
+
+#[test]
+fn assertion_promotions_and_tuple_equality() {
+    let boolean = Expr::new(ExprKind::BoolLit(true));
+    let tuple = Expr::new(ExprKind::Tuple(vec![boolean.clone(), Expr::int(1)]));
+    let real = Expr::unary(UnaryOp::IntToFloat, Expr::int(1));
+    let complex = Expr::unary(UnaryOp::FloatToComplex, real.clone());
+    for (body, expected) in [
+        (
+            equality(Expr::int(1), complex.clone()),
+            equality(complex.clone(), complex.clone()),
+        ),
+        (
+            near(Expr::int(1), Expr::float(1.), Expr::int(1)),
+            near(real.clone(), Expr::float(1.), real.clone()),
+        ),
+        (
+            near(Expr::int(1), Expr::int(1), Expr::int(1)),
+            near(real.clone(), real.clone(), real.clone()),
+        ),
+        (
+            near(complex.clone(), Expr::int(1), real.clone()),
+            near(complex.clone(), complex, real),
+        ),
+    ] {
+        let mut p = Program::new();
+        p.tests.push(test_block(body));
+        assert_eq!(check(&p).unwrap().elaborated.tests[0].body, expected);
+    }
+    let mut p = Program::new();
+    p.tests.push(test_block(equality(tuple.clone(), tuple)));
+    check(&p).unwrap();
+    p.tests[0].body = Expr::new(ExprKind::Assert(AssertKind::Bool(Box::new(boolean))));
+    check(&p).unwrap();
+}
+
+#[test]
+fn invalid_assertions_and_test_results() {
+    let boolean = Expr::new(ExprKind::BoolLit(false));
+    for body in [
+        Expr::new(ExprKind::Assert(AssertKind::Bool(Box::new(Expr::int(1))))),
+        equality(boolean.clone(), Expr::int(1)),
+        near(Expr::int(1), Expr::int(1), boolean.clone()),
+        Expr::int(1),
+    ] {
+        let mut p = Program::new();
+        p.tests.push(test_block(body));
+        let errors = check(&p).unwrap_err();
+        assert!(matches!(errors[0].kind, TypeErrorKind::TypeMismatch { .. }));
+        assert_eq!(errors[0].span, p.tests[0].span);
+        if matches!(p.tests[0].body.kind, ExprKind::IntLit(_)) {
+            assert!(errors[0].to_string().contains("expected (), got Int"));
+        }
+    }
+    let mut p = Program::new();
+    p.tests
+        .push(test_block(near(boolean.clone(), boolean, Expr::float(0.))));
+    assert!(
+        check(&p).unwrap_err()[0]
+            .to_string()
+            .contains("assert_near! expects")
+    );
+    let mut second = p.tests[0].clone();
+    second.span = Span::new(30, 40);
+    p.tests.push(second);
+    let errors = check(&p).unwrap_err();
+    assert_eq!(errors[0].span, p.tests[1].span);
+    assert!(errors[0].to_string().contains("duplicate test `example`"));
+}
+
+fn zero_vector(dim: usize) -> Expr {
+    Expr::new(ExprKind::VecLit {
+        space: SpaceId(0),
+        elements: vec![Expr::float(0.); dim],
+    })
+}
+
+#[test]
+fn near_converts_index_to_vector() {
+    let (mut p, all, ..) = grid();
+    let mut f = function(
+        Ty::Tuple(vec![]),
+        near(zero_vector(2), Expr::var("k"), Expr::float(0.)),
+    );
+    f.args.push(ArgDecl::new("k", Ty::Index(all)));
+    p.add_function(f);
+    assert_eq!(
+        check(&p).unwrap().elaborated.functions[0].body,
+        near(
+            zero_vector(2),
+            Expr::new(ExprKind::IndexToVecR("k".into())),
+            Expr::float(0.)
+        )
+    );
+}
+
+#[test]
+fn test_kernels_follow_assertion_operand_order() {
+    let (mut p, ..) = grid();
+    let kernel = |poly| {
+        Expr::new(ExprKind::FourierEval {
+            poly,
+            arg: Box::new(zero_vector(2)),
+            inverse: false,
+        })
+    };
+    let dom = DomExpr::PolyAtLattice {
+        poly: cube(2, 0),
+        lattice: LatticeId(0),
+    };
+    p.tests.push(test_block(near(
+        kernel(triangle()),
+        kernel(cube(2, 0)),
+        closed(&dom, Expr::int(1)),
+    )));
+    let out = check(&p).unwrap();
+    assert_eq!(out.closed_sums.len(), 1);
+    assert_eq!(out.compiled_fourier.len(), 2);
+    assert!((out.compiled_fourier[0].volume() - 0.5).abs() < 1e-10);
+    assert!((out.compiled_fourier[1].volume() - 1.).abs() < 1e-10);
+}
+
+#[test]
+fn evaluation_entries_infer_and_record_result_types() {
+    let (mut p, field, _) = sampled_field();
+    let Ty::Bandlimited {
+        poly,
+        lattice,
+        window,
+    } = field.clone()
+    else {
+        panic!()
+    };
+    let dom = DomExpr::PolyAtLattice {
+        poly: window.clone(),
+        lattice,
+    };
+    let samples = Expr::new(ExprKind::TableFor {
+        var: "n".into(),
+        dom: dom.clone(),
+        layout: LayoutHint::Affine,
+        body: Box::new(Expr::int(1)),
+    });
+    let make = Expr::new(ExprKind::BandlimitedMake {
+        poly,
+        lattice,
+        window,
+        samples: Box::new(samples.clone()),
+    });
+    let mut expected = vec![];
+    for (name, body, ty) in [
+        ("__poly_eval_entry", Expr::int(1), Ty::Int),
+        (
+            "__poly_eval_entry1",
+            zero_vector(1),
+            Ty::VecR {
+                space: SpaceId(0),
+                dim: 1,
+            },
+        ),
+        ("__poly_eval_entry2", samples, table(dom)),
+        ("__poly_eval_entry3", make, field),
+    ] {
+        let mut f = function(Ty::Tuple(vec![]), body);
+        f.name = name.into();
+        f.params.clear();
+        f.param_constraints.clear();
+        p.add_function(f);
+        expected.push((name.to_owned(), ty));
+    }
+    let out = check(&p).unwrap();
+    assert_eq!(out.func_types, expected);
+    for (f, (_, ty)) in out.elaborated.functions.iter().zip(expected) {
+        assert_eq!(f.ret_ty, ty);
+    }
+    p.functions.push(p.functions[0].clone());
+    assert!(
+        check(&p).unwrap_err()[0]
+            .to_string()
+            .contains("duplicate function")
+    );
+}
