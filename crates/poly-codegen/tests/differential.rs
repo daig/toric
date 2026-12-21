@@ -1,8 +1,4 @@
-#![allow(
-    clippy::many_single_char_names,
-    clippy::too_many_lines,
-    clippy::needless_pass_by_value
-)]
+#![allow(clippy::many_single_char_names, clippy::needless_pass_by_value)]
 use isl::Context;
 use poly_eval::{ClosedSumMode, Evaluator, TableValue, Value, eval_function};
 use poly_geom::{AmbientSpace, Complex, Lattice, Rat, RatVec};
@@ -214,8 +210,8 @@ fn wavefront() {
     .join("\n");
     execute(&ctx, &p, &driver);
 }
-#[test]
-fn triangle_and_polynomial_sums() {
+
+fn triangle_program() -> (Program, SpaceId) {
     let (mut p, s, l) = setup(2);
     let tri = DomExpr::PolyAtLattice {
         lattice: l,
@@ -259,6 +255,12 @@ fn triangle_and_polynomial_sums() {
             body: Box::new(Expr::unary(UnaryOp::ExpI, phase)),
         }),
     );
+    (p, s)
+}
+
+#[test]
+fn triangle_and_polynomial_sums() {
+    let (p, s) = triangle_program();
     let ctx = Context::new();
     let checked =
         poly_typeck::check_program(&ctx, &p, poly_typeck::TypeckOptions::default()).unwrap();
@@ -318,6 +320,11 @@ fn triangle_and_polynomial_sums() {
     }
     driver.push_str(&measure("card", 1_000_000));
     execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn polynomial_sums() {
+    let ctx = Context::new();
     let (mut p, s, l) = setup(1);
     let dom = DomExpr::PolyAtLattice {
         lattice: l,
@@ -562,11 +569,8 @@ fn coset_split() {
     execute(&ctx, &p, &driver);
 }
 
-#[test]
-fn hexagonal_sampling() {
-    let ctx = Context::new();
+fn hexagonal_program(a2: &Lattice) -> (Program, SpaceId, LatticeId, Vec<f64>) {
     let mut p = Program::new();
-    let a2 = Lattice::hexagonal_a2();
     let dual = a2.dual().unwrap();
     let s = p.add_space("A2 space", a2.space().clone());
     let primal = p.add_lattice("A2", s, a2.clone());
@@ -590,13 +594,6 @@ fn hexagonal_sampling() {
         .to_ambient_coords(&RatVec::from_ints(&[1, 0]))
         .unwrap()
         .to_f64_vec();
-    let shifted = |coords: &[f64]| {
-        coords
-            .iter()
-            .zip(&x0)
-            .map(|(x, y)| x - y)
-            .collect::<Vec<_>>()
-    };
     let x0_expr = Expr::new(ExprKind::VecLit {
         space: s,
         elements: x0.iter().copied().map(Expr::float).collect(),
@@ -650,13 +647,25 @@ fn hexagonal_sampling() {
         table_ty(dom, Ty::Complex),
         Expr::new(ExprKind::BandlimitedSamples(Box::new(Expr::var("f")))),
     );
+    add_hexagonal_product(&mut p, s, fine, field_ty, hex, window);
+    (p, s, fine, x0)
+}
+
+fn add_hexagonal_product(
+    p: &mut Program,
+    s: SpaceId,
+    fine: LatticeId,
+    field_ty: Ty,
+    hex: PolyExpr,
+    window: PolyExpr,
+) {
     let product_ty = Ty::Bandlimited {
         poly: PolyExpr::MinkowskiSum(Box::new(hex.clone()), Box::new(hex)),
         lattice: fine,
         window,
     };
     function(
-        &mut p,
+        p,
         "product",
         vec![],
         vec![ArgDecl::new("f", field_ty.clone())],
@@ -669,7 +678,7 @@ fn hexagonal_sampling() {
     );
     for (name, ty) in [("eval", field_ty), ("eval_product", product_ty)] {
         function(
-            &mut p,
+            p,
             name,
             vec![],
             vec![
@@ -683,44 +692,33 @@ fn hexagonal_sampling() {
             }),
         );
     }
+}
+
+#[test]
+fn hexagonal_sampling() {
+    let ctx = Context::new();
+    let a2 = Lattice::hexagonal_a2();
+    let (p, s, fine, x0) = hexagonal_program(&a2);
+    let shifted = |coords: &[f64]| {
+        coords
+            .iter()
+            .zip(&x0)
+            .map(|(x, y)| x - y)
+            .collect::<Vec<_>>()
+    };
     let mut eval = Evaluator::new(&ctx, &p);
     let mut driver = String::from("let field=make(); let prod=product(field.clone());");
     let field = eval.call("make", &[], &[]).unwrap();
-    let sample_values = table(
-        eval.call("samples", &[], std::slice::from_ref(&field))
-            .unwrap(),
-    );
-    driver.push_str("let sample_table=samples(field.clone());");
-    for (k, v) in sample_values.entries {
-        let c = complex(v);
-        write!(
-            driver,
-            "assert!((*sample_table.get(&{k:?})-Complex::new({:?},{:?})).norm()<1e-11);",
-            c.re, c.im
-        )
+    let samples = eval
+        .call("samples", &[], std::slice::from_ref(&field))
         .unwrap();
-    }
+    driver.push_str("let sample_table=samples(field.clone());");
+    compare_value(&mut driver, "sample_table", &samples);
     let kernel = poly_geom::PolyFourier::compile(&a2.voronoi_cell(&ctx).unwrap()).unwrap();
     for coords in [vec![0.19, -0.23], vec![0.0, 0.0], vec![0.5, 0.5]] {
         let input = coords.clone();
         for name in ["forward", "inverse"] {
-            let actual = complex(
-                eval.call(
-                    name,
-                    &[],
-                    &[Value::VecR {
-                        space: s,
-                        coords: coords.clone(),
-                    }],
-                )
-                .unwrap(),
-            );
-            write!(
-                driver,
-                "assert!(({name}({input:?})-Complex::new({:?},{:?})).norm()<1e-11);",
-                actual.re, actual.im
-            )
-            .unwrap();
+            compare_at(&mut driver, &mut eval, name, s, &coords);
         }
         let expected = kernel.eval_inverse(&shifted(&coords)).unwrap();
         let actual = complex(
@@ -1200,6 +1198,24 @@ fn oscillatory_closed_sums() {
 
 fn compare_value(driver: &mut String, actual: &str, expected: &Value) {
     match expected {
+        Value::Index { lattice_coords, .. } => {
+            writeln!(driver, "assert_eq!({actual}, {lattice_coords:?});").unwrap();
+        }
+        Value::Table(table) => {
+            writeln!(
+                driver,
+                "{{ let mut count = 0; {actual}.for_each(|_, _| count += 1); assert_eq!(count, {}); }}",
+                table.entries.len()
+            ).unwrap();
+            for (key, value) in &table.entries {
+                writeln!(
+                    driver,
+                    "assert!(({actual}.contains)(&{actual}.params, &{key:?}));"
+                )
+                .unwrap();
+                compare_value(driver, &format!("(*{actual}.get(&{key:?}))"), value);
+            }
+        }
         Value::Int(n) => writeln!(driver, "assert_eq!({actual}, {n});").unwrap(),
         Value::Float(x) => writeln!(driver, "assert!(({actual} - {x:?}).abs() < 1e-11);").unwrap(),
         Value::Complex(z) => writeln!(
@@ -1243,8 +1259,7 @@ fn compare_at(
     compare_value(driver, "result", &expected);
 }
 
-#[test]
-fn permutohedron_measures_and_transforms() {
+fn permutohedron_program() -> (Program, SpaceId) {
     let (mut p, space, _) = setup(3);
     let perm = PolyExpr::Vertices {
         space,
@@ -1326,6 +1341,12 @@ fn permutohedron_measures_and_transforms() {
         Ty::Tuple(vec![Ty::Complex; transforms.len()]),
         Expr::new(ExprKind::Tuple(transforms)),
     );
+    (p, space)
+}
+
+#[test]
+fn permutohedron_measures_and_transforms() {
+    let (p, space) = permutohedron_program();
     let ctx = Context::new();
     let mut evaluator = Evaluator::new(&ctx, &p);
     let mut driver = String::from("let m = measures();");
@@ -2196,6 +2217,34 @@ fn lattice_metrics() {
     execute(&ctx, &p, &driver);
 }
 
+fn uniform_field(
+    space: SpaceId,
+    poly: PolyExpr,
+    lattice: LatticeId,
+    radius: i64,
+    value: Complex,
+) -> Expr {
+    let window = PolyExpr::BoxClosed {
+        space,
+        bounds: vec![(Rat::from_int(-radius), Rat::from_int(radius))],
+    };
+    let samples = Expr::new(ExprKind::TableFor {
+        var: "k".into(),
+        dom: DomExpr::PolyAtLattice {
+            poly: window.clone(),
+            lattice,
+        },
+        layout: LayoutHint::Affine,
+        body: Box::new(Expr::complex(value)),
+    });
+    Expr::new(ExprKind::BandlimitedMake {
+        poly,
+        lattice,
+        window,
+        samples: Box::new(samples),
+    })
+}
+
 #[test]
 fn field_algebra() {
     let (mut p, space, lattice) = setup(1);
@@ -2207,27 +2256,6 @@ fn field_algebra() {
     let base = PolyExpr::BoxClosed {
         space,
         bounds: vec![(Rat::new(-1, 4), Rat::new(1, 4))],
-    };
-    let make = |poly, lattice, radius: i64, value| {
-        let window = PolyExpr::BoxClosed {
-            space,
-            bounds: vec![(Rat::from_int(-radius), Rat::from_int(radius))],
-        };
-        let samples = Expr::new(ExprKind::TableFor {
-            var: "k".into(),
-            dom: DomExpr::PolyAtLattice {
-                poly: window.clone(),
-                lattice,
-            },
-            layout: LayoutHint::Affine,
-            body: Box::new(Expr::complex(value)),
-        });
-        Expr::new(ExprKind::BandlimitedMake {
-            poly,
-            lattice,
-            window,
-            samples: Box::new(samples),
-        })
     };
     let f = || Expr::var("f");
     let g = || Expr::var("g");
@@ -2268,18 +2296,10 @@ fn field_algebra() {
     let mut types = vec![Ty::Complex; results.len()];
     results.push(Expr::unary(UnaryOp::Norm, f()));
     types.push(Ty::Float);
-    let bind = |name: &str, value, body| {
-        Expr::new(ExprKind::Let {
-            name: name.into(),
-            ty: None,
-            value: Box::new(value),
-            body: Box::new(body),
-        })
-    };
     let args = vec![ArgDecl::new("x", Ty::VecR { space, dim: 1 })];
-    let first = make(base.clone(), lattice, 2, Complex::new(0.4, -0.8));
+    let first = uniform_field(space, base.clone(), lattice, 2, Complex::new(0.4, -0.8));
     let alias = p.add_lattice("Alias", space, p.lattice(lattice).lattice.clone());
-    let second = make(base.clone(), alias, 1, Complex::new(1.2, 0.3));
+    let second = uniform_field(space, base.clone(), alias, 1, Complex::new(1.2, 0.3));
     function(
         &mut p,
         "algebra",
@@ -2308,7 +2328,7 @@ fn field_algebra() {
         Ty::Tuple(vec![Ty::Complex; 2]),
         Expr::new(ExprKind::Tuple(
             [scaled, translated]
-                .map(|poly| evaluate(make(poly, fine, 1, Complex::I)))
+                .map(|poly| evaluate(uniform_field(space, poly, fine, 1, Complex::I)))
                 .to_vec(),
         )),
     );
@@ -2317,14 +2337,18 @@ fn field_algebra() {
         .unwrap()
         .param_constraints
         .push(ParamConstraint::le("t", 3));
+    check_field_algebra(&p, space);
+}
+
+fn check_field_algebra(p: &Program, space: SpaceId) {
     let ctx = Context::new();
-    let mut eval = Evaluator::new(&ctx, &p);
+    let mut eval = Evaluator::new(&ctx, p);
     let mut driver = String::new();
     for x in [[0.], [0.37], [-0.5]] {
         compare_at(&mut driver, &mut eval, "algebra", space, &x);
         compare_scaled(&mut driver, &mut eval, "scaled_field", space, &x);
     }
-    execute(&ctx, &p, &driver);
+    execute(&ctx, p, &driver);
 }
 
 fn constant_field(space: SpaceId, lattice: LatticeId) -> Expr {
@@ -2690,4 +2714,367 @@ fn checked_test_kernels_follow_functions_in_operand_order() {
         poly_codegen::inspect_program(&ctx, program, &checked, Some("ordered"), options).unwrap();
     assert!(!plan.contains("base_volume: 1"));
     assert_eq!(plan.matches("base_volume: ").count(), 3);
+}
+
+fn component_map(src: &DomExpr, dst: &DomExpr, outputs: Vec<PresburgerExpr>) -> AffExpr {
+    AffExpr::QuasiAffine {
+        source: src.clone().into(),
+        target: dst.clone().into(),
+        param_names: vec![],
+        outputs,
+        mode: AffCoordMode::Component,
+    }
+}
+
+fn neighbor(src: &DomExpr, dst: &DomExpr, delta: [i64; 2]) -> AffExpr {
+    use PresburgerExpr::{Add, Const, Coord};
+    let outputs = delta
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| Add(Coord(i).into(), Const(d.into()).into()))
+        .collect();
+    component_map(src, dst, outputs)
+}
+
+fn aff_apply(aff: &AffExpr, dim: usize) -> Expr {
+    Expr::new(ExprKind::AffApply {
+        aff: aff.clone().into(),
+        arg: IndexExpr::var("p", dim),
+    })
+}
+
+fn aff_index(table: &str, aff: &AffExpr) -> Expr {
+    Expr::new(ExprKind::AffIndex {
+        table: Expr::var(table).into(),
+        aff: aff.clone().into(),
+        index: IndexExpr::var("p", 2),
+    })
+}
+
+fn tabulate(dom: &DomExpr, body: Expr) -> Expr {
+    Expr::new(ExprKind::TableFor {
+        var: "p".into(),
+        dom: dom.clone(),
+        body: body.into(),
+        layout: LayoutHint::Affine,
+    })
+}
+
+fn bind(name: &str, value: Expr, body: Expr) -> Expr {
+    Expr::new(ExprKind::Let {
+        name: name.into(),
+        ty: None,
+        value: value.into(),
+        body: body.into(),
+    })
+}
+
+fn tags(dom: &DomExpr) -> Expr {
+    tabulate(
+        dom,
+        Expr::binary(
+            BinaryOp::Add,
+            Expr::binary(BinaryOp::Mul, Expr::int(100), coord("p", 0)),
+            coord("p", 1),
+        ),
+    )
+}
+
+fn compare_call(ctx: &Context, p: &Program, func: &str, params: &[i64]) -> String {
+    let expected = eval_function(ctx, p, func, params, &[]).unwrap();
+    let args = params
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut driver = format!("let result = {func}({args});");
+    compare_value(&mut driver, "result", &expected);
+    driver
+}
+
+#[test]
+fn aff_tile4_and_inverse() {
+    use PresburgerExpr::{Coord, Div, Mod};
+    let (mut p, s, z) = setup(1);
+    let plane = p.add_space("Plane", AmbientSpace::euclidean(2));
+    let z2 = p.add_lattice("Z2", plane, Lattice::standard(p.space(plane).space.clone()));
+    // Include negative indices to distinguish floor division from truncation.
+    let line = box_dom(s, z, &[(-4, 7)]);
+    let tiles = box_dom(plane, z2, &[(-1, 1), (0, 3)]);
+    let map = component_map(
+        &line,
+        &tiles,
+        vec![Div(Coord(0).into(), 4), Mod(Coord(0).into(), 4)],
+    );
+    let id = p.add_aff("tile4", vec![], line.clone(), tiles.clone(), map);
+    let tile = AffExpr::Ref {
+        id,
+        param_args: vec![],
+    };
+    let inverse = AffExpr::Inverse(tile.clone().into());
+    let shifted = box_dom(s, z, &[(0, 11)]);
+    let read = Expr::new(ExprKind::AffIndex {
+        table: tags(&tiles).into(),
+        aff: tile.clone().into(),
+        index: IndexExpr::shifted("p", RatVec::from_ints(&[-4])),
+    });
+    function(
+        &mut p,
+        "shifted",
+        vec![],
+        vec![],
+        table_ty(shifted.clone(), Ty::Int),
+        tabulate(&shifted, read),
+    );
+    let ctx = Context::new();
+    let mut driver = compare_call(&ctx, &p, "shifted", &[]);
+    for (name, aff, dim) in [("tiled", tile, 1), ("untiled", inverse, 2)] {
+        let (source, target) = p.aff_endpoints(&aff);
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            table_ty(source.clone(), Ty::Index(target)),
+            tabulate(&source, aff_apply(&aff, dim)),
+        );
+        driver.push_str(&compare_call(&ctx, &p, name, &[]));
+    }
+    // Even with no source pieces, lowering the loop body needs a typed index.
+    let empty = DomExpr::Empty(z);
+    let dead = component_map(&empty, &tiles, vec![Coord(0), Coord(0)]);
+    function(
+        &mut p,
+        "empty",
+        vec![],
+        vec![],
+        table_ty(empty.clone(), Ty::Index(tiles)),
+        tabulate(&empty, aff_apply(&dead, 1)),
+    );
+    driver.push_str(&compare_call(&ctx, &p, "empty", &[]));
+    execute(&ctx, &p, &driver);
+}
+
+fn wrap_east(p: &mut Program, s: SpaceId, z: LatticeId) -> AffExpr {
+    use PresburgerExpr::{Const, Coord};
+    let strip = |end| DomExpr::PolyAtLattice {
+        lattice: z,
+        poly: PolyExpr::ParamBox {
+            space: s,
+            bounds: vec![
+                (ParamAff::constant(0), end),
+                (ParamAff::constant(0), ParamAff::constant(3)),
+            ],
+            half_open: true,
+        },
+    };
+    let all = strip(ParamAff::var("N"));
+    let left = strip(ParamAff::new(vec![("N".into(), 1)], -1));
+    let edge = DomExpr::Subtract(all.clone().into(), left.clone().into());
+    let east = neighbor(&left, &all, [1, 0]);
+    let wrap = component_map(&edge, &all, vec![Const(0.into()), Coord(1)]);
+    let id = p.add_aff_constrained(
+        "wrap_east",
+        vec![ParamDecl::new("N")],
+        vec![ParamConstraint::ge("N", 1)],
+        all.clone(),
+        all.clone(),
+        AffExpr::Piecewise {
+            source: all.clone().into(),
+            target: all.into(),
+            arms: vec![(left, east), (edge, wrap)],
+        },
+    );
+    AffExpr::Ref {
+        id,
+        param_args: vec![ParamAff::var("width")],
+    }
+}
+
+#[test]
+fn aff_wrap_east_index_argument_and_result() {
+    let (mut p, s, z) = setup(2);
+    let east = wrap_east(&mut p, s, z);
+    let (grid, _) = p.aff_endpoints(&east);
+    let point = Ty::Index(grid.clone());
+    let params = vec![ParamDecl::new("width")];
+    function(
+        &mut p,
+        "step",
+        params.clone(),
+        vec![ArgDecl::new("p", point.clone())],
+        point.clone(),
+        aff_apply(&east, 2),
+    );
+    let call = Expr::new(ExprKind::Call {
+        func: "step".into(),
+        param_args: vec![ParamAff::var("width")],
+        args: vec![Expr::var("p")],
+    });
+    let body = bind(
+        "q",
+        call,
+        Expr::new(ExprKind::Tuple(vec![
+            Expr::var("q"),
+            index("tags", "q", &[0, 0]),
+            aff_index("tags", &east),
+        ])),
+    );
+    function(
+        &mut p,
+        "wrapped",
+        params,
+        vec![],
+        table_ty(grid.clone(), Ty::Tuple(vec![point, Ty::Int, Ty::Int])),
+        bind("tags", tags(&grid), tabulate(&grid, body)),
+    );
+    let ctx = Context::new();
+    let source =
+        poly_codegen::emit_rust(&ctx, &p, poly_codegen::CodegenOptions::default()).unwrap();
+    assert!(!source.contains("v_tags.clone()"));
+    let driver = [1, 2, 5]
+        .map(|n| compare_call(&ctx, &p, "wrapped", &[n]))
+        .join("\n");
+    execute_source(&source, &driver);
+}
+
+#[test]
+fn aff_cross_lattice_ambient_and_component() {
+    use PresburgerExpr::{Coord, Scale};
+    let (mut p, s, z) = setup(2);
+    let l2 = p.add_lattice(
+        "L2",
+        s,
+        Lattice::from_int_cols(p.space(s).space.clone(), &[&[1, 1], &[1, 4]]).unwrap(),
+    );
+    let even = p.add_lattice(
+        "Even",
+        s,
+        p.lattice(z).lattice.scale(&Rat::from_int(2)).unwrap(),
+    );
+    let src = box_dom(s, l2, &[(-2, 2); 2]);
+    let dst = box_dom(s, even, &[(-8, 8); 2]);
+    let components = component_map(&src, &dst, vec![Coord(0), Coord(1)]);
+    let ambient = AffExpr::QuasiAffine {
+        source: src.clone().into(),
+        target: dst.clone().into(),
+        param_names: vec![],
+        outputs: (0..2)
+            .map(|axis| Scale(2.into(), Coord(axis).into()))
+            .collect(),
+        mode: AffCoordMode::Ambient,
+    };
+    let ctx = Context::new();
+    let mut driver = String::new();
+    for (name, map) in [("components", components), ("ambient", ambient)] {
+        // Observe both the component key and the physical point of a bound index.
+        let values = Expr::new(ExprKind::Tuple(vec![
+            coord("q", 0),
+            coord("q", 1),
+            Expr::new(ExprKind::IndexToVecR("q".into())),
+            index("tags", "q", &[0, 0]),
+            aff_index("tags", &map),
+        ]));
+        let elem = Ty::Tuple(vec![
+            Ty::Int,
+            Ty::Int,
+            Ty::VecR { space: s, dim: 2 },
+            Ty::Int,
+            Ty::Int,
+        ]);
+        let body = bind("q", aff_apply(&map, 2), values);
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            table_ty(src.clone(), elem),
+            bind("tags", tags(&dst), tabulate(&src, body)),
+        );
+        driver.push_str(&compare_call(&ctx, &p, name, &[]));
+    }
+    execute(&ctx, &p, &driver);
+}
+
+#[test]
+fn aff_stencil_halo_image_and_preimage_reductions() {
+    let (mut p, s, z) = setup(2);
+    let tile = box_dom(s, z, &[(0, 4), (0, 2)]);
+    let shift = |delta| neighbor(&tile, &DomExpr::Universe(z), delta);
+    let neighbors = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+        .into_iter()
+        .map(|delta| DomExpr::Image {
+            aff: shift(delta).into(),
+            dom: tile.clone().into(),
+        })
+        .reduce(|a, b| DomExpr::Union(a.into(), b.into()))
+        .unwrap();
+    let halo = DomExpr::Subtract(neighbors.into(), tile.clone().into());
+    let east_edge = DomExpr::Preimage {
+        aff: shift([1, 0]).into(),
+        dom: halo.clone().into(),
+    };
+    let sum = |dom| {
+        Expr::new(ExprKind::Sum {
+            var: "p".into(),
+            dom,
+            body: Expr::binary(BinaryOp::Mul, coord("p", 0), coord("p", 0)).into(),
+        })
+    };
+    function(
+        &mut p,
+        "stencil",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![Ty::Int; 4]),
+        Expr::new(ExprKind::Tuple(vec![
+            Expr::new(ExprKind::Card(halo.clone())),
+            sum(halo),
+            Expr::new(ExprKind::Card(east_edge.clone())),
+            sum(east_edge),
+        ])),
+    );
+    let ctx = Context::new();
+    execute(&ctx, &p, &compare_call(&ctx, &p, "stencil", &[]));
+}
+
+#[test]
+fn aff_wavefront_recurrence() {
+    let (mut p, s, z) = setup(2);
+    let grid = box_dom(s, z, &[(0, 5); 2]);
+    let interior = box_dom(s, z, &[(1, 5); 2]);
+    let boundary = DomExpr::Subtract(grid.clone().into(), interior.clone().into());
+    let mut read = |name, delta| {
+        let map = neighbor(&interior, &grid, delta);
+        let id = p.add_aff(name, vec![], interior.clone(), grid.clone(), map);
+        aff_index(
+            "dp",
+            &AffExpr::Ref {
+                id,
+                param_args: vec![],
+            },
+        )
+    };
+    let update = Expr::binary(BinaryOp::Add, read("west", [-1, 0]), read("south", [0, -1]));
+    function(
+        &mut p,
+        "wave",
+        vec![],
+        vec![],
+        table_ty(grid.clone(), Ty::Int),
+        Expr::new(ExprKind::RecTable {
+            name: "dp".into(),
+            elem_ty: Ty::Int.into(),
+            var: "p".into(),
+            dom: grid.into(),
+            arms: vec![(boundary, Expr::int(1)), (interior, update)],
+            layout: LayoutHint::Affine,
+            schedule_hint: None,
+        }),
+    );
+    let ctx = Context::new();
+    let source =
+        poly_codegen::emit_rust(&ctx, &p, poly_codegen::CodegenOptions::default()).unwrap();
+    assert!(!source.contains("buffer_0.clone()"));
+    execute_source(&source, &compare_call(&ctx, &p, "wave", &[]));
 }

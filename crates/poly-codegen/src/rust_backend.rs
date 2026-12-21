@@ -3,12 +3,14 @@ use crate::{
     Backend, CodegenError, CodegenResult, LoweredFourier, LoweredFunction, LoweredLayout,
     LoweredLoop, LoweredModule, LoweredTest, ast, layout, math,
 };
-use poly_geom::{DiscreteBrion, Dom, PolyFourier, RatMat};
+use poly_geom::{DiscreteBrion, Dom, Morphism, PolyFourier, RatMat};
 use poly_ir::{
-    BinaryOp, CosetId, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, LayoutHint, ParamAff,
-    PolyExpr, Program, ScheduleHint, Ty, UnaryOp,
+    AffExpr, BinaryOp, CosetId, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, LayoutHint,
+    ParamAff, PolyExpr, Program, ScheduleHint, Ty, UnaryOp,
 };
-use poly_typeck::{AnalyticKind, CheckedProgram, resolve_dom_expr, resolve_poly_expr};
+use poly_typeck::{
+    AnalyticKind, CheckedProgram, resolve_aff_expr, resolve_dom_expr, resolve_poly_expr,
+};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -280,6 +282,16 @@ fn default_value(ty: &Ty) -> String {
         _ => "Default::default()".into(),
     }
 }
+fn checked_integer_method(op: BinaryOp) -> Option<&'static str> {
+    match op {
+        BinaryOp::Add => Some("checked_add"),
+        BinaryOp::Sub => Some("checked_sub"),
+        BinaryOp::Mul => Some("checked_mul"),
+        BinaryOp::Div => Some("checked_div_euclid"),
+        BinaryOp::Mod => Some("checked_rem_euclid"),
+        _ => None,
+    }
+}
 fn param_aff(a: &ParamAff) -> String {
     let mut terms = vec![format!("{}i128", a.constant)];
     terms.extend(
@@ -337,6 +349,15 @@ struct Compiler<'a> {
 impl Compiler<'_> {
     fn dom(&self, expr: &DomExpr) -> CodegenResult<Dom> {
         Ok(resolve_dom_expr(
+            self.ctx,
+            self.program,
+            expr,
+            &self.names,
+            &self.context,
+        )?)
+    }
+    fn morphism(&self, expr: &AffExpr) -> CodegenResult<Morphism> {
+        Ok(resolve_aff_expr(
             self.ctx,
             self.program,
             expr,
@@ -665,6 +686,40 @@ impl Compiler<'_> {
             rows.into_iter().flatten().collect::<Vec<_>>().join(", ")
         ))
     }
+    fn eval_morphism_coords(
+        &self,
+        aff: &AffExpr,
+        arg: &IndexExpr,
+        env: &Env,
+    ) -> CodegenResult<String> {
+        let m = self.morphism(aff)?;
+        let inputs = m.source().dim();
+        let outputs = m.target().dim();
+        // A dead branch has no pieces from which to extract coordinates.
+        if m.source().is_empty()? || outputs == 0 {
+            return Ok(format!("vec![0i64; {outputs}]"));
+        }
+        let src_key = self.index_key(m.source().lattice(), arg, env)?;
+        let pma = m.as_pw_multi_aff()?;
+        let params = self.params();
+        let coords = (0..inputs)
+            .map(|i| format!("__aff_in[{i}]"))
+            .collect::<Vec<_>>();
+        let mut values = Vec::with_capacity(outputs);
+        for j in 0..outputs {
+            let expr = math::integer_pw_aff(&pma.pw_aff_at(j)?, params.len(), inputs)?;
+            let value = expr.simplify().rust(&params, &coords);
+            values.push(format!(
+                r#"i64::try_from({value}).expect("morphism coordinate overflow")"#
+            ));
+        }
+        let result = format!("vec![{}]", values.join(", "));
+        if inputs == 0 {
+            // An unused empty array would have no element type to infer.
+            return Ok(result);
+        }
+        Ok(format!("{{ let __aff_in = {src_key}; {result} }}"))
+    }
     #[allow(clippy::too_many_arguments)]
     fn table(
         &mut self,
@@ -832,13 +887,94 @@ impl Compiler<'_> {
         })
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        clippy::many_single_char_names,
-        clippy::enum_glob_use
-    )]
     fn expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
-        use ExprKind::*;
+        use ExprKind as E;
+        match &expr.kind {
+            E::IntLit(_)
+            | E::FloatLit(_)
+            | E::ComplexLit(_)
+            | E::BoolLit(_)
+            | E::ParamRef(_)
+            | E::Var(_)
+            | E::VecLit { .. }
+            | E::LatticeCoord { .. }
+            | E::IndexToVecR(_)
+            | E::CosetToVecR(_)
+            | E::Tuple(_)
+            | E::TupleField(..)
+            | E::VecCoord { .. } => self.value_expr(expr, env),
+            E::CosetLit { .. }
+            | E::CosetOrder(_)
+            | E::CosetZero(_)
+            | E::CosetProject { .. }
+            | E::CosetIndex { .. }
+            | E::CosetStaticSum { .. }
+            | E::CosetFor { .. }
+            | E::CosetRuntimeSum { .. } => self.coset_expr(expr, env),
+            E::CosetCharacter {
+                primal,
+                dual,
+                inverse,
+            } => self.character(primal, dual, *inverse, env),
+            E::Unary(op, e) => self.unary(*op, e, env),
+            E::Binary(op, a, b) => self.binary(*op, a, b, env),
+            E::Let { .. } | E::LetParam { .. } | E::If { .. } | E::Call { .. } | E::Assert(_) => {
+                self.binding_expr(expr, env)
+            }
+            E::TableFor { .. } | E::TableMatch { .. } | E::RecTable { .. } => {
+                self.table_expr(expr, env)
+            }
+            E::AffApply { aff, arg } => {
+                let coords = self.eval_morphism_coords(aff, arg, env)?;
+                let (_, target) = self.program.aff_endpoints(aff);
+                Ok((coords, Ty::Index(target)))
+            }
+            E::Index { table, index } | E::AffIndex { table, index, .. } => {
+                let (value, Ty::Table { dom, elem, .. }) = self.table_operand(table, env)? else {
+                    return Err(unsupported("table index"));
+                };
+                let key = if let E::AffIndex { aff, .. } = &expr.kind {
+                    self.eval_morphism_coords(aff, index, env)?
+                } else {
+                    let lattice = &self.program.lattice(self.lattice_id(&dom)).lattice;
+                    self.index_key(lattice, index, env)?
+                };
+                Ok((format!("({value}).get(&{key}).clone()"), *elem))
+            }
+            E::Sum { .. }
+            | E::ClosedSum { .. }
+            | E::Card(_)
+            | E::Vol(_)
+            | E::LatticeInvariant { .. }
+            | E::LatticeDet(_)
+            | E::PolyDim(_)
+            | E::HausdorffVol(_)
+            | E::FacetSum { .. }
+            | E::FourierEval { .. }
+            | E::HausdorffFourierEval { .. } => self.geometry_expr(expr, env),
+            E::BandlimitedMake { .. }
+            | E::BandlimitedEval { .. }
+            | E::BandlimitedSamples(_)
+            | E::BandlimitedScale { .. } => self.field_expr(expr, env),
+            E::BandlimitedAdd { .. } | E::BandlimitedInner { .. } => {
+                self.field_pair_expr(expr, env)
+            }
+            E::BandlimitedResample { .. } | E::BandlimitedModulate { .. } => {
+                self.field_transform_expr(expr, env)
+            }
+            E::BandlimitedMulResample {
+                lhs,
+                rhs,
+                out_lattice,
+            } => self.field_product(lhs, rhs, *out_lattice, env),
+        }
+    }
+
+    fn value_expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        use ExprKind::{
+            BoolLit, ComplexLit, CosetToVecR, FloatLit, IndexToVecR, IntLit, LatticeCoord,
+            ParamRef, Tuple, TupleField, Var, VecCoord, VecLit,
+        };
         Ok(match &expr.kind {
             IntLit(n) => (format!("{n}i64"), Ty::Int),
             FloatLit(n) => (float(*n), Ty::Float),
@@ -875,6 +1011,54 @@ impl Compiler<'_> {
                 ),
                 Ty::Int,
             ),
+            IndexToVecR(var) => {
+                let (v, ty) = env.get(var).ok_or_else(|| unsupported("unknown index"))?;
+                self.physical_vector(v, ty)?
+            }
+            CosetToVecR(e) => {
+                let (v, ty) = self.expr(e, env)?;
+                self.physical_vector(&v, &ty)?
+            }
+            Tuple(items) => {
+                let values = items
+                    .iter()
+                    .map(|e| self.expr(e, env))
+                    .collect::<CodegenResult<Vec<_>>>()?;
+                let (values, types): (Vec<_>, Vec<_>) = values.into_iter().unzip();
+                (
+                    if values.is_empty() {
+                        "()".into()
+                    } else {
+                        format!("({},)", values.join(", "))
+                    },
+                    Ty::Tuple(types),
+                )
+            }
+            TupleField(e, i) => {
+                let (v, Ty::Tuple(types)) = self.expr(e, env)? else {
+                    return Err(unsupported("tuple field"));
+                };
+                (format!("({v}).{i}"), types[*i].clone())
+            }
+            VecCoord { vec, axis } => {
+                let (v, ty) = self.expr(vec, env)?;
+                let v = if matches!(ty, Ty::Index(_) | Ty::Coset(_)) {
+                    self.physical_vector(&v, &ty)?.0
+                } else {
+                    v
+                };
+                (format!("({v})[{axis}]"), Ty::Float)
+            }
+            _ => unreachable!("expected a value expression"),
+        })
+    }
+
+    fn coset_expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        use ExprKind::{
+            CosetFor, CosetIndex, CosetLit, CosetOrder, CosetProject, CosetRuntimeSum,
+            CosetStaticSum, CosetZero,
+        };
+        Ok(match &expr.kind {
             CosetLit { coset, coords } => (format!("vec!{coords:?}"), Ty::Coset(*coset)),
             CosetOrder(id) => {
                 let order = i64::try_from(self.group(*id)?.order())
@@ -890,41 +1074,6 @@ impl Compiler<'_> {
                 (
                     format!("__poly_rt::coset_reduce(&{key},{})", self.hnf(*coset)?),
                     Ty::Coset(*coset),
-                )
-            }
-            CosetCharacter {
-                primal,
-                dual,
-                inverse,
-            } => {
-                let (a, ta) = self.expr(primal, env)?;
-                let (b, tb) = self.expr(dual, env)?;
-                let fine = self.program.lattice(self.source_id(&ta)?);
-                let dual = self.program.lattice(self.source_id(&tb)?);
-                let matrix = fine
-                    .lattice
-                    .basis()
-                    .transpose()
-                    .mul_mat(self.program.space(fine.space).space.gram())?
-                    .mul_mat(dual.lattice.basis())?;
-                let (rows, den) = matrix.clear_denominators();
-                let den = i128::try_from(den)
-                    .map_err(|_| unsupported("character denominator exceeds i128"))?;
-                let rows = rows
-                    .into_iter()
-                    .map(|row| {
-                        row.into_iter()
-                            .map(i128::try_from)
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| unsupported("character numerator exceeds i128"))?;
-                (
-                    format!(
-                        "__poly_rt::coset_character({},{den}i128,&({a}),&({b}),{inverse})",
-                        rows_literal(&rows)
-                    ),
-                    Ty::Complex,
                 )
             }
             CosetIndex { table, index } => {
@@ -982,145 +1131,176 @@ impl Compiler<'_> {
                     )
                 }
             }
-            IndexToVecR(var) => {
-                let (v, ty) = env.get(var).ok_or_else(|| unsupported("unknown index"))?;
-                self.physical_vector(v, ty)?
-            }
-            CosetToVecR(e) => {
-                let (v, ty) = self.expr(e, env)?;
-                self.physical_vector(&v, &ty)?
-            }
-            Unary(op, e) => {
-                let (v, t) = self.expr(e, env)?;
-                if let (UnaryOp::Neg, Ty::Coset(id)) = (op, &t) {
-                    return Ok((
+            _ => unreachable!("expected a coset expression"),
+        })
+    }
+
+    fn character(
+        &mut self,
+        primal: &Expr,
+        dual: &Expr,
+        inverse: bool,
+        env: &Env,
+    ) -> CodegenResult<Binding> {
+        let (a, ta) = self.expr(primal, env)?;
+        let (b, tb) = self.expr(dual, env)?;
+        let fine = self.program.lattice(self.source_id(&ta)?);
+        let dual = self.program.lattice(self.source_id(&tb)?);
+        let matrix = fine
+            .lattice
+            .basis()
+            .transpose()
+            .mul_mat(self.program.space(fine.space).space.gram())?
+            .mul_mat(dual.lattice.basis())?;
+        let (rows, den) = matrix.clear_denominators();
+        let den =
+            i128::try_from(den).map_err(|_| unsupported("character denominator exceeds i128"))?;
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(i128::try_from)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| unsupported("character numerator exceeds i128"))?;
+        Ok((
+            format!(
+                "__poly_rt::coset_character({},{den}i128,&({a}),&({b}),{inverse})",
+                rows_literal(&rows)
+            ),
+            Ty::Complex,
+        ))
+    }
+
+    fn unary(&mut self, op: UnaryOp, e: &Expr, env: &Env) -> CodegenResult<Binding> {
+        let (v, t) = self.expr(e, env)?;
+        if let (UnaryOp::Neg, Ty::Coset(id)) = (op, &t) {
+            return Ok((
+                format!(
+                    "__poly_rt::coset_reduce(&({v}).into_iter().map(|x:i64|-x).collect::<Vec<_>>(),{})",
+                    self.hnf(*id)?
+                ),
+                t,
+            ));
+        }
+        Ok(match op {
+            UnaryOp::Neg if matches!(t, Ty::VecR { .. }) => (format!("({v}).map(|x| -x)"), t),
+            UnaryOp::Neg if t == Ty::Int => (
+                format!(r#"({v}).checked_neg().expect("integer overflow")"#),
+                t,
+            ),
+            UnaryOp::Neg => (format!("(-({v}))"), t),
+            UnaryOp::Not => (format!("(!({v}))"), Ty::Bool),
+            UnaryOp::Conj => (format!("({v}).conj()"), Ty::Complex),
+            UnaryOp::Re => (format!("({v}).re"), Ty::Float),
+            UnaryOp::Im => (format!("({v}).im"), Ty::Float),
+            UnaryOp::Norm => self.norm(v, t, false)?,
+            UnaryOp::NormSq => self.norm(v, t, true)?,
+            UnaryOp::Exp => (format!("({v}).exp()"), t),
+            UnaryOp::ExpI => (format!("Complex::exp_i({v})"), Ty::Complex),
+            UnaryOp::Sin => (format!("({v}).sin()"), Ty::Float),
+            UnaryOp::Cos => (format!("({v}).cos()"), Ty::Float),
+            UnaryOp::Sqrt => (format!("({v}).sqrt()"), Ty::Float),
+            UnaryOp::IntToFloat => (format!("({v} as f64)"), Ty::Float),
+            UnaryOp::FloatToComplex => (format!("Complex::from_real({v})"), Ty::Complex),
+        })
+    }
+
+    fn binary(&mut self, op: BinaryOp, a: &Expr, b: &Expr, env: &Env) -> CodegenResult<Binding> {
+        let (a, ta) = self.expr(a, env)?;
+        let (b, tb) = self.expr(b, env)?;
+
+        if ta == Ty::Int
+            && tb == Ty::Int
+            && let Some(method) = checked_integer_method(op)
+        {
+            let msg = if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                "division by zero or integer overflow"
+            } else {
+                "integer overflow"
+            };
+            return Ok((format!(r#"({a}).{method}({b}).expect("{msg}")"#), Ty::Int));
+        }
+        let symbol = match op {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::Mod => "%",
+            BinaryOp::Eq => "==",
+            BinaryOp::Ne => "!=",
+            BinaryOp::Lt => "<",
+            BinaryOp::Le => "<=",
+            BinaryOp::Gt => ">",
+            BinaryOp::Ge => ">=",
+            BinaryOp::And => "&&",
+            BinaryOp::Or => "||",
+            BinaryOp::Dot => {
+                return if let Ty::VecR { space, .. } = ta {
+                    Ok((
                         format!(
-                            "__poly_rt::coset_reduce(&({v}).into_iter().map(|x:i64|-x).collect::<Vec<_>>(),{})",
-                            self.hnf(*id)?
+                            "{{ let rhs = {b}; __poly_rt::dot(&{a}, &{}) }}",
+                            matrix_vector(self.program.space(space).space.gram(), "rhs")
                         ),
-                        t,
-                    ));
-                }
-                match op {
-                    UnaryOp::Neg if matches!(t, Ty::VecR { .. }) => {
-                        (format!("({v}).map(|x| -x)"), t)
-                    }
-                    UnaryOp::Neg if t == Ty::Int => (
-                        format!(r#"({v}).checked_neg().expect("integer overflow")"#),
-                        t,
-                    ),
-                    UnaryOp::Neg => (format!("(-({v}))"), t),
-                    UnaryOp::Not => (format!("(!({v}))"), Ty::Bool),
-                    UnaryOp::Conj => (format!("({v}).conj()"), Ty::Complex),
-                    UnaryOp::Re => (format!("({v}).re"), Ty::Float),
-                    UnaryOp::Im => (format!("({v}).im"), Ty::Float),
-                    UnaryOp::Norm => self.norm(v, t, false)?,
-                    UnaryOp::NormSq => self.norm(v, t, true)?,
-                    UnaryOp::Exp => (format!("({v}).exp()"), t),
-                    UnaryOp::ExpI => (format!("Complex::exp_i({v})"), Ty::Complex),
-                    UnaryOp::Sin => (format!("({v}).sin()"), Ty::Float),
-                    UnaryOp::Cos => (format!("({v}).cos()"), Ty::Float),
-                    UnaryOp::Sqrt => (format!("({v}).sqrt()"), Ty::Float),
-                    UnaryOp::IntToFloat => (format!("({v} as f64)"), Ty::Float),
-                    UnaryOp::FloatToComplex => (format!("Complex::from_real({v})"), Ty::Complex),
-                }
-            }
-            Binary(op, a, b) => {
-                let (a, ta) = self.expr(a, env)?;
-                let (b, tb) = self.expr(b, env)?;
-                if ta == Ty::Int && tb == Ty::Int {
-                    let method = match op {
-                        BinaryOp::Add => Some("checked_add"),
-                        BinaryOp::Sub => Some("checked_sub"),
-                        BinaryOp::Mul => Some("checked_mul"),
-                        BinaryOp::Div => Some("checked_div_euclid"),
-                        BinaryOp::Mod => Some("checked_rem_euclid"),
-                        _ => None,
-                    };
-                    if let Some(method) = method {
-                        let msg = if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
-                            "division by zero or integer overflow"
-                        } else {
-                            "integer overflow"
-                        };
-                        return Ok((format!(r#"({a}).{method}({b}).expect("{msg}")"#), Ty::Int));
-                    }
-                }
-                let symbol = match op {
-                    BinaryOp::Add => "+",
-                    BinaryOp::Sub => "-",
-                    BinaryOp::Mul => "*",
-                    BinaryOp::Div => "/",
-                    BinaryOp::Mod => "%",
-                    BinaryOp::Eq => "==",
-                    BinaryOp::Ne => "!=",
-                    BinaryOp::Lt => "<",
-                    BinaryOp::Le => "<=",
-                    BinaryOp::Gt => ">",
-                    BinaryOp::Ge => ">=",
-                    BinaryOp::And => "&&",
-                    BinaryOp::Or => "||",
-                    BinaryOp::Dot => {
-                        return if let Ty::VecR { space, .. } = ta {
-                            Ok((
-                                format!(
-                                    "{{ let rhs = {b}; __poly_rt::dot(&{a}, &{}) }}",
-                                    matrix_vector(self.program.space(space).space.gram(), "rhs")
-                                ),
-                                Ty::Float,
-                            ))
-                        } else {
-                            Err(unsupported("dot operands"))
-                        };
-                    }
-                    BinaryOp::VecAdd | BinaryOp::VecSub | BinaryOp::VecScale => {
-                        let (ty, operator) = match op {
-                            BinaryOp::VecAdd => (ta, "+"),
-                            BinaryOp::VecSub => (ta, "-"),
-                            _ => (tb, "*"),
-                        };
-                        let left = if *op == BinaryOp::VecScale {
-                            "lhs"
-                        } else {
-                            "lhs[i]"
-                        };
-                        let Ty::VecR { dim, .. } = ty else {
-                            return Err(unsupported("vector operation"));
-                        };
-                        return Ok((
-                            format!(
-                                "{{ let lhs = {a}; let rhs = {b}; std::array::from_fn::<f64,{dim},_>(|i| {left} {operator} rhs[i]) }}"
-                            ),
-                            ty,
-                        ));
-                    }
-                };
-                if let (BinaryOp::Add | BinaryOp::Sub, Ty::Coset(id)) = (op, &ta) {
-                    return Ok((
-                        format!(
-                            "__poly_rt::coset_reduce(&({a}).into_iter().zip({b}).map(|(x,y)|x {symbol} y).collect::<Vec<i64>>(),{})",
-                            self.hnf(*id)?
-                        ),
-                        ta,
-                    ));
-                }
-                let ty = if matches!(
-                    op,
-                    BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge
-                        | BinaryOp::And
-                        | BinaryOp::Or
-                ) {
-                    Ty::Bool
+                        Ty::Float,
+                    ))
                 } else {
-                    ta
+                    Err(unsupported("dot operands"))
                 };
-                (format!("(({a}) {symbol} ({b}))"), ty)
             }
+            BinaryOp::VecAdd | BinaryOp::VecSub | BinaryOp::VecScale => {
+                let (ty, operator) = match op {
+                    BinaryOp::VecAdd => (ta, "+"),
+                    BinaryOp::VecSub => (ta, "-"),
+                    _ => (tb, "*"),
+                };
+                let left = if op == BinaryOp::VecScale {
+                    "lhs"
+                } else {
+                    "lhs[i]"
+                };
+                let Ty::VecR { dim, .. } = ty else {
+                    return Err(unsupported("vector operation"));
+                };
+                return Ok((
+                    format!(
+                        "{{ let lhs = {a}; let rhs = {b}; std::array::from_fn::<f64,{dim},_>(|i| {left} {operator} rhs[i]) }}"
+                    ),
+                    ty,
+                ));
+            }
+        };
+        if let (BinaryOp::Add | BinaryOp::Sub, Ty::Coset(id)) = (op, &ta) {
+            return Ok((
+                format!(
+                    "__poly_rt::coset_reduce(&({a}).into_iter().zip({b}).map(|(x,y)|x {symbol} y).collect::<Vec<i64>>(),{})",
+                    self.hnf(*id)?
+                ),
+                ta,
+            ));
+        }
+        let ty = if matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or
+        ) {
+            Ty::Bool
+        } else {
+            ta
+        };
+        Ok((format!("(({a}) {symbol} ({b}))"), ty))
+    }
+
+    fn binding_expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        use ExprKind::{Assert, Call, If, Let, LetParam};
+        Ok(match &expr.kind {
             Let {
                 name, value, body, ..
             } => {
@@ -1157,36 +1337,6 @@ impl Compiler<'_> {
                 let (b, _) = self.in_context(no, else_br, env)?;
                 (format!("if {c} {{ {a} }} else {{ {b} }}"), t)
             }
-            Tuple(items) => {
-                let values = items
-                    .iter()
-                    .map(|e| self.expr(e, env))
-                    .collect::<CodegenResult<Vec<_>>>()?;
-                let (values, types): (Vec<_>, Vec<_>) = values.into_iter().unzip();
-                (
-                    if values.is_empty() {
-                        "()".into()
-                    } else {
-                        format!("({},)", values.join(", "))
-                    },
-                    Ty::Tuple(types),
-                )
-            }
-            TupleField(e, i) => {
-                let (v, Ty::Tuple(types)) = self.expr(e, env)? else {
-                    return Err(unsupported("tuple field"));
-                };
-                (format!("({v}).{i}"), types[*i].clone())
-            }
-            VecCoord { vec, axis } => {
-                let (v, ty) = self.expr(vec, env)?;
-                let v = if matches!(ty, Ty::Index(_) | Ty::Coset(_)) {
-                    self.physical_vector(&v, &ty)?.0
-                } else {
-                    v
-                };
-                (format!("({v})[{axis}]"), Ty::Float)
-            }
             Assert(kind) => (self.assertion(kind, env)?, Ty::Tuple(Vec::new())),
             Call {
                 func,
@@ -1206,18 +1356,25 @@ impl Compiler<'_> {
                         .clone(),
                 )
             }
+            _ => unreachable!("expected a binding expression"),
+        })
+    }
+
+    fn table_expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        use ExprKind::{RecTable, TableFor, TableMatch};
+        match &expr.kind {
             TableFor {
                 var,
                 dom,
                 body,
                 layout,
-            } => self.table(var, dom, layout, Some(body), &[], None, env)?,
+            } => self.table(var, dom, layout, Some(body), &[], None, env),
             TableMatch {
                 var,
                 dom,
                 arms,
                 layout,
-            } => self.table(var, dom, layout, None, arms, None, env)?,
+            } => self.table(var, dom, layout, None, arms, None, env),
             RecTable {
                 name,
                 elem_ty,
@@ -1234,19 +1391,17 @@ impl Compiler<'_> {
                 arms,
                 Some((name, elem_ty, schedule_hint.as_ref())),
                 env,
-            )?,
-            Index { table, index } => {
-                let (value, ty) = self.table_operand(table, env)?;
-                let Ty::Table { dom, elem, .. } = ty else {
-                    return Err(unsupported("table index"));
-                };
-                let key = self.index_key(
-                    &self.program.lattice(self.lattice_id(&dom)).lattice,
-                    index,
-                    env,
-                )?;
-                (format!("({value}).get(&{key}).clone()"), *elem)
-            }
+            ),
+            _ => unreachable!("expected a table expression"),
+        }
+    }
+
+    fn geometry_expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        use ExprKind::{
+            Card, ClosedSum, FacetSum, FourierEval, HausdorffFourierEval, HausdorffVol, LatticeDet,
+            LatticeInvariant, PolyDim, Sum, Vol,
+        };
+        Ok(match &expr.kind {
             Sum { var, dom, body } => {
                 let domain = self.dom(dom)?;
                 let mut inner = env.clone();
@@ -1316,6 +1471,13 @@ impl Compiler<'_> {
                 let kernel = self.register_kernel(compiled, *inverse);
                 (format!("{kernel}(&{v})"), Ty::Complex)
             }
+            _ => unreachable!("expected a geometry expression"),
+        })
+    }
+
+    fn field_expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        use ExprKind::{BandlimitedEval, BandlimitedMake, BandlimitedSamples, BandlimitedScale};
+        Ok(match &expr.kind {
             BandlimitedMake {
                 poly,
                 lattice,
@@ -1360,71 +1522,84 @@ impl Compiler<'_> {
                     ty,
                 )
             }
-            BandlimitedAdd { lhs, rhs, .. } | BandlimitedInner { lhs, rhs } => {
-                let (a, ta) = self.expr(lhs, env)?;
-                let (b, tb) = self.expr(rhs, env)?;
-                let (
-                    Ty::Bandlimited {
-                        poly: p,
-                        lattice,
-                        window: w,
-                    },
-                    Ty::Bandlimited {
-                        poly: q, window: z, ..
-                    },
-                ) = (ta, tb)
-                else {
-                    return Err(unsupported("field pair"));
-                };
-                let window = if w == z {
-                    w
-                } else {
-                    PolyExpr::Intersect(Box::new(w), Box::new(z))
-                };
-                let dom = self.dom(&DomExpr::PolyAtLattice {
-                    poly: window.clone(),
-                    lattice,
-                })?;
-                // Equivalent lattices share canonical basis coordinates.
-                if let BandlimitedAdd { subtract, .. } = &expr.kind {
-                    let poly = if p == q {
-                        p
-                    } else {
-                        PolyExpr::Union(Box::new(p), Box::new(q))
-                    };
-                    let init = self.table_init(&dom, &LayoutHint::Affine, &Ty::Complex)?;
-                    let op = if *subtract { "-" } else { "+" };
-                    let loops = self.loops(
-                        &dom,
-                        None,
-                        None,
-                        &format!(
-                            "samples.set(&k, *lhs.samples.get(&k) {op} *rhs.samples.get(&k));"
-                        ),
-                    )?;
-                    let (field, ty) = self.field(&poly, lattice, &window, "samples", env)?;
-                    (
-                        format!(
-                            "{{ let lhs={a}; let rhs={b}; let mut samples={init}; {loops} {field} }}"
-                        ),
-                        ty,
-                    )
-                } else {
-                    let loops = self.loops(
-                        &dom,
-                        None,
-                        None,
-                        "total = total + *lhs.samples.get(&k) * (*rhs.samples.get(&k)).conj();",
-                    )?;
-                    let det = float(dom.lattice().det_f64()?);
-                    (
-                        format!(
-                            "{{ let lhs={a}; let rhs={b}; let mut total=Complex::ZERO; {loops} total * {det} }}"
-                        ),
-                        Ty::Complex,
-                    )
-                }
+            _ => unreachable!("expected a field expression"),
+        })
+    }
+
+    fn field_pair_expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        use ExprKind::{BandlimitedAdd, BandlimitedInner};
+        let (lhs, rhs, op) = match &expr.kind {
+            BandlimitedAdd { lhs, rhs, subtract } => {
+                (lhs, rhs, Some(if *subtract { "-" } else { "+" }))
             }
+            BandlimitedInner { lhs, rhs } => (lhs, rhs, None),
+            _ => unreachable!("expected field addition or inner product"),
+        };
+        let (a, ta) = self.expr(lhs, env)?;
+        let (b, tb) = self.expr(rhs, env)?;
+        let (
+            Ty::Bandlimited {
+                poly: left_poly,
+                lattice,
+                window: left_window,
+            },
+            Ty::Bandlimited {
+                poly: right_poly,
+                window: right_window,
+                ..
+            },
+        ) = (ta, tb)
+        else {
+            return Err(unsupported("field pair"));
+        };
+        let window = if left_window == right_window {
+            left_window
+        } else {
+            PolyExpr::Intersect(Box::new(left_window), Box::new(right_window))
+        };
+        let dom = self.dom(&DomExpr::PolyAtLattice {
+            poly: window.clone(),
+            lattice,
+        })?;
+        // Equivalent lattices share canonical basis coordinates.
+        Ok(if let Some(op) = op {
+            let poly = if left_poly == right_poly {
+                left_poly
+            } else {
+                PolyExpr::Union(Box::new(left_poly), Box::new(right_poly))
+            };
+            let init = self.table_init(&dom, &LayoutHint::Affine, &Ty::Complex)?;
+            let loops = self.loops(
+                &dom,
+                None,
+                None,
+                &format!("samples.set(&k, *lhs.samples.get(&k) {op} *rhs.samples.get(&k));"),
+            )?;
+            let (field, ty) = self.field(&poly, lattice, &window, "samples", env)?;
+            (
+                format!("{{ let lhs={a}; let rhs={b}; let mut samples={init}; {loops} {field} }}"),
+                ty,
+            )
+        } else {
+            let loops = self.loops(
+                &dom,
+                None,
+                None,
+                "total = total + *lhs.samples.get(&k) * (*rhs.samples.get(&k)).conj();",
+            )?;
+            let det = float(dom.lattice().det_f64()?);
+            (
+                format!(
+                    "{{ let lhs={a}; let rhs={b}; let mut total=Complex::ZERO; {loops} total * {det} }}"
+                ),
+                Ty::Complex,
+            )
+        })
+    }
+
+    fn field_transform_expr(&mut self, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
+        use ExprKind::{BandlimitedModulate, BandlimitedResample};
+        Ok(match &expr.kind {
             BandlimitedResample { field, out_lattice } => {
                 let (f, ty) = self.expr(field, env)?;
                 let Ty::Bandlimited { poly, window, .. } = ty else {
@@ -1493,52 +1668,56 @@ impl Compiler<'_> {
                     },
                 )
             }
-            BandlimitedMulResample {
-                lhs,
-                rhs,
-                out_lattice,
-            } => {
-                let (a, ta) = self.expr(lhs, env)?;
-                let (b, tb) = self.expr(rhs, env)?;
-                let (
-                    Ty::Bandlimited {
-                        poly: p, window: w, ..
-                    },
-                    Ty::Bandlimited {
-                        poly: q, window: z, ..
-                    },
-                ) = (ta, tb)
-                else {
-                    return Err(unsupported("field product"));
-                };
-                let poly = PolyExpr::MinkowskiSum(Box::new(p), Box::new(q));
-                let window = PolyExpr::Intersect(Box::new(w), Box::new(z));
-                let domain = DomExpr::PolyAtLattice {
-                    poly: window.clone(),
-                    lattice: *out_lattice,
-                };
-                let dom = self.dom(&domain)?;
-                let init = self.table_init(&dom, &LayoutHint::Affine, &Ty::Complex)?;
-                let x = matrix_vector(dom.lattice().basis(), "k");
-                let loops = self.loops(
-                    &dom,
-                    None,
-                    None,
-                    &format!("let x = {x}; samples.set(&k,lhs.eval(&x)*rhs.eval(&x));"),
-                )?;
-                let (field, ty) = self.field(&poly, *out_lattice, &window, "samples", env)?;
-                (
-                    format!(
-                        "{{ let lhs={a}; let rhs={b}; let mut samples={init}; {loops} {field} }}"
-                    ),
-                    ty,
-                )
-            }
-            AffApply { .. } | AffIndex { .. } => {
-                return Err(unsupported("morphism codegen not yet implemented"));
-            }
+            _ => unreachable!("expected field resampling or modulation"),
         })
     }
+
+    fn field_product(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        out_lattice: LatticeId,
+        env: &Env,
+    ) -> CodegenResult<Binding> {
+        let (a, ta) = self.expr(lhs, env)?;
+        let (b, tb) = self.expr(rhs, env)?;
+        let (
+            Ty::Bandlimited {
+                poly: left_poly,
+                window: left_window,
+                ..
+            },
+            Ty::Bandlimited {
+                poly: right_poly,
+                window: right_window,
+                ..
+            },
+        ) = (ta, tb)
+        else {
+            return Err(unsupported("field product"));
+        };
+        let poly = PolyExpr::MinkowskiSum(Box::new(left_poly), Box::new(right_poly));
+        let window = PolyExpr::Intersect(Box::new(left_window), Box::new(right_window));
+        let domain = DomExpr::PolyAtLattice {
+            poly: window.clone(),
+            lattice: out_lattice,
+        };
+        let dom = self.dom(&domain)?;
+        let init = self.table_init(&dom, &LayoutHint::Affine, &Ty::Complex)?;
+        let x = matrix_vector(dom.lattice().basis(), "k");
+        let loops = self.loops(
+            &dom,
+            None,
+            None,
+            &format!("let x = {x}; samples.set(&k,lhs.eval(&x)*rhs.eval(&x));"),
+        )?;
+        let (field, ty) = self.field(&poly, out_lattice, &window, "samples", env)?;
+        Ok((
+            format!("{{ let lhs={a}; let rhs={b}; let mut samples={init}; {loops} {field} }}"),
+            ty,
+        ))
+    }
+
     fn in_context(&mut self, context: isl::Set, expr: &Expr, env: &Env) -> CodegenResult<Binding> {
         let saved = std::mem::replace(&mut self.context, context);
         let result = self.expr(expr, env);

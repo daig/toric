@@ -1,6 +1,9 @@
 use isl::Context;
 use poly_codegen::{IntegerExpr as I, Predicate as P, inspect_program, inspect_targets};
-use poly_ir::{ExplainTarget, Program};
+use poly_ir::{
+    AffCoordMode, AffExpr, DomExpr, ExplainTarget, ParamAff, ParamConstraint, ParamDecl,
+    PresburgerExpr, Program,
+};
 use poly_typeck::{CheckedProgram, TypeckOptions, check_program};
 
 fn checked(ctx: &Context, source: &str) -> (Program, CheckedProgram) {
@@ -230,4 +233,124 @@ fn domain_default_layouts() {
             expected.as_deref()
         );
     }
+}
+
+fn line_map(source: &DomExpr, target: &DomExpr, output: PresburgerExpr) -> AffExpr {
+    AffExpr::QuasiAffine {
+        source: source.clone().into(),
+        target: target.clone().into(),
+        param_names: vec![],
+        outputs: vec![output],
+        mode: AffCoordMode::Component,
+    }
+}
+
+#[test]
+fn parametric_aff_declarations_and_filters() {
+    use PresburgerExpr::{Const, Coord, Param, Sub};
+    let ctx = Context::new();
+    let mut p = poly_syntax::parse_program(
+        "dom Line[N: Int] = { [i]: R^1 | 0 <= i < N } @ Z^1;
+         fn count() -> Int { 1 }",
+    )
+    .unwrap();
+    let line = DomExpr::Ref {
+        id: poly_ir::DomId(0),
+        param_args: vec![ParamAff::var("N")],
+    };
+    let mirror = Sub(
+        Sub(Param("N".into()).into(), Const(1.into()).into()).into(),
+        Coord(0).into(),
+    );
+    let id = p.add_aff_constrained(
+        "mirror",
+        vec![ParamDecl::new("N")],
+        vec![ParamConstraint::ge("N", 2)],
+        line.clone(),
+        line.clone(),
+        AffExpr::QuasiAffine {
+            source: line.clone().into(),
+            target: line.into(),
+            param_names: vec!["N".into()],
+            outputs: vec![mirror],
+            mode: AffCoordMode::Component,
+        },
+    );
+    let options = TypeckOptions::default();
+    let c = check_program(&ctx, &p, options).unwrap();
+    let all = inspect_program(&ctx, &p, &c, None, options).unwrap();
+    let out = inspect_program(&ctx, &p, &c, Some("mirror"), options).unwrap();
+    assert_eq!(
+        out,
+        inspect_targets(&ctx, &p, &c, &[ExplainTarget::Aff(id)], options).unwrap()
+    );
+    assert!(
+        out.starts_with("aff mirror[N | N >= 2]: Line[N] -> Line[N]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("injective: true, surjective: true, bijective: true"),
+        "{out}"
+    );
+    assert!(
+        out.contains("when ") && out.contains("=> [-1 + N - i]"),
+        "{out}"
+    );
+    let (before, after) = all.split_once(&out).unwrap();
+    assert!(before.contains("dom Line") && after.contains("fn count"));
+}
+
+#[test]
+fn piecewise_aff_guards_and_declared_ranges() {
+    use PresburgerExpr::{Add, Const, Coord};
+    let ctx = Context::new();
+    let mut p = poly_syntax::parse_program(
+        "dom Line = { [i]: R^1 | 0 <= i < 4 } @ Z^1;
+         dom Left = { [i]: R^1 | 0 <= i < 3 } @ Z^1;
+         dom Last = Line \\ Left;",
+    )
+    .unwrap();
+    let [line, left, last] = [0, 1, 2].map(|i| DomExpr::Ref {
+        id: poly_ir::DomId(i),
+        param_args: vec![],
+    });
+    let step = line_map(&left, &line, Add(Coord(0).into(), Const(1.into()).into()));
+    let wrap = line_map(&last, &line, Const(0.into()));
+    p.add_aff(
+        "east",
+        vec![],
+        line.clone(),
+        line.clone(),
+        AffExpr::Piecewise {
+            source: line.clone().into(),
+            target: line.clone().into(),
+            arms: vec![(left.clone(), step), (last.clone(), wrap)],
+        },
+    );
+    p.add_aff(
+        "embed",
+        vec![],
+        left.clone(),
+        line.clone(),
+        AffExpr::Identity(left.into()),
+    );
+    p.add_aff(
+        "collapse",
+        vec![],
+        line.clone(),
+        last.clone(),
+        line_map(&line, &last, Const(3.into())),
+    );
+    let options = TypeckOptions::default();
+    let c = check_program(&ctx, &p, options).unwrap();
+    let report = |name| inspect_program(&ctx, &p, &c, Some(name), options).unwrap();
+    let out = report("east");
+    assert!(out.contains("lattice coordinates [i]"), "{out}");
+    assert_eq!(out.matches("when ").count(), 2, "{out}");
+    assert!(
+        out.contains("=> [1 + i]") && out.contains("i == 3 => [0]"),
+        "{out}"
+    );
+    assert!(report("embed").contains("injective: true, surjective: false, bijective: false"));
+    assert!(report("collapse").contains("injective: false, surjective: true, bijective: false"));
 }
