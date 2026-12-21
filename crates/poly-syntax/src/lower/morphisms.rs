@@ -1,10 +1,117 @@
-use super::{Kind, Lower, Node, Presburger, Result, SyntaxError, reference};
+use super::{
+    Kind, Lower, Node, Presburger, Result, SyntaxError, expected_layout, param_aff, reference,
+};
 use poly_ir::{
     AffCoordMode, AffDef, AffExpr, AffId, DomExpr, ExplainTarget, Expr, ExprKind, IndexExpr,
-    LatticeId, ParamConstraint, Span, Ty,
+    LatticeId, LayoutHint, ParamAff, ParamConstraint, Span, Ty, format_fiber_param,
 };
+use std::collections::BTreeSet;
 
 type Signature = (DomExpr, DomExpr);
+
+pub(super) struct FiberScope {
+    var: String,
+    dom: DomExpr,
+    dim: usize,
+    param_names: Option<Vec<String>>,
+}
+
+impl FiberScope {
+    fn point(&mut self, serial: &mut usize, reserved: &BTreeSet<String>) -> Vec<ParamAff> {
+        let names = self.param_names.get_or_insert_with(|| {
+            loop {
+                let uid = *serial;
+                *serial += 1;
+                let names: Vec<_> = (0..self.dim)
+                    .map(|axis| format_fiber_param(&self.var, uid, axis))
+                    .collect();
+                if names.iter().all(|name| !reserved.contains(name)) {
+                    break names;
+                }
+            }
+        });
+        names.iter().map(ParamAff::var).collect()
+    }
+
+    fn wrap(self, body: Expr) -> Expr {
+        let Some(param_names) = self.param_names else {
+            return body;
+        };
+        let span = body.span;
+        Expr::with_span(
+            ExprKind::WithIndexParams {
+                index: self.var,
+                dom: Box::new(self.dom),
+                param_names,
+                body: Box::new(body),
+            },
+            span,
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FiberBindings(Vec<(FiberScope, Expr)>);
+
+impl FiberBindings {
+    // A match can use the same affine point in complementary arm domains.
+    // Independent parameters would lose that equality during partition checks.
+    fn affine_point(&mut self, value: &Expr) -> Option<&mut FiberScope> {
+        let ExprKind::AffApply { aff, arg } = &value.kind else {
+            return None;
+        };
+        self.0.iter_mut().find_map(|(scope, previous)| {
+            let ExprKind::AffApply {
+                aff: other,
+                arg: input,
+            } = &previous.kind
+            else {
+                return None;
+            };
+            (aff == other
+                && arg.offset == input.offset
+                && arg.var_terms == input.var_terms
+                && arg.param_terms == input.param_terms)
+                .then_some(scope)
+        })
+    }
+
+    pub(super) fn wrap(self, mut kind: ExprKind, span: Span) -> ExprKind {
+        for (scope, value) in self.0.into_iter().rev() {
+            kind = ExprKind::Let {
+                name: scope.var.clone(),
+                ty: None,
+                value: Box::new(value),
+                body: Box::new(scope.wrap(Expr::with_span(kind, span))),
+            };
+        }
+        kind
+    }
+}
+
+fn check_dim(node: &Node, expected: usize, actual: usize) -> Result<()> {
+    if actual != expected {
+        return Err(node.error(format!(
+            "fiber target expects {expected} coordinates, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+fn make_pullback(table: Expr, outer_aff: AffExpr) -> ExprKind {
+    // Read from the outer view first, then map into the original table.
+    if let ExprKind::Pullback { table, aff } = table.kind {
+        ExprKind::Pullback {
+            table,
+            aff: Box::new(AffExpr::Then(Box::new(outer_aff), aff)),
+        }
+    } else {
+        ExprKind::Pullback {
+            table: Box::new(table),
+            aff: Box::new(outer_aff),
+        }
+    }
+}
 
 // Normalize method and free calls without copying their operand trees.
 fn combinator(n: &Node) -> Option<(&str, &Node, &[Node])> {
@@ -73,14 +180,10 @@ impl Lower {
                 };
             }
         }
-        let old = self.aff_locals.insert(name.clone(), expr);
-        let body = self.block(expected);
-        if let Some(previous) = old {
-            self.aff_locals.insert(name, previous);
-        } else {
-            self.aff_locals.remove(&name);
-        }
-        body
+        self.scoped([(name.as_str(), name.as_str())], |lower| {
+            lower.aff_locals.insert(name.clone(), expr);
+            lower.block(expected)
+        })
     }
 
     fn aff_body(&mut self) -> Result<(Option<Signature>, AffExpr)> {
@@ -270,6 +373,11 @@ impl Lower {
     ) -> Result<(LatticeId, DomExpr)> {
         let aff = Box::new(self.aff_expr(recv)?);
         let (source, target) = self.program.aff_lattices(&aff);
+        if method == "fiber" {
+            let dim = self.program.lattice(target).lattice.dim();
+            let point = self.fiber_point(node, args, dim)?;
+            return Ok((source, DomExpr::Fiber { aff, point }));
+        }
         let dom = Box::new(match (method, args) {
             ("image", []) => self.program.aff_endpoints(&aff).0,
             (_, [sub]) => self.dom(sub)?.1,
@@ -280,6 +388,156 @@ impl Lower {
             (target, DomExpr::Image { aff, dom })
         } else {
             (source, DomExpr::Preimage { aff, dom })
+        })
+    }
+
+    pub(super) fn push_fiber_scope(&mut self, var: &str, dom: &DomExpr) {
+        self.fiber_scopes.push(FiberScope {
+            var: self.locals.ir_name(var).into(),
+            dom: dom.clone(),
+            dim: self.program.lattice(self.dom_lattice(dom)).lattice.dim(),
+            param_names: None,
+        });
+    }
+
+    pub(super) fn finish_fiber_scopes(&mut self, depth: usize, body: Result<Expr>) -> Result<Expr> {
+        self.fiber_scopes
+            .drain(depth..)
+            .rev()
+            .fold(body, |body, scope| body.map(|expr| scope.wrap(expr)))
+    }
+
+    // Only a runtime consumer can bind a computed point. Take its pending
+    // bindings out before lowering the body (which may have domains of its own).
+    pub(super) fn runtime_domain(
+        &mut self,
+        node: &Node,
+        bindings: &mut FiberBindings,
+    ) -> Result<DomExpr> {
+        let outer = self
+            .pending_fiber_bindings
+            .replace(std::mem::take(bindings));
+        let dom = self.dom(node);
+        *bindings = std::mem::replace(&mut self.pending_fiber_bindings, outer)
+            .expect("runtime domain owns a binding list");
+        Ok(dom?.1)
+    }
+
+    fn fiber_var(&self, args: &[Node], coords: &[Node]) -> Option<usize> {
+        let active = |var: &str| {
+            matches!(self.locals.get(var), Some(Ty::Index(_)))
+                && !self.locals.views.contains_key(var)
+        };
+        if let [single] = args
+            && let Some(var) = single.atom()
+            && active(var)
+        {
+            let var = self.locals.ir_name(var);
+            return self.fiber_scopes.iter().rposition(|scope| scope.var == var);
+        }
+        let (var, _) = self.coords.get(coords.first()?.atom()?)?;
+        if !active(var)
+            || !coords.iter().enumerate().all(|(axis, item)| {
+                item.atom()
+                    .and_then(|c| self.coords.get(c))
+                    .is_some_and(|(v, i)| v == var && *i == axis)
+            })
+        {
+            return None;
+        }
+        let var = self.locals.ir_name(var);
+        self.fiber_scopes
+            .iter()
+            .rposition(|scope| scope.var == var && scope.dim == coords.len())
+    }
+
+    fn fiber_point(&mut self, node: &Node, args: &[Node], dim: usize) -> Result<Vec<ParamAff>> {
+        let coords = match args {
+            [
+                Node {
+                    kind: Kind::List(items),
+                    ..
+                },
+            ] => items.as_slice(),
+            _ => args,
+        };
+        if let Some(pos) = self.fiber_var(args, coords) {
+            let scope = &mut self.fiber_scopes[pos];
+            check_dim(node, dim, scope.dim)?;
+            return Ok(scope.point(&mut self.serial, &self.reserved));
+        }
+        if let Ok(point) = coords.iter().map(param_aff).collect::<Result<Vec<_>>>()
+            && point.iter().flat_map(|a| &a.terms).all(|(name, _)| {
+                self.params.iter().any(|p| p.name == *name)
+                    && !self.locals.contains_key(name)
+                    && !self.coords.contains_key(name)
+            })
+        {
+            check_dim(node, dim, point.len())?;
+            return Ok(point);
+        }
+        let [single] = args else {
+            return Err(
+                node.error("fiber expects affine Stage-1 coordinates or a single runtime Index")
+            );
+        };
+        let mut pending = self.pending_fiber_bindings.take().ok_or_else(|| {
+            node.error("a computed fiber point requires a runtime Index inside card, a comprehension or a table match")
+        })?;
+        let result = self.computed_fiber_point(single, dim, &mut pending);
+        self.pending_fiber_bindings = Some(pending);
+        result
+    }
+
+    fn computed_fiber_point(
+        &mut self,
+        node: &Node,
+        dim: usize,
+        pending: &mut FiberBindings,
+    ) -> Result<Vec<ParamAff>> {
+        let value = self.runtime(node, None)?;
+        let Some(Ty::Index(dom)) = self.expr_ty(&value) else {
+            return Err(node.error("fiber expects affine Stage-1 coordinates or a runtime Index"));
+        };
+        check_dim(
+            node,
+            dim,
+            self.program.lattice(self.dom_lattice(&dom)).lattice.dim(),
+        )?;
+        if let Some(scope) = pending.affine_point(&value) {
+            return Ok(scope.point(&mut self.serial, &self.reserved));
+        }
+        let mut scope = FiberScope {
+            var: self.fresh("fib_idx"),
+            dom,
+            dim,
+            param_names: None,
+        };
+        let point = scope.point(&mut self.serial, &self.reserved);
+        pending.0.push((scope, value));
+        Ok(point)
+    }
+
+    pub(super) fn table_morphism(
+        &mut self,
+        name: &str,
+        table: &Node,
+        aff: &Node,
+        expected: Option<&Ty>,
+        layout: Option<LayoutHint>,
+    ) -> Result<ExprKind> {
+        let table = self.runtime(table, None)?;
+        let aff = self.aff_expr(aff)?;
+        if name != "push_add" {
+            return Ok(make_pullback(table, aff));
+        }
+        let layout = layout
+            .or_else(|| expected_layout(expected))
+            .unwrap_or_else(|| self.default_dom_layout(&self.program.aff_endpoints(&aff).1));
+        Ok(ExprKind::PushAdd {
+            table: Box::new(table),
+            aff: Box::new(aff),
+            layout,
         })
     }
 

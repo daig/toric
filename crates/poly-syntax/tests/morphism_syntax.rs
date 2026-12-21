@@ -1,5 +1,9 @@
 use poly_eval::{Value, eval_all_tests_with_max_ops, eval_function};
-use poly_ir::{AffCoordMode, AffExpr, AffId, ExplainTarget, ExprKind, Program, Ty};
+use poly_geom::Complex;
+use poly_ir::{
+    AffCoordMode, AffExpr, AffId, DomExpr, ExplainTarget, ExprKind, LayoutHint, ParamAff, Program,
+    Ty,
+};
 use poly_syntax::{format_source, parse_program, render_type_error};
 use poly_typeck::{TypeckOptions, check_program};
 
@@ -477,4 +481,671 @@ fn project() -> Int {
 }",
     );
     assert_eq!(run(&p, "project", &[]), Value::Int(2));
+}
+
+const VIEWS: &str = r"
+dom A = [0..8] @ Z^1;
+dom B = [0..7] @ Z^1;
+dom C = [0..4] @ Z^1;
+aff f: B -> A = [k] -> [k+1];
+aff g: C -> B = [k] -> [2*k];
+";
+
+#[test]
+fn contravariant_view_aliases_are_direct_reads() {
+    let source = format!(
+        r"{VIEWS}
+fn fused(a:A => Int) -> Int {{
+    let v = a.at(f);
+    let w = v.at(g);
+    sum p in C => w[p]
+}}
+fn step(p:Index<C>) -> Index<B> {{ g(p) }}
+fn probe() -> (Int,Int,Int,Int,Int) {{
+    let a = for k in A => k.0 * 10;
+    let v = pullback(a, f);
+    let x = sum p in C => a[f(g(p))];
+    let y = sum p in C => v[g(p)];
+    let z = sum p in C => v[step(p)];
+    let h = sum [i] in [1..5] @ Z^1 => v[2*i-2];
+    (fused(a), x, y, z, h)
+}}"
+    );
+    let program = checked(&source);
+    for p in [&parse_program(&source).unwrap(), &program] {
+        let ExprKind::Sum { body, .. } = &p.function("fused").unwrap().body.kind else {
+            panic!("view aliases should leave only the reduction")
+        };
+        let ExprKind::AffIndex { table, aff, .. } = &body.kind else {
+            panic!("expected a fused read")
+        };
+        assert!(matches!(&table.kind, ExprKind::Var(name) if name == "a"));
+        let AffExpr::Then(first, second) = aff.as_ref() else {
+            panic!("expected g then f")
+        };
+        assert!(matches!(**first, AffExpr::Ref { id: AffId(1), .. }));
+        assert!(matches!(**second, AffExpr::Ref { id: AffId(0), .. }));
+    }
+    assert_eq!(
+        run(&program, "probe", &[]),
+        Value::Tuple(vec![Value::Int(160); 5])
+    );
+}
+
+#[test]
+fn view_source_is_evaluated_once() {
+    let source = format!(
+        r"{VIEWS}
+fn twice(p:Index<B>, q:Index<B>) -> Int {{
+    let v = (for k in A => k.0 * 10).at(f);
+    v[p] + v[q]
+}}
+fn probe() -> Int {{ twice(g(1),g(3)) }}"
+    );
+    let program = checked(&source);
+    for p in [&parse_program(&source).unwrap(), &program] {
+        let ExprKind::Let {
+            name, value, body, ..
+        } = &p.function("twice").unwrap().body.kind
+        else {
+            panic!("missing source binding")
+        };
+        assert!(name.starts_with("__poly_view_src_"));
+        assert!(matches!(value.kind, ExprKind::TableFor { .. }));
+        let ExprKind::Binary(_, left, right) = &body.kind else {
+            panic!("expected two reads")
+        };
+        for read in [left, right] {
+            assert!(matches!(&read.kind, ExprKind::AffIndex { table, .. }
+                if matches!(&table.kind, ExprKind::Var(src) if src == name)));
+        }
+    }
+    assert_eq!(run(&program, "probe", &[]), Value::Int(100));
+}
+
+#[test]
+fn returning_or_annotating_a_view_materializes_it() {
+    let source = format!(
+        r"{VIEWS}
+fn view(a:A => Int) -> B => Int {{ a.at(f) }}
+fn free(a:A => Int) -> B => Int {{ pullback(a, f) }}
+fn typed(a:A => Int) -> Int {{
+    let v:B => Int = a.at(f);
+    v[1]
+}}
+fn probe() -> Int {{
+    let a = for k in A => k.0 * 10;
+    view(a)[2] + free(a)[6] + typed(a)
+}}"
+    );
+    let raw = parse_program(&source).unwrap();
+    let program = checked(&source);
+    for name in ["view", "free"] {
+        assert!(matches!(
+            raw.function(name).unwrap().body.kind,
+            ExprKind::Pullback { .. }
+        ));
+        assert!(matches!(
+            program.function(name).unwrap().body.kind,
+            ExprKind::TableFor { .. }
+        ));
+    }
+    assert!(matches!(&program.function("typed").unwrap().body.kind,
+        ExprKind::Let { value, .. } if matches!(value.kind, ExprKind::TableFor { .. })));
+    assert_eq!(run(&program, "probe", &[]), Value::Int(120));
+}
+
+#[test]
+fn view_reads_preserve_causal_wavefront_dependencies() {
+    let p = checked(
+        r"
+dom Grid[N:Int] = [0..N]^2 @ Z^2;
+dom Step[N:Int] = [1..N]^2 @ Z^2;
+dom Base[N:Int] = Grid \ Step;
+aff west[N:Int]: Step -> Grid = [i,j] -> [i-1,j];
+aff south[N:Int]: Step -> Grid = [i,j] -> [i,j-1];
+fn paths[N:Int | N>=1]() -> Int {
+    rec dp: Grid => Int = match p in Grid {
+        | Base => 1,
+        | Step => let west_dp = dp.at(west); west_dp[p] + dp.at(south)[p],
+    };
+    dp[N-1,N-1]
+}",
+    );
+    for (n, expected) in [(1, 1), (4, 20), (6, 252)] {
+        assert_eq!(run(&p, "paths", &[n]), Value::Int(expected));
+    }
+}
+
+#[test]
+fn view_names_are_lexically_scoped() {
+    let p = checked(&format!(
+        r"{VIEWS}
+fn probe() -> (Int,Int,Int,Int,Int,Int,Int,Int) {{
+    let a = for k in A => k.0;
+    let v = a.at(f);
+    let scalar = {{ let v = 42; v }};
+    let typed = {{ let v: Int = 9; v }};
+    let pair = {{ let (v, w) = (4, 3); v + w }};
+    let param = {{ let #[param] v = 3; v }};
+    let total = sum v in C => v.0;
+    let coords = sum [v] in C => v;
+    let t = match v in C {{ | C => v.0 }};
+    (scalar, typed, pair, param, total, coords, t[2], v[3])
+}}"
+    ));
+    let expected = [42, 9, 7, 3, 6, 6, 2, 4]
+        .into_iter()
+        .map(Value::Int)
+        .collect();
+    assert_eq!(run(&p, "probe", &[]), Value::Tuple(expected));
+}
+
+// Include N in the declared target even for N < 2 so Slice is defined for every Int.
+const ADD: &str = r"
+dom Grid[N:Int] = [0..N]^2 @ Z^2;
+dom SumDom[N:Int] = ([0..2*N-1] @ Z^1) | ([N..N+1] @ Z^1);
+aff add[N:Int]: Grid -> SumDom = [i,j] -> [i+j];
+dom Slice[N:Int] = add[N].fiber([N]);
+";
+
+#[test]
+fn diagonal_slices_and_vector_partition_counts() {
+    let p = checked(&format!(
+        r"{ADD}
+fn slice[N:Int]() -> (Int,Int) {{ (card(Slice[N]),card(add[N].fiber(N))) }}
+fn counts[N:Int | N>=2]() -> SumDom[N] => Int {{
+    for y in SumDom[N] => card(add[N].fiber(y))
+}}"
+    ));
+    assert!(
+        matches!(&p.doms[2].expr, DomExpr::Fiber { point, .. } if point == &[ParamAff::var("N")])
+    );
+    for n in [2, 4, 7] {
+        assert_eq!(
+            run(&p, "slice", &[n]),
+            Value::Tuple(vec![Value::Int(n - 1); 2])
+        );
+        let Value::Table(t) = run(&p, "counts", &[n]) else {
+            panic!("expected partition counts")
+        };
+        assert_eq!(t.len(), (2 * n - 1) as usize);
+        for y in 0..2 * n - 1 {
+            assert_eq!(t.get(&[y]), Some(&Value::Int(n - (n - 1 - y).abs())));
+        }
+    }
+}
+
+#[test]
+fn fibers_share_a_single_promotion_per_binder() {
+    let source = format!(
+        r"{ADD}
+aff first[N:Int | N>=2]: Grid -> SumDom = [i,j] -> [i];
+fn count[N:Int | N>=2](y:Index<SumDom>) -> Int {{
+    card(add.fiber(y)) + card(first.fiber(y))
+}}
+fn probe[N:Int | N>=2]() -> Int {{
+    let y = add(0,1);
+    card(add.fiber(y)) + count(y)
+}}"
+    );
+    let raw = parse_program(&source).unwrap();
+    let ExprKind::WithIndexParams {
+        index,
+        param_names,
+        body,
+        ..
+    } = &raw.function("count").unwrap().body.kind
+    else {
+        panic!("expected a function argument promotion")
+    };
+    assert_eq!(index, "y");
+    assert_eq!(param_names.len(), 1);
+    let ExprKind::Binary(_, lhs, rhs) = &body.kind else {
+        panic!("expected the sum directly inside the promotion")
+    };
+    for term in [lhs, rhs] {
+        assert!(
+            matches!(&term.kind, ExprKind::Card(DomExpr::Fiber { point, .. })
+            if point == &[ParamAff::var(&param_names[0])])
+        );
+    }
+    assert!(matches!(&raw.function("probe").unwrap().body.kind,
+        ExprKind::Let { body, .. } if matches!(body.kind, ExprKind::WithIndexParams { .. })));
+    assert_eq!(run(&checked(&source), "probe", &[5]), Value::Int(9));
+}
+
+const CLAMP: &str = r"
+dom Grid[N:Int] = [0..N]^2 @ Z^2;
+dom Halo[N:Int] = [0..N+1,0..N] @ Z^2;
+dom Right[N:Int] = Halo \ Grid;
+aff clamp[N:Int | N>=1]: Halo -> Grid = match [i,j] in Halo {
+    | Grid => [i,j],
+    | Right => [N-1,j],
+};
+";
+
+#[test]
+fn destructured_fiber_coordinates_must_be_the_complete_ordered_pattern() {
+    let source = format!(
+        r"{CLAMP}
+fn weights[N:Int | N>=1]() -> Grid => (Int,Int) {{
+    let src = for [i,j] in Halo => 10*i+j;
+    for [i,j] in Grid[N] => {{
+        let total = sum u in clamp[N].fiber([i,j]) => src[u];
+        (total,card(clamp.fiber(i,j)))
+    }}
+}}"
+    );
+    let p = checked(&source);
+    let Value::Table(t) = run(&p, "weights", &[3]) else {
+        panic!("expected weights")
+    };
+    for (point, total, count) in [([1, 2], 12, 1), ([2, 1], 52, 2)] {
+        let expected = Value::Tuple(vec![Value::Int(total), Value::Int(count)]);
+        assert_eq!(t.get(&point), Some(&expected));
+    }
+    for bad in ["[j,i]", "[i,i]", "[i]", "[i+1,j]"] {
+        let errors = parse_program(&source.replace("[i,j])", &format!("{bad})"))).unwrap_err();
+        assert!(errors[0].message.contains("fiber"), "{errors:?}");
+    }
+}
+
+#[test]
+fn each_match_arm_promotes_its_refined_domain() {
+    let source = r"
+dom Grid[N:Int] = [0..N]^2 @ Z^2;
+dom Interior[N:Int] = [1..N-1]^2 @ Z^2;
+dom Edge[N:Int] = Grid \ Interior;
+aff inner_only[N:Int] = Aff::id(Interior);
+fn probe[N:Int | N>=3]() -> Grid => Int {
+    let t = for [i,j] in Grid => i*10+j;
+    match y in Grid[N] {
+        | Edge[N] => 0,
+        | Interior[N] => sum x in inner_only[N].fiber(y) => t[x],
+    }
+}";
+    let raw = parse_program(source).unwrap();
+    let ExprKind::Let { body, .. } = &raw.function("probe").unwrap().body.kind else {
+        panic!()
+    };
+    let ExprKind::TableMatch { arms, .. } = &body.kind else {
+        panic!()
+    };
+    assert!(matches!(arms[0].1.kind, ExprKind::IntLit(0)));
+    assert!(matches!(&arms[1].1.kind, ExprKind::WithIndexParams { dom, .. } if **dom == arms[1].0));
+    let Value::Table(t) = run(&checked(source), "probe", &[5]) else {
+        panic!()
+    };
+    assert_eq!(t.get(&[0, 2]), Some(&Value::Int(0)));
+    assert_eq!(t.get(&[3, 2]), Some(&Value::Int(32)));
+}
+
+#[test]
+fn computed_points_bind_at_their_domain_consumer() {
+    let source = r"
+dom Line = [0..5] @ Z^1;
+dom Left = [0..4] @ Z^1;
+dom Right = [1..5] @ Z^1;
+aff east: Left -> Right = [i] -> [i+1];
+aff west: Right -> Line = [i] -> [i-1];
+fn probe() -> Left => (Int,Int,Int) {
+    for p in Left => (
+        card(west.fiber(east(p))),
+        sum x in west.fiber(east(p)) => x.0,
+        card(west.fiber(east(p)) | west.fiber(Aff::id(Line)(0)))
+    )
+}";
+    let p = checked(source);
+    let ExprKind::TableFor { body, .. } = &p.function("probe").unwrap().body.kind else {
+        panic!()
+    };
+    let ExprKind::Tuple(items) = &body.kind else {
+        panic!()
+    };
+    for item in items {
+        let ExprKind::Let {
+            name, value, body, ..
+        } = &item.kind
+        else {
+            panic!()
+        };
+        assert!(matches!(value.kind, ExprKind::AffApply { .. }));
+        assert!(matches!(&body.kind, ExprKind::WithIndexParams { index, .. } if name == index));
+    }
+    let Value::Table(t) = run(&p, "probe", &[]) else {
+        panic!()
+    };
+    for i in 0..4 {
+        let hit = i < 3;
+        let expected = [
+            i64::from(hit),
+            if hit { i + 2 } else { 0 },
+            1 + i64::from(hit),
+        ];
+        assert_eq!(
+            t.get(&[i]),
+            Some(&Value::Tuple(
+                expected.into_iter().map(Value::Int).collect()
+            ))
+        );
+    }
+}
+
+#[test]
+fn closed_fiber_sums_use_outer_and_inner_coordinates() {
+    let p = checked(&format!(
+        r"{ADD}
+fn weights[N:Int | N>=2]() -> SumDom => (Int, Complex) {{
+    for y in SumDom[N] => (
+        closed_sum x in add[N].fiber(y) => x.0 + y.0,
+        closed_sum x in add[N].fiber(y) => exp_i(0.25 * float(x.0 - x.1 + y.0))
+    )
+}}"
+    ));
+    let Value::Table(t) = run(&p, "weights", &[6]) else {
+        panic!()
+    };
+    for y in 0..11 {
+        let mut polynomial = 0;
+        let mut phase = Complex::ZERO;
+        for i in 0..6 {
+            let j = y - i;
+            if (0..6).contains(&j) {
+                polynomial += i + y;
+                phase = phase + Complex::exp_i(0.25 * (i - j + y) as f64);
+            }
+        }
+        let Some(Value::Tuple(values)) = t.get(&[y]) else {
+            panic!()
+        };
+        assert_eq!(values[0], Value::Int(polynomial));
+        let Value::Complex(actual) = values[1] else {
+            panic!()
+        };
+        assert!((actual - phase).norm() < 1e-10, "phase at {y}");
+    }
+}
+
+#[test]
+fn fiber_predecessors_drive_the_recurrence_schedule() {
+    let p = checked(
+        r"
+dom Grid[N:Int] = [0..N] @ Z^1;
+dom Base[N:Int] = [0..1] @ Z^1;
+dom Step[N:Int] = [1..N] @ Z^1;
+dom Prev[N:Int] = [0..N-1] @ Z^1;
+aff step_to[N:Int]: Prev -> Step = [i] -> [i+1];
+fn chain[N:Int | N>=1]() -> Int {
+    rec dp: Grid => Int = match p in Grid[N] {
+        | Base[N] => 1,
+        | Step[N] => sum q in step_to[N].fiber(p) => dp[q],
+    };
+    sum p in Grid => dp[p]
+}",
+    );
+    for n in [1, 3, 8] {
+        assert_eq!(run(&p, "chain", &[n]), Value::Int(n));
+    }
+}
+
+#[test]
+fn ragged_fiber_tables_cannot_escape() {
+    let error = diagnostic(&format!(
+        r"{ADD}
+fn ragged[N:Int | N>=2]() -> SumDom => Grid => Int {{
+    for y in SumDom[N] => for x in add[N].fiber(y) => x.0
+}}"
+    ));
+    assert!(error.contains("fiber-dependent type"), "{error}");
+    assert!(
+        error.contains("cannot escape promoted index `y`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn invalid_fiber_arguments_and_call_arities_fail_in_syntax() {
+    for (bad, message) in [
+        ("dom D = f.fiber();", "expects 1 coordinates, got 0"),
+        ("dom D = f.fiber([]);", "expects 1 coordinates, got 0"),
+        ("dom D = f.fiber(0,1);", "expects 1 coordinates, got 2"),
+        ("dom D = f.fiber(g(0));", "runtime Index"),
+        ("static_assert!(subset(f.fiber(g(0)),B));", "runtime Index"),
+        (
+            "fn bad(y:Index<[0..2]^2 @ Z^2>) -> Int { card(f.fiber(y)) }",
+            "expects 1 coordinates, got 2",
+        ),
+        (
+            "fn bad() -> Int { card(f.fiber(Aff::id([0..2]^2 @ Z^2)(0,1))) }",
+            "expects 1 coordinates, got 2",
+        ),
+        (
+            "fn bad(y:Index<A>) -> Int { let y = 5; card(f.fiber(y)) }",
+            "runtime Index",
+        ),
+        ("fn bad(a:A => Int) -> Int { pullback(a) }", "two arguments"),
+        (
+            "fn bad(a:A => Int) -> Int { a.at(f,g) }",
+            "one morphism argument",
+        ),
+        (
+            "fn bad(a:A => Int) -> Int { push_add(a,f,g) }",
+            "two arguments",
+        ),
+        (
+            "fn bad(a:A => Int) -> Int { a.push_add() }",
+            "one morphism argument",
+        ),
+    ] {
+        let errors = parse_program(&format!("{VIEWS}{bad}")).unwrap_err();
+        assert!(errors[0].message.contains(message), "{bad}: {errors:?}");
+    }
+}
+
+fn check_tests(source: &str) {
+    let p = checked(source);
+    let results = eval_all_tests_with_max_ops(&isl::Context::new(), &p, 1_000_000);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1.is_ok(), "{results:?}");
+}
+
+#[test]
+fn clamped_stencil_and_push_add_are_adjoint() {
+    check_tests(&format!(
+        r#"{CLAMP}
+test "clamp adjoint" {{
+    let u = for [i,j] in Grid[4] => 0.25 * float(1+i-2*j);
+    let v = for [i,j] in Halo[4] => 0.5 * float(3*i+j);
+    let adj = v.push_add(clamp[4]);
+    let lhs = sum p in Halo[4] => u.at(clamp[4])[p] * v[p];
+    let rhs = sum q in Grid[4] => u[q] * adj[q];
+    assert_near!(lhs,rhs);
+    assert_near!(adj[3,1], v[3,1]+v[4,1]);
+}}
+"#
+    ));
+}
+
+#[test]
+fn stride_push_add_zero_fills_and_honors_layout() {
+    let source = r#"
+dom Small = [0..4] @ Z^1;
+dom Large = [0..8] @ Z^1;
+aff stride: Small -> Large = [i] -> [2*i];
+fn hinted(v:Small => Float) -> #[layout(packed)] Large => Float { push_add(v,stride) }
+fn explicit(v:Small => Float) -> #[layout(packed)] Large => Float {
+    let result = #[layout(packed)] v.push_add(stride);
+    result
+}
+test "stride adjoint" {
+    let u = for [i] in Large => float(i*i+1);
+    let v = for [j] in Small => float(2*j+1);
+    let a = explicit(v);
+    let b = hinted(v);
+    let lhs = sum x in Small => pullback(u,stride)[x] * v[x];
+    let rhs = sum y in Large => u[y] * a[y];
+    assert_near!(lhs,rhs);
+    assert_near!(a[3],0.0);
+    assert_near!(b[7],0.0);
+    assert_near!(a[6],v[3]);
+    assert_near!(b[4],v[2]);
+}
+"#;
+    let raw = parse_program(source).unwrap();
+    let ExprKind::Let { value, .. } = &raw.function("explicit").unwrap().body.kind else {
+        panic!()
+    };
+    for expr in [value.as_ref(), &raw.function("hinted").unwrap().body] {
+        assert!(matches!(
+            expr.kind,
+            ExprKind::PushAdd {
+                layout: LayoutHint::Packed,
+                ..
+            }
+        ));
+    }
+    check_tests(source);
+}
+
+#[test]
+fn formatting_table_morphisms_and_fibers_is_idempotent() {
+    let source = r"
+dom D=[0..4]@Z^1; aff f=Aff::id(D);dom S=f . fiber ( [ 2 ] );
+fn test_fmt(t:D=>Int)->Int{
+let a=t . at ( f );let b=pullback ( t , f );
+let c=#[layout(packed)] t . push_add ( f );let d=push_add ( t , f );
+sum y in D=>a[y]+b[y]+c[y]+d[y]+card(f . fiber ( y ))}";
+    let formatted = format_source(source).unwrap();
+    let expected = r"dom D = [0..4] @ Z^1;
+aff f = Aff::id(D);
+dom S = f.fiber([2]);
+fn test_fmt(t: D => Int) -> Int {
+    let a = t.at(f);
+    let b = pullback(t, f);
+    let c = #[layout(packed)] t.push_add(f);
+    let d = push_add(t, f);
+    sum y in D => a[y] + b[y] + c[y] + d[y] + card(f.fiber(y))
+}
+";
+    assert_eq!(formatted, expected);
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    checked(&formatted);
+}
+
+#[test]
+fn empty_points_are_valid_for_zero_dimensional_targets() {
+    let p = checked(
+        r"
+lattice Unit = Lattice::from_cols([]);
+dom Point = conv([]) @ Unit;
+dom Line = [0..4] @ Z^1;
+aff collapse: Line -> Point = [i] -> [];
+fn sizes() -> (Int, Int) { (card(collapse.fiber()), card(collapse.fiber([]))) }
+",
+    );
+    assert_eq!(run(&p, "sizes", &[]), Value::Tuple(vec![Value::Int(4); 2]));
+}
+
+#[test]
+fn a_view_keeps_its_source_when_the_source_name_is_rebound() {
+    let p = checked(&format!(
+        r"{VIEWS}
+fn capture(a:A => Int) -> (Int,Int) {{
+    let v = a.at(f);
+    let inner = {{ let a = for k in A => 0; v[0] + a[0] }};
+    (inner, sum a in C => v[g(a)])
+}}
+fn probe() -> (Int,Int) {{ capture(for k in A => k.0) }}"
+    ));
+    assert_eq!(
+        run(&p, "probe", &[]),
+        Value::Tuple(vec![Value::Int(1), Value::Int(16)])
+    );
+}
+
+#[test]
+fn layout_annotation_materializes_a_view_and_push_add_defaults_to_its_target() {
+    let source = r"
+#[layout(packed)] dom Target = [0..5] @ Z^1;
+dom Source = [0..4] @ Z^1;
+aff shift: Source -> Target = [x] -> [x+1];
+fn pushed(t:Source => Int) -> Int {
+    let u = t.push_add(shift);
+    u[3]
+}
+fn materialize(t:Target => Int) -> Int {
+    #[layout(packed)] let v = t.at(shift);
+    v[1] + pushed(v)
+}
+fn probe() -> Int { materialize(for k in Target => k.0) }
+";
+    let raw = parse_program(source).unwrap();
+    let ExprKind::Let { value, .. } = &raw.function("pushed").unwrap().body.kind else {
+        panic!("missing pushforward")
+    };
+    assert!(matches!(
+        value.kind,
+        ExprKind::PushAdd {
+            layout: LayoutHint::Packed,
+            ..
+        }
+    ));
+    let p = checked(source);
+    let ExprKind::Let { value, .. } = &p.function("materialize").unwrap().body.kind else {
+        panic!("missing materialization")
+    };
+    assert!(matches!(
+        value.kind,
+        ExprKind::TableFor {
+            layout: LayoutHint::Packed,
+            ..
+        }
+    ));
+    assert_eq!(run(&p, "probe", &[]), Value::Int(5));
+}
+
+#[test]
+fn computed_fibers_stay_with_nested_consumers_and_match_arms() {
+    let source = r"
+dom D = [0..4] @ Z^1;
+aff id = Aff::id(D);
+aff rev: D -> D = [i] -> [3-i];
+fn probe() -> D => (Int,Int,Int) {
+    for p in D => {
+        let t = match x in D {
+            | id.fiber(rev(p)) => 1,
+            | D \ id.fiber(rev(p)) => 0,
+        };
+        let inner = sum y in id.fiber(rev(p)) => card(id.fiber(rev(y)));
+        let both = closed_sum y in id.fiber(rev(p)) => y.0;
+        (t[p],inner,both)
+    }
+}";
+    let Value::Table(t) = run(&checked(source), "probe", &[]) else {
+        panic!()
+    };
+    for p in 0..4 {
+        let expected = Value::Tuple(vec![Value::Int(0), Value::Int(1), Value::Int(3 - p)]);
+        assert_eq!(t.get(&[p]), Some(&expected));
+    }
+}
+
+#[test]
+fn affine_parameter_points_and_nested_index_shadowing() {
+    let source = format!(
+        r"{ADD}
+aff id[N:Int] = Aff::id(Grid);
+dom Corner[N:Int | N>=1] = id[2*N].fiber([2*N-1,0]);
+fn outer[N:Int | N>=2](y:Index<SumDom>) -> (Int,Int,Int) {{
+    let inner = {{
+        let y:Index<SumDom> = add(1,0);
+        card(add.fiber(y))
+    }};
+    (inner, card(add.fiber(y)), sum p in Corner[N] => p.0)
+}}
+fn probe() -> (Int,Int,Int) {{ outer[5](add[5](2,2)) }}"
+    );
+    let expected = [2, 5, 9].into_iter().map(Value::Int).collect();
+    assert_eq!(run(&checked(&source), "probe", &[]), Value::Tuple(expected));
 }

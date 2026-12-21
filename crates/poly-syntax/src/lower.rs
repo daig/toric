@@ -4,6 +4,7 @@ mod morphisms;
 mod scalars;
 use crate::SyntaxError;
 use crate::parser::{Kind, Node, Parser, Result};
+use morphisms::{FiberBindings, FiberScope};
 use poly_geom::{
     AmbientSpace, Complex, ConstraintRel, Lattice, ParamHalfSpace, Rat, RatMat, RatVec,
 };
@@ -13,7 +14,7 @@ use poly_ir::{
     LayoutHint, ParamAff, ParamConstraint, ParamDecl, ParamStaticAssert, PolyDef, PolyExpr, PolyId,
     PresburgerExpr, PresburgerPred, Program, ScheduleHint, SpaceDef, SpaceId, Span, Ty, UnaryOp,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub(crate) fn parse(
     parser: Parser,
@@ -29,7 +30,9 @@ pub(crate) fn parse(
         errors,
         program: std::mem::take(program),
         params: Vec::new(),
-        locals: BTreeMap::new(),
+        locals: Locals::default(),
+        fiber_scopes: Vec::new(),
+        pending_fiber_bindings: None,
         coset_sum_vars: BTreeMap::new(),
         coords: BTreeMap::new(),
         poly_locals: BTreeMap::new(),
@@ -64,12 +67,48 @@ struct Lower {
     parser: Parser,
     program: Program,
     params: Vec<ParamDecl>,
-    locals: BTreeMap<String, Ty>,
+    locals: Locals,
+    fiber_scopes: Vec<FiberScope>,
+    pending_fiber_bindings: Option<FiberBindings>,
     coset_sum_vars: BTreeMap<String, CosetId>,
     coords: BTreeMap<String, (String, usize)>,
     poly_locals: BTreeMap<String, (SpaceId, PolyId)>,
     aff_locals: BTreeMap<String, AffExpr>,
     kernels: BTreeMap<String, Kernel>,
+}
+
+// Keep aliases in the same snapshot as types, including for destructuring lets.
+#[derive(Clone, Default)]
+struct Locals {
+    types: BTreeMap<String, Ty>,
+    views: HashMap<String, (String, AffExpr)>,
+    renames: BTreeMap<String, String>,
+}
+
+impl Locals {
+    fn ir_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.renames.get(name).map_or(name, String::as_str)
+    }
+
+    fn get(&self, name: &str) -> Option<&Ty> {
+        self.types.get(self.ir_name(name))
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some() || self.views.contains_key(name)
+    }
+
+    fn insert(&mut self, name: String, ty: Ty) {
+        self.views.remove(&name);
+        let name = self.renames.get(&name).cloned().unwrap_or(name);
+        self.types.insert(name, ty);
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.views.remove(name);
+        self.renames.remove(name);
+        self.types.remove(name);
+    }
 }
 
 // Space, polytope, inverse transform, Hausdorff measure.
@@ -827,12 +866,12 @@ impl Lower {
         (self.coset_sum_vars.contains_key(name)
             && !self.coords.contains_key(name)
             && matches!(self.locals.get(name), Some(Ty::Coset(_))))
-        .then(|| name.to_owned())
+        .then(|| self.locals.ir_name(name).to_owned())
     }
     fn dom(&mut self, n: &Node) -> Result<(LatticeId, DomExpr)> {
         if let Kind::Call(base, args) = &n.kind
             && let Kind::Field(recv, method) = &base.kind
-            && matches!(method.as_str(), "image" | "preimage")
+            && matches!(method.as_str(), "image" | "preimage" | "fiber")
         {
             return self.aff_domain(n, recv, method, args);
         }
@@ -1112,11 +1151,64 @@ impl Lower {
     }
     fn clear_locals(&mut self) {
         self.coset_sum_vars.clear();
-        self.locals.clear();
+        self.locals = Locals::default();
+        self.fiber_scopes.clear();
+        self.pending_fiber_bindings = None;
         self.coords.clear();
         self.poly_locals.clear();
         self.aff_locals.clear();
         self.kernels.clear();
+    }
+
+    // Keep an expanded view referring to its original table if another
+    // runtime binder reuses the table's name.
+    fn binder_name(&mut self, name: &str) -> String {
+        if self.locals.views.values().any(|(src, _)| src == name) {
+            self.fresh("shadow")
+        } else {
+            name.into()
+        }
+    }
+
+    // Shadow just the affected names. Promotions requested for other indices
+    // while lowering this scope must remain visible to the enclosing binder.
+    fn scoped<'a, T>(
+        &mut self,
+        names: impl IntoIterator<Item = (&'a str, &'a str)>,
+        lower: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut saved = Vec::new();
+        for (name, ir_name) in names {
+            let rename = self.locals.renames.remove(name);
+            if name != ir_name {
+                self.locals.renames.insert(name.into(), ir_name.into());
+            }
+            let ty = self.locals.types.remove(ir_name);
+            let view = self.locals.views.remove(name);
+            let coord = self.coords.remove(name);
+            let coset = self.coset_sum_vars.remove(name);
+            let kernel = self.kernels.remove(name);
+            let aff = self.aff_locals.remove(name);
+            let poly = self.poly_locals.remove(name);
+            saved.push(move |lower: &mut Self| {
+                restore(&mut lower.locals.renames, name, rename);
+                restore(&mut lower.locals.types, ir_name, ty);
+                lower.locals.views.remove(name);
+                if let Some(view) = view {
+                    lower.locals.views.insert(name.into(), view);
+                }
+                restore(&mut lower.coords, name, coord);
+                restore(&mut lower.coset_sum_vars, name, coset);
+                restore(&mut lower.kernels, name, kernel);
+                restore(&mut lower.aff_locals, name, aff);
+                restore(&mut lower.poly_locals, name, poly);
+            });
+        }
+        let result = lower(self);
+        for restore_names in saved.into_iter().rev() {
+            restore_names(self);
+        }
+        result
     }
 
     fn layout_hint(&mut self, hint: &Node) -> Result<LayoutHint> {
@@ -1509,9 +1601,15 @@ impl Lower {
             }
         }
         self.parser.expect("{")?;
-        let body = self.block(Some(&ret_ty))?;
+        for arg in &args {
+            if let Ty::Index(dom) = &arg.ty {
+                self.push_fiber_scope(&arg.name, dom);
+            }
+        }
+        let body = self.block(Some(&ret_ty));
+        let body = self.finish_fiber_scopes(0, body)?;
         self.parser.expect("}")?;
-        self.locals.clear();
+        self.clear_locals();
         self.program.add_function(FuncDef {
             name,
             params: self.params.clone(),
@@ -1538,32 +1636,14 @@ impl Lower {
         self.parser.expect("=")?;
         let value = self.value(Some(&Ty::Int))?;
         self.parser.expect(";")?;
-        let saved = (
-            self.params.clone(),
-            self.locals.clone(),
-            self.coords.clone(),
-            self.poly_locals.clone(),
-            self.kernels.clone(),
-            self.coset_sum_vars.clone(),
-        );
-        self.locals.remove(&name);
-        self.coords.remove(&name);
-        self.poly_locals.remove(&name);
-        self.kernels.remove(&name);
-        self.coset_sum_vars.remove(&name);
         self.params.push(ParamDecl {
             name: name.clone(),
             span,
         });
-        let body = self.block(expected);
-        (
-            self.params,
-            self.locals,
-            self.coords,
-            self.poly_locals,
-            self.kernels,
-            self.coset_sum_vars,
-        ) = saved;
+        let body = self.scoped([(name.as_str(), name.as_str())], |lower| {
+            lower.block(expected)
+        });
+        self.params.pop();
         Ok(Expr::with_span(
             ExprKind::LetParam {
                 name,
@@ -1610,49 +1690,26 @@ impl Lower {
         }
         if has_let {
             let trailing = self.parser.peek() == "#";
-            let after_param = trailing && self.block_attributes()?.2;
-            if leading && (trailing || !param) || (trailing && !after_param) {
+            let (after_layout, after_schedule, after_param) = self.block_attributes()?;
+            let pattern = matches!(self.parser.peek(), "(" | "[" | "_");
+            let layout = layout.or(after_layout);
+            if (leading && trailing)
+                || schedule.or(after_schedule).is_some()
+                || (pattern && layout.is_some())
+            {
                 return Err(self.parser.error(if param || after_param {
                     "#[param] is only valid on `let` bindings"
                 } else {
-                    "layout and tile attributes cannot annotate a `let` binding"
+                    "layout and tile attributes cannot annotate this `let` binding"
                 }));
             }
             if param || after_param {
                 return self.let_param(expected, start);
             }
-            if matches!(self.parser.peek(), "(" | "[" | "_") {
+            if pattern {
                 return self.pattern_let(expected, start);
             }
-            let name = self.parser.name()?;
-            let ty = if self.parser.eat(":") {
-                Some(self.ty()?)
-            } else {
-                None
-            };
-            self.parser.expect("=")?;
-            if fourier_flags(self.parser.peek()).is_some() {
-                let n = self.parser.expr(0)?;
-                if let Ok((kind, [p])) = call(&n)
-                    && let Some((inverse, hausdorff)) = fourier_flags(kind)
-                {
-                    let (space, poly) = self.poly(p)?;
-                    self.parser.expect(";")?;
-                    let old_kernel = self
-                        .kernels
-                        .insert(name.clone(), (space, poly, inverse, hausdorff));
-                    let body = self.block(expected)?;
-                    self.kernels.remove(&name);
-                    if let Some(kernel) = old_kernel {
-                        self.kernels.insert(name, kernel);
-                    }
-                    return Ok(body);
-                }
-                let value = self.runtime(&n, ty.as_ref())?;
-                return self.let_tail(name, ty, value, expected, start);
-            }
-            let value = self.value(ty.as_ref())?;
-            return self.let_tail(name, ty, value, expected, start);
+            return self.named_let(expected, start, layout);
         }
         if self.parser.eat("rec") {
             return self.rec_binding(expected, start, layout, schedule);
@@ -1660,9 +1717,69 @@ impl Lower {
         if self.parser.is_statement() {
             let value = self.value_with_layout(None, layout)?;
             let name = self.fresh("stmt");
-            return self.let_tail(name, None, value, expected, start);
+            return self.let_tail(&name, None, value, expected, start);
         }
         self.value_with_layout(expected, layout)
+    }
+
+    fn named_let(
+        &mut self,
+        expected: Option<&Ty>,
+        start: usize,
+        layout: Option<LayoutHint>,
+    ) -> Result<Expr> {
+        let name = self.parser.name()?;
+        let mut ty = if self.parser.eat(":") {
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        self.parser.expect("=")?;
+        if layout.is_none() && fourier_flags(self.parser.peek()).is_some() {
+            let n = self.parser.expr(0)?;
+            if let Ok((kind, [p])) = call(&n)
+                && let Some((inverse, hausdorff)) = fourier_flags(kind)
+            {
+                let (space, poly) = self.poly(p)?;
+                self.parser.expect(";")?;
+                return self.scoped([(name.as_str(), name.as_str())], |lower| {
+                    lower
+                        .kernels
+                        .insert(name.clone(), (space, poly, inverse, hausdorff));
+                    lower.block(expected)
+                });
+            }
+            let value = self.runtime(&n, ty.as_ref())?;
+            return self.let_tail(&name, ty, value, expected, start);
+        }
+        let (rhs_layout, _) = self.attributes()?;
+        let annotated = layout.is_some();
+        if annotated && rhs_layout.is_some() {
+            return Err(self.parser.error("duplicate layout attribute"));
+        }
+        let hint = layout.or(rhs_layout);
+        let value = self.value_with_layout(ty.as_ref(), hint.clone())?;
+        if annotated
+            && !matches!(
+                value.kind,
+                ExprKind::Pullback { .. } | ExprKind::PushAdd { .. }
+            )
+        {
+            return Err(self
+                .parser
+                .error("layout attributes cannot annotate this `let` binding"));
+        }
+        if ty.is_none() && matches!(value.kind, ExprKind::Pullback { .. }) {
+            let Some(layout) = hint else {
+                return self.view_tail(&name, value, expected, start);
+            };
+            // Pullback carries no layout field. A table annotation conveys the
+            // requested layout when the checker materializes the view.
+            if let Some(Ty::Table { dom, elem, .. }) = self.expr_ty(&value) {
+                ty = Some(Ty::Table { dom, elem, layout });
+            }
+        }
+        self.let_tail(&name, ty, value, expected, start)
     }
 
     fn rec_binding(
@@ -1687,33 +1804,78 @@ impl Lower {
         let (match_layout, match_schedule) = self.attributes()?;
         self.parser.expect("match")?;
         let (var, names, domain) = self.parser.pattern()?;
-        let match_dom = self.pattern_dom(&names, &domain)?;
+        let mut bindings = FiberBindings::default();
+        let match_dom = self.pattern_dom(&names, &domain, &mut bindings)?;
         self.parser.expect("{")?;
-        let outer = self.locals.insert(name.clone(), ty.clone());
-        let arms = self.match_arms(&var, &names, &match_dom, Some(elem));
-        self.locals.remove(&name);
-        if let Some(t) = outer {
-            self.locals.insert(name.clone(), t);
-        }
-        let value = Expr::with_span(
-            ExprKind::RecTable {
-                name: name.clone(),
-                elem_ty: elem.clone(),
-                var,
-                dom: Box::new(match_dom),
-                arms: arms?,
-                layout: match_layout
-                    .or(layout)
-                    .unwrap_or_else(|| type_layout.clone()),
-                schedule_hint: match_schedule.or(schedule),
-            },
-            self.parser.since(start),
-        );
-        self.let_tail(name, Some(ty), value, expected, start)
+        let ir_name = self.binder_name(&name);
+        let (var, arms) = self.scoped([(name.as_str(), ir_name.as_str())], |lower| {
+            lower.locals.insert(name.clone(), ty.clone());
+            lower.parse_arms(&var, &names, Some(elem), &mut bindings)
+        })?;
+        let kind = ExprKind::RecTable {
+            name: ir_name,
+            elem_ty: elem.clone(),
+            var,
+            dom: Box::new(match_dom),
+            arms,
+            layout: match_layout
+                .or(layout)
+                .unwrap_or_else(|| type_layout.clone()),
+            schedule_hint: match_schedule.or(schedule),
+        };
+        let span = self.parser.since(start);
+        let value = Expr::with_span(bindings.wrap(kind, span), span);
+        self.let_tail(&name, Some(ty), value, expected, start)
     }
+
+    fn view_tail(
+        &mut self,
+        name: &str,
+        value: Expr,
+        expected: Option<&Ty>,
+        start: usize,
+    ) -> Result<Expr> {
+        self.parser.expect(";")?;
+        let view_ty = self.expr_ty(&value);
+        let ExprKind::Pullback { table, aff } = value.kind else {
+            unreachable!()
+        };
+        // A variable source needs no IR binding, even when it is a recurrence.
+        // Evaluate other sources once at the original let, before any reads.
+        let (src, binding) = if let ExprKind::Var(src) = table.kind {
+            (src, None)
+        } else {
+            (self.fresh("poly_view_src"), Some(table))
+        };
+        let source_ty = binding.as_ref().and_then(|table| self.expr_ty(table));
+        let body = self.scoped([(name, name)], |lower| {
+            if let Some(ty) = source_ty {
+                lower.locals.insert(src.clone(), ty);
+            }
+            if let Some(ty) = view_ty {
+                lower.locals.insert(name.into(), ty);
+            }
+            lower.locals.views.insert(name.into(), (src.clone(), *aff));
+            lower.block(expected)
+        });
+        if let Some(value) = binding {
+            self.locals.remove(&src);
+            return Ok(Expr::with_span(
+                ExprKind::Let {
+                    name: src,
+                    ty: None,
+                    value,
+                    body: Box::new(body?),
+                },
+                self.parser.since(start),
+            ));
+        }
+        body
+    }
+
     fn let_tail(
         &mut self,
-        name: String,
+        name: &str,
         ty: Option<Ty>,
         value: Expr,
         expected: Option<&Ty>,
@@ -1721,30 +1883,21 @@ impl Lower {
     ) -> Result<Expr> {
         self.parser.expect(";")?;
         let inferred = ty.clone().or_else(|| self.expr_ty(&value));
-        let old = self.locals.remove(&name);
-        let old_coord = self.coords.remove(&name);
-        let old_static = self.coset_sum_vars.remove(&name);
-        let old_kernel = self.kernels.remove(&name);
-        if let Some(t) = inferred {
-            self.locals.insert(name.clone(), t);
-        }
-        let body = self.block(expected)?;
-        if let Some(id) = old_static {
-            self.coset_sum_vars.insert(name.clone(), id);
-        }
-        if let Some(coord) = old_coord {
-            self.coords.insert(name.clone(), coord);
-        }
-        if let Some(kernel) = old_kernel {
-            self.kernels.insert(name.clone(), kernel);
-        }
-        self.locals.remove(&name);
-        if let Some(t) = old {
-            self.locals.insert(name.clone(), t);
-        }
+        let ir_name = self.binder_name(name);
+        let body = self.scoped([(name, ir_name.as_str())], |lower| {
+            let depth = lower.fiber_scopes.len();
+            if let Some(Ty::Index(dom)) = &inferred {
+                lower.push_fiber_scope(name, dom);
+            }
+            if let Some(ty) = inferred {
+                lower.locals.insert(name.into(), ty);
+            }
+            let body = lower.block(expected);
+            lower.finish_fiber_scopes(depth, body)
+        })?;
         Ok(Expr::with_span(
             ExprKind::Let {
-                name,
+                name: ir_name,
                 ty,
                 value: Box::new(value),
                 body: Box::new(body),
@@ -1752,50 +1905,71 @@ impl Lower {
             self.parser.since(start),
         ))
     }
-    fn pattern_dom(&mut self, names: &[String], n: &Node) -> Result<DomExpr> {
-        let (l, dom) = self.dom(n)?;
-        if !names.is_empty() && names.len() != self.program.lattice(l).lattice.dim() {
+    fn pattern_dom(
+        &mut self,
+        names: &[String],
+        n: &Node,
+        bindings: &mut FiberBindings,
+    ) -> Result<DomExpr> {
+        let dom = self.runtime_domain(n, bindings)?;
+        if !names.is_empty()
+            && names.len() != self.program.lattice(self.dom_lattice(&dom)).lattice.dim()
+        {
             return Err(n.error("pattern dimension mismatch"));
         }
         Ok(dom)
     }
-    fn bind(&mut self, var: &str, names: &[String], dom: &DomExpr) {
-        self.locals.insert(var.into(), Ty::Index(dom.clone()));
-        self.coords.remove(var);
-        if !names.is_empty() {
+
+    fn bind(
+        &mut self,
+        var: &str,
+        ir_var: &str,
+        names: &[String],
+        dom: &DomExpr,
+        lower_body: impl FnOnce(&mut Self) -> Result<Expr>,
+    ) -> Result<Expr> {
+        let bound =
+            std::iter::once((var, ir_var)).chain(names.iter().map(|s| (s.as_str(), s.as_str())));
+        self.scoped(bound, |lower| {
+            lower.locals.insert(var.into(), Ty::Index(dom.clone()));
             for (i, name) in names.iter().enumerate() {
-                self.coords.insert(name.clone(), (var.into(), i));
+                lower.coords.insert(name.clone(), (var.into(), i));
             }
-        }
+            let depth = lower.fiber_scopes.len();
+            lower.push_fiber_scope(var, dom);
+            let body = lower_body(lower);
+            lower.finish_fiber_scopes(depth, body)
+        })
     }
-    fn match_arms(
+
+    fn parse_arms(
         &mut self,
         var: &str,
         names: &[String],
-        dom: &DomExpr,
         expected: Option<&Ty>,
-    ) -> Result<Vec<(DomExpr, Expr)>> {
-        let saved = (self.locals.clone(), self.coords.clone());
-        self.bind(var, names, dom);
-        let result = self.parse_arms(expected);
-        (self.locals, self.coords) = saved;
-        result
-    }
-    fn parse_arms(&mut self, expected: Option<&Ty>) -> Result<Vec<(DomExpr, Expr)>> {
+        bindings: &mut FiberBindings,
+    ) -> Result<(String, Vec<(DomExpr, Expr)>)> {
+        let ir_var = self.binder_name(var);
         let mut arms = Vec::new();
         while !self.parser.eat("}") {
             self.parser.expect("|")?;
             let n = self.parser.expr(4)?;
-            let d = self.dom(&n)?.1;
+            let d = self.runtime_domain(&n, bindings)?;
             self.parser.expect("=>")?;
-            let e = self.value(expected)?;
+            let e = self.bind(var, &ir_var, names, &d, |lower| {
+                if lower.parser.peek() == "let" {
+                    lower.block(expected)
+                } else {
+                    lower.value(expected)
+                }
+            })?;
             arms.push((d, e));
             if !self.parser.eat(",") {
                 self.parser.expect("}")?;
                 break;
             }
         }
-        Ok(arms)
+        Ok((ir_var, arms))
     }
     fn value(&mut self, expected: Option<&Ty>) -> Result<Expr> {
         let (layout, _) = self.attributes()?;
@@ -1831,13 +2005,7 @@ impl Lower {
         layout: Option<LayoutHint>,
     ) -> Result<ExprKind> {
         let coset = self.try_coset(domain)?;
-        let saved = (
-            self.locals.clone(),
-            self.coords.clone(),
-            self.coset_sum_vars.clone(),
-        );
-
-        let var = var.to_owned();
+        let ir_var = self.binder_name(var);
         let layout = layout.or_else(|| expected_layout(expected));
         let expected = match (op, expected) {
             ("for", Some(Ty::Table { elem, .. } | Ty::CosetTable { elem, .. })) => {
@@ -1860,15 +2028,14 @@ impl Lower {
             if op == "for" && layout.is_some_and(|l| l != LayoutHint::Affine) {
                 return Err(domain.error("layout attributes only apply to lattice domain tables"));
             }
-            self.coords.remove(&var);
-            self.coset_sum_vars.remove(&var);
-            self.locals.insert(var.clone(), Ty::Coset(coset));
-            if op == "coset_sum" {
-                self.coset_sum_vars.insert(var.clone(), coset);
-            }
-            let body = lower_body(self);
-            (self.locals, self.coords, self.coset_sum_vars) = saved;
-            let body = Box::new(body?);
+            let body = self.scoped([(var, ir_var.as_str())], |lower| {
+                lower.locals.insert(var.into(), Ty::Coset(coset));
+                if op == "coset_sum" {
+                    lower.coset_sum_vars.insert(var.into(), coset);
+                }
+                lower_body(lower).map(Box::new)
+            })?;
+            let var = ir_var;
             match op {
                 "for" => ExprKind::CosetFor { var, coset, body },
                 "sum" => ExprKind::CosetRuntimeSum { var, coset, body },
@@ -1878,13 +2045,11 @@ impl Lower {
             if op == "coset_sum" {
                 return Err(domain.error("coset_sum requires a coset quotient group"));
             }
-            let dom = self.pattern_dom(names, domain)?;
-            self.bind(&var, names, &dom);
-            self.coset_sum_vars.remove(&var);
-            let body = lower_body(self);
-            (self.locals, self.coords, self.coset_sum_vars) = saved;
-            let body = Box::new(body?);
-            match op {
+            let mut bindings = FiberBindings::default();
+            let dom = self.pattern_dom(names, domain, &mut bindings)?;
+            let body = Box::new(self.bind(var, &ir_var, names, &dom, lower_body)?);
+            let var = ir_var;
+            let kind = match op {
                 "for" => ExprKind::TableFor {
                     layout: layout.unwrap_or_else(|| self.default_dom_layout(&dom)),
                     var,
@@ -1893,7 +2058,8 @@ impl Lower {
                 },
                 "sum" => ExprKind::Sum { var, dom, body },
                 _ => ExprKind::ClosedSum { var, dom, body },
-            }
+            };
+            bindings.wrap(kind, domain.span)
         })
     }
     fn nested_block(&mut self, pos: usize, expected: Option<&Ty>) -> Result<Expr> {
@@ -1914,13 +2080,9 @@ impl Lower {
     }
 
     fn body_ty(&mut self, name: &str, ty: Ty, body: &Expr) -> Option<Ty> {
-        let old = self.locals.insert(name.into(), ty);
+        let old = self.locals.types.insert(name.into(), ty);
         let result = self.expr_ty(body);
-        if let Some(old) = old {
-            self.locals.insert(name.into(), old);
-        } else {
-            self.locals.remove(name);
-        }
+        restore(&mut self.locals.types, name, old);
         result
     }
 
@@ -1983,7 +2145,7 @@ impl Lower {
                 let space = self.program.poly(*facet_poly).space;
                 self.body_ty(normal_var, self.vector_ty(space), body)
             }
-            ExprKind::Var(n) => self.locals.get(n).cloned(),
+            ExprKind::Var(n) => self.locals.types.get(n).cloned(),
             ExprKind::CosetOrder(_)
             | ExprKind::IntLit(_)
             | ExprKind::ParamRef(_)
@@ -2081,7 +2243,7 @@ impl Lower {
                 self.body_ty(var, Ty::Coset(*coset), body)
             }
             ExprKind::IndexToVecR(n) => {
-                if let Some(Ty::Index(d)) = self.locals.get(n) {
+                if let Some(Ty::Index(d)) = self.locals.types.get(n) {
                     let l = self.program.lattice(self.dom_lattice(d));
                     Some(Ty::VecR {
                         space: l.space,
@@ -2294,7 +2456,7 @@ impl Lower {
             return Expr::with_span(ExprKind::CosetToVecR(Box::new(e)), span);
         }
         if let ExprKind::Var(n) = &e.kind
-            && matches!(self.locals.get(n), Some(Ty::Index(_)))
+            && matches!(self.locals.types.get(n), Some(Ty::Index(_)))
         {
             return Expr::with_span(ExprKind::IndexToVecR(n.clone()), e.span);
         }
@@ -2404,7 +2566,7 @@ impl Lower {
                         return Err(arg.error("coordinate axis out of range"));
                     }
                     let m = vars
-                        .entry(var.to_owned())
+                        .entry(self.locals.ir_name(var).to_owned())
                         .or_insert_with(|| RatMat::zeros(dim, lattice.dim()));
                     if ambient {
                         m.set(row, axis, m.get(row, axis) + &coef);
@@ -2547,7 +2709,7 @@ impl Lower {
                 if let Some((aff, inputs)) = self.try_aff_call(n)? {
                     self.apply_aff(aff, inputs, n.span, None)?
                 } else {
-                    return self.runtime_call(n, base, args);
+                    return self.runtime_call(n, base, args, expected, layout);
                 }
             }
             Kind::FacetSum(facet, normal, source, body) => {
@@ -2563,22 +2725,25 @@ impl Lower {
                 else_br: Box::new(self.nested_block(*no, expected)?),
             },
             Kind::Match(var, names, domain, pos) => {
-                let dom = self.pattern_dom(names, domain)?;
+                let mut bindings = FiberBindings::default();
+                let dom = self.pattern_dom(names, domain, &mut bindings)?;
                 let elem = match expected {
                     Some(Ty::Table { elem, .. }) => Some(elem.as_ref()),
                     _ => None,
                 };
                 let saved = self.parser.seek(*pos);
-                let arms = self.match_arms(var, names, &dom, elem)?;
+                let arms = self.parse_arms(var, names, elem, &mut bindings);
                 self.parser.seek(saved);
-                ExprKind::TableMatch {
+                let (var, arms) = arms?;
+                let kind = ExprKind::TableMatch {
                     layout: layout
                         .or_else(|| expected_layout(expected))
                         .unwrap_or_else(|| self.default_dom_layout(&dom)),
-                    var: var.clone(),
+                    var,
                     dom,
                     arms,
-                }
+                };
+                bindings.wrap(kind, n.span)
             }
             Kind::Set(..) => return Err(n.error("unexpected set in scalar expression")),
         };
@@ -2592,11 +2757,16 @@ impl Lower {
     fn runtime_atom(&self, n: &Node, s: &str, expected: Option<&Ty>) -> Result<ExprKind> {
         Ok(if let Some((var, axis)) = self.coords.get(s) {
             ExprKind::LatticeCoord {
-                var: var.clone(),
+                var: self.locals.ir_name(var).into(),
                 axis: *axis,
             }
+        } else if let Some((src, aff)) = self.locals.views.get(s) {
+            ExprKind::Pullback {
+                table: Box::new(Expr::var(src)),
+                aff: Box::new(aff.clone()),
+            }
         } else if self.locals.contains_key(s) {
-            ExprKind::Var(s.into())
+            ExprKind::Var(self.locals.ir_name(s).into())
         } else if self.poly_locals.contains_key(s) {
             return Err(n.error("expected a runtime value, found a facet polytope"));
         } else if self.params.iter().any(|p| p.name == s) {
@@ -2711,6 +2881,9 @@ impl Lower {
     }
     fn runtime_index(&mut self, n: &Node, base: &Node, args: &[Node]) -> Result<ExprKind> {
         let table = self.runtime(base, None)?;
+        if let ExprKind::Pullback { table, aff } = table.kind {
+            return self.apply_aff(*aff, args, n.span, Some(*table));
+        }
         Ok(match self.expr_ty(&table) {
             Some(Ty::CosetTable { coset, .. }) => {
                 let [arg] = args else {
@@ -2785,23 +2958,16 @@ impl Lower {
         let facet_poly = self
             .program
             .add_poly(name, space, vec![], PolyExpr::Empty(space));
-        let saved = (
-            self.locals.clone(),
-            self.coords.clone(),
-            self.poly_locals.clone(),
-        );
-        self.coords.remove(facet);
-        self.coords.remove(normal);
-        self.locals.remove(facet);
-        self.poly_locals.remove(normal);
-        self.poly_locals.insert(facet.into(), (space, facet_poly));
-        self.locals.insert(normal.into(), self.vector_ty(space));
-        let body = self.runtime(body, expected);
-        (self.locals, self.coords, self.poly_locals) = saved;
+        let normal_var = self.binder_name(normal);
+        let body = self.scoped([(facet, facet), (normal, &normal_var)], |lower| {
+            lower.poly_locals.insert(facet.into(), (space, facet_poly));
+            lower.locals.insert(normal.into(), lower.vector_ty(space));
+            lower.runtime(body, expected)
+        });
         Ok(ExprKind::FacetSum {
             poly,
             facet_poly,
-            normal_var: normal.into(),
+            normal_var,
             body: Box::new(body?),
         })
     }
@@ -2830,7 +2996,14 @@ impl Lower {
     }
 
     #[allow(clippy::many_single_char_names)]
-    fn runtime_call(&mut self, n: &Node, base: &Node, args: &[Node]) -> Result<Expr> {
+    fn runtime_call(
+        &mut self,
+        n: &Node,
+        base: &Node,
+        args: &[Node],
+        expected: Option<&Ty>,
+        layout: Option<LayoutHint>,
+    ) -> Result<Expr> {
         if let Kind::Call(_, _) = &base.kind
             && let Ok((name, [p])) = call(base)
             && let Some((inverse, hausdorff)) = fourier_flags(name)
@@ -2843,13 +3016,20 @@ impl Lower {
             return Ok(Expr::with_span(kind, n.span));
         }
         if let Kind::Field(receiver, method) = &base.kind {
+            if matches!(method.as_str(), "at" | "push_add") {
+                let [aff] = args else {
+                    return Err(n.error(format!("{method} expects one morphism argument")));
+                };
+                let kind = self.table_morphism(method, receiver, aff, expected, layout)?;
+                return Ok(Expr::with_span(kind, n.span));
+            }
             let mut all = vec![receiver.as_ref().clone()];
             all.extend_from_slice(args);
             let base = Node {
                 kind: Kind::Atom(method.clone()),
                 span: base.span,
             };
-            return self.runtime_call(n, &base, &all);
+            return self.runtime_call(n, &base, &all, expected, layout);
         }
         let (name, param_args) = reference(base)?;
         if param_args.is_empty() {
@@ -2877,7 +3057,7 @@ impl Lower {
                 return Ok(Expr::with_span(self.project(cid, args, n.span)?, n.span));
             }
         }
-        self.named_call(n, name, param_args, args)
+        self.named_call(n, name, param_args, args, expected, layout)
     }
     fn runtime_pair(&mut self, lhs: &Node, rhs: &Node) -> Result<(Expr, Expr)> {
         if matches!(lhs.kind, Kind::List(_)) && !matches!(rhs.kind, Kind::List(_)) {
@@ -2928,25 +3108,36 @@ impl Lower {
         };
         Ok(Expr::with_span(ExprKind::Assert(assertion), n.span))
     }
+    fn card(&mut self, node: &Node, span: Span) -> Result<ExprKind> {
+        if let Some(cid) = self.try_coset(node)? {
+            return Ok(ExprKind::CosetOrder(cid));
+        }
+        let mut bindings = FiberBindings::default();
+        let dom = self.runtime_domain(node, &mut bindings)?;
+        Ok(bindings.wrap(ExprKind::Card(dom), span))
+    }
+
     fn named_call(
         &mut self,
         n: &Node,
         name: &str,
         param_args: Vec<ParamAff>,
         args: &[Node],
+        expected: Option<&Ty>,
+        layout: Option<LayoutHint>,
     ) -> Result<Expr> {
         let kind = match (name, args) {
+            ("pullback" | "push_add", [table, aff]) => {
+                self.table_morphism(name, table, aff, expected, layout)?
+            }
+            ("pullback" | "push_add", _) => {
+                return Err(n.error(format!("{name} expects two arguments (table, morphism)")));
+            }
             (
                 "assert" | "assert!" | "assert_eq" | "assert_eq!" | "assert_near" | "assert_near!",
                 _,
             ) => return self.assertion(n, name, args),
-            ("card", [a]) => {
-                if let Some(cid) = self.try_coset(a)? {
-                    ExprKind::CosetOrder(cid)
-                } else {
-                    ExprKind::Card(self.dom(a)?.1)
-                }
-            }
+            ("card", [a]) => self.card(a, n.span)?,
             ("order", [a]) => ExprKind::CosetOrder(self.coset(a)?),
             ("zero", [a]) => ExprKind::CosetZero(self.coset(a)?),
             ("offset" | "rep", [a]) => ExprKind::CosetToVecR(Box::new(self.runtime(a, None)?)),
@@ -3223,6 +3414,14 @@ fn constraint_text(n: &Node) -> Result<String> {
             constraint_text(b)?
         )),
         _ => Err(n.error("invalid congruence constraint")),
+    }
+}
+
+fn restore<T>(map: &mut BTreeMap<String, T>, name: &str, old: Option<T>) {
+    if let Some(value) = old {
+        map.insert(name.into(), value);
+    } else {
+        map.remove(name);
     }
 }
 
