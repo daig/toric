@@ -5,8 +5,8 @@ use poly_geom::{
 use poly_ir::{
     AffCoordMode, AffExpr, AffId, ArgDecl, BinaryOp, DomExpr, Expr, ExprKind, FuncDef,
     GeoPredicate, IndexExpr, LatticeId, LayoutHint, ParamAff, ParamConstraint, ParamDecl,
-    ParamStaticAssert, PolyExpr, PresburgerExpr as E, Program, SpaceId, Span, Ty, UnaryOp,
-    format_fiber_param, parse_fiber_param,
+    ParamStaticAssert, PolyExpr, PresburgerExpr as E, Program, ScheduleHint, SpaceId, Span, Ty,
+    UnaryOp, format_fiber_param, parse_fiber_param,
 };
 use poly_typeck::{
     AnalyticKind, CheckedProgram, TypeError, TypeErrorKind as K, TypeckOptions,
@@ -17,12 +17,16 @@ use poly_typeck::{
 const DECL: Span = Span::new(10, 35);
 const USE: Span = Span::new(50, 60);
 
+fn standard_lattice(p: &mut Program, dim: usize) -> LatticeId {
+    let space = AmbientSpace::euclidean(dim);
+    let id = p.add_space(format!("R{dim}"), space.clone());
+    p.add_lattice(format!("Z{dim}"), id, Lattice::standard(space))
+}
+
 fn program() -> Program {
     let mut p = Program::new();
     for dim in 1..=2 {
-        let space = AmbientSpace::euclidean(dim);
-        let id = p.add_space(format!("R{dim}"), space.clone());
-        p.add_lattice(format!("Z{dim}"), id, Lattice::standard(space));
+        standard_lattice(&mut p, dim);
     }
     p
 }
@@ -1728,9 +1732,7 @@ fn unbounded_endpoints_are_rejected_only_when_materialized() {
 #[test]
 fn push_add_to_a_zero_dimensional_target_sums_the_entire_source() {
     let mut p = program();
-    let space = AmbientSpace::euclidean(0);
-    let id = p.add_space("R0", space.clone());
-    let point = DomExpr::Universe(p.add_lattice("Z0", id, Lattice::standard(space)));
+    let point = DomExpr::Universe(standard_lattice(&mut p, 0));
     let src = line(0, 4);
     let collapse = components(&src, &point, vec![]);
     let slice = DomExpr::Fiber {
@@ -1781,4 +1783,473 @@ fn coset_table_coercion_reaches_the_comprehension_through_nested_lets() {
         panic!("missing coset table")
     };
     assert!(matches!(body.kind, ExprKind::Unary(UnaryOp::IntToFloat, _)));
+}
+
+fn custom_table(dom: &DomExpr, aff: AffExpr) -> Ty {
+    Ty::Table {
+        dom: dom.clone(),
+        elem: Box::new(Ty::Int),
+        layout: LayoutHint::CustomAff(Box::new(aff)),
+    }
+}
+
+fn layout_program(dom: &DomExpr, aff: AffExpr) -> Program {
+    let mut p = program();
+    p.add_function(function(
+        "store",
+        vec![],
+        custom_table(dom, aff),
+        table_for("p", dom, Expr::int(0)),
+    ));
+    p
+}
+
+fn swizzle(grid: &DomExpr, stride: i64) -> AffExpr {
+    let col = E::Scale(stride.into(), Box::new(E::Coord(1)));
+    let bank = E::Mod(Box::new(E::Add(Box::new(col), Box::new(E::Coord(0)))), 8);
+    components(grid, grid, vec![E::Coord(0), bank])
+}
+
+#[test]
+fn tiled_and_swizzled_layouts_are_injective_on_the_table() {
+    let grid = cube(2, 0, ParamAff::constant(8));
+    let mut p = program();
+    let storage = DomExpr::Universe(standard_lattice(&mut p, 4));
+    let tiled = components(
+        &grid,
+        &storage,
+        vec![
+            E::Div(Box::new(E::Coord(0)), 4),
+            E::Div(Box::new(E::Coord(1)), 4),
+            E::Mod(Box::new(E::Coord(0)), 4),
+            E::Mod(Box::new(E::Coord(1)), 4),
+        ],
+    );
+    p.add_function(function(
+        "tiled",
+        vec![],
+        custom_table(&grid, tiled),
+        table_for("p", &grid, Expr::int(1)),
+    ));
+    check(&p).unwrap();
+    check(&layout_program(&grid, swizzle(&grid, 1))).unwrap();
+
+    // The stride-two map only collides for columns four apart.
+    let small = cube(2, 0, ParamAff::constant(4));
+    check(&layout_program(&small, swizzle(&grid, 2))).unwrap();
+    let K::NonInjectiveLayout { message } = error(&layout_program(&grid, swizzle(&grid, 2))).kind
+    else {
+        panic!("missing collision")
+    };
+    let (sources, target) = message.split_once(" both map to ").unwrap();
+    assert!(
+        (0..8).any(|r| (0..4).any(|c| {
+            sources.contains(&format!("lattice [{r}, {c}]"))
+                && sources.contains(&format!("lattice [{r}, {}]", c + 4))
+                && target.starts_with(&format!("lattice [{r}, {}]", (2 * c + r) % 8))
+        })),
+        "{message}"
+    );
+}
+
+#[test]
+fn custom_layout_checks_lattice_coverage_and_storage_bounds() {
+    let grid = line(0, 5);
+    let identity = |dom| AffExpr::Identity(Box::new(dom));
+    let p = layout_program(&grid, identity(line(0, 4)));
+    assert!(
+        matches!(error(&p).kind, K::IndexOutOfBounds { witness_coords: Some(w), message }
+        if w == [4] && message.contains("table domain exceeds custom layout morphism source"))
+    );
+    let p = layout_program(&grid, identity(DomExpr::Universe(LatticeId(1))));
+    assert!(matches!(error(&p).kind, K::InvalidOperation(s) if s.contains("source lattice")));
+    let all = DomExpr::Universe(LatticeId(0));
+    check(&layout_program(&grid, identity(all.clone()))).unwrap();
+    let p = layout_program(&all, identity(all.clone()));
+    assert!(
+        matches!(error(&p).kind, K::InvalidOperation(s) if s.contains("unbounded physical storage"))
+    );
+}
+
+#[test]
+fn unused_domain_checks_default_layout_at_declaration() {
+    let mut p = program();
+    let dom = cube(1, 0, ParamAff::var("N"));
+    let collapse = components(&dom, &line(0, 1), vec![E::Const(Rat::zero())]);
+    let id = p.add_dom_with_layout(
+        "unused",
+        LatticeId(0),
+        vec![ParamDecl::new("N")],
+        vec![ParamConstraint::ge("N", 2)],
+        dom,
+        LayoutHint::CustomAff(Box::new(collapse)),
+    );
+    p.doms[id.0].span = DECL;
+    let err = error(&p);
+    assert_eq!(err.span, DECL);
+    assert!(matches!(err.kind, K::NonInjectiveLayout { message }
+        if message.contains("both map to lattice [0]") && message.contains("at N=")));
+}
+
+#[test]
+fn domain_defaults_and_call_signatures_instantiate_custom_layouts() {
+    let mut p = program();
+    let layout = reference(wrap_east(&mut p), ParamAff::var("N"));
+    let dom = cube(1, 0, ParamAff::var("N"));
+    let params = vec![ParamDecl::new("N")];
+    let constraints = vec![ParamConstraint::ge("N", 2)];
+    let id = p.add_dom_with_layout(
+        "Tile",
+        LatticeId(0),
+        params.clone(),
+        constraints.clone(),
+        dom.clone(),
+        LayoutHint::CustomAff(Box::new(layout.clone())),
+    );
+    let ty = custom_table(&dom, layout);
+    let mut identity = function(
+        "foo",
+        vec![ArgDecl::new("t", ty.clone())],
+        ty,
+        Expr::var("t"),
+    );
+    identity.params = params;
+    identity.param_constraints = constraints;
+    p.add_function(identity);
+
+    for (factor, offset) in [(1, 0), (2, 0), (2, 1)] {
+        let size = ParamAff::new(vec![("M".into(), factor)], offset);
+        let tile = DomExpr::Ref {
+            id,
+            param_args: vec![size.clone()],
+        };
+        let view = pullback(Expr::var("t"), AffExpr::Identity(Box::new(tile.clone())));
+        let call = Expr::new(ExprKind::Call {
+            func: "foo".into(),
+            param_args: vec![size],
+            args: vec![table_for("p", &tile, Expr::int(0))],
+        });
+        let mut caller = function(
+            "caller",
+            vec![ArgDecl::new("t", table(&tile))],
+            Ty::Tuple(vec![table(&tile), table(&tile)]),
+            Expr::new(ExprKind::Tuple(vec![view, call])),
+        );
+        caller.params = vec![ParamDecl::new("M")];
+        caller.param_constraints = vec![ParamConstraint::ge("M", 2)];
+        p.add_function(caller);
+        let checked = check(&p).unwrap();
+        let ExprKind::Tuple(items) = &checked.elaborated.functions[1].body.kind else {
+            panic!("missing caller result")
+        };
+        let ExprKind::Call { args, .. } = &items[1].kind else {
+            panic!("missing call")
+        };
+        let ctx = isl::Context::new();
+        let names = ["M".into()];
+        let context = build_param_context(&ctx, &names, &[ParamConstraint::ge("M", 2)]).unwrap();
+        for expr in [&items[0], &args[0]] {
+            let ExprKind::TableFor {
+                layout: LayoutHint::CustomAff(aff),
+                ..
+            } = &expr.kind
+            else {
+                panic!("missing instantiated layout")
+            };
+            assert!(aff.mentions_param("M") && !aff.mentions_param("N"));
+            let m = resolve_aff_expr(&ctx, &p, aff, &names, &context).unwrap();
+            let last = factor * 3 + offset - 1;
+            assert_eq!(m.apply_lattice_point(&[3], &[last]).unwrap(), [0]);
+        }
+        p.functions.pop();
+    }
+}
+
+fn scheduled_table(dom: DomExpr, arms: Vec<(DomExpr, Expr)>, hint: ScheduleHint) -> Program {
+    let mut p = program();
+    p.add_function(function(
+        "solve",
+        vec![],
+        table(&dom),
+        Expr::new(ExprKind::RecTable {
+            name: "dp".into(),
+            elem_ty: Box::new(Ty::Int),
+            var: "p".into(),
+            dom: Box::new(dom),
+            arms,
+            layout: LayoutHint::Affine,
+            schedule_hint: Some(hint),
+        }),
+    ));
+    p
+}
+
+fn grid_recurrence(side: i64, both_axes: bool, hint: ScheduleHint) -> Program {
+    let grid = cube(2, 0, ParamAff::constant(side));
+    let interior = cube(2, 1, ParamAff::constant(side));
+    let boundary = DomExpr::Subtract(Box::new(grid.clone()), Box::new(interior.clone()));
+    let neighbor = |offset: &[i64]| {
+        Expr::new(ExprKind::Index {
+            table: Box::new(Expr::var("dp")),
+            index: IndexExpr::shifted("p", RatVec::from_ints(offset)),
+        })
+    };
+    let mut update = neighbor(&[-1, 0]);
+    if both_axes {
+        update = Expr::binary(BinaryOp::Add, update, neighbor(&[0, -1]));
+    }
+    scheduled_table(
+        grid,
+        vec![(boundary, Expr::int(1)), (interior, update)],
+        hint,
+    )
+}
+
+fn morph_schedule(outputs: Vec<E>, tile: Option<Vec<usize>>) -> ScheduleHint {
+    let source = DomExpr::Universe(LatticeId(1));
+    let target = DomExpr::Universe(LatticeId(outputs.len() - 1));
+    ScheduleHint::Morph {
+        aff: Box::new(components(&source, &target, outputs)),
+        tile,
+    }
+}
+
+fn wave_time() -> E {
+    E::Add(Box::new(E::Coord(0)), Box::new(E::Coord(1)))
+}
+
+fn stored_schedule(p: &Program) -> isl::Schedule {
+    let mut checked = check(p).unwrap();
+    assert_eq!(checked.rec_schedules.len(), 1);
+    let (name, schedule) = checked.rec_schedules.pop().unwrap();
+    assert_eq!(name, "dp");
+    schedule
+}
+
+fn assert_band(band: &isl::ScheduleNode, permutable: bool, coincident: &[bool]) {
+    assert_eq!(band.kind(), isl::ScheduleNodeKind::Band);
+    assert_eq!(band.band_is_permutable(), permutable);
+    assert_eq!(band.band_n_member(), coincident.len());
+    for (pos, &expected) in coincident.iter().enumerate() {
+        assert_eq!(
+            band.band_member_is_coincident(pos),
+            expected,
+            "member {pos}"
+        );
+    }
+}
+
+fn assert_grid_schedule(schedule: &isl::Schedule, outputs: &str) {
+    let expected = schedule
+        .ctx()
+        .read_map(&format!(
+            "{{ [i,j] -> [{outputs}] : 0 <= i < 8 and 0 <= j < 8 }}"
+        ))
+        .unwrap();
+    let map = schedule.map().unwrap().entries().next().unwrap();
+    assert!(map.is_equal(expected).unwrap(), "{map}");
+}
+
+#[test]
+fn wavefront_schedules_preserve_time_and_parallel_antidiagonals() {
+    let time = morph_schedule(vec![wave_time()], None);
+    let schedule = stored_schedule(&grid_recurrence(8, true, time));
+    assert_grid_schedule(&schedule, "i+j");
+    assert_band(&schedule.at([0]), true, &[false]);
+
+    let wave = morph_schedule(vec![wave_time(), E::Coord(0)], None);
+    let schedule = stored_schedule(&grid_recurrence(8, true, wave));
+    assert_grid_schedule(&schedule, "i+j, i");
+    assert_band(&schedule.at([0]), true, &[false, true]);
+}
+
+#[test]
+fn tiled_schedules_recompute_coincidence_across_both_bands() {
+    // A step can cross an i tile boundary without leaving the i+j tile.
+    let wave = morph_schedule(vec![wave_time(), E::Coord(0)], Some(vec![4, 4]));
+    let schedule = stored_schedule(&grid_recurrence(8, true, wave));
+    assert_grid_schedule(
+        &schedule,
+        "4*floor((i+j)/4), 4*floor(i/4), (i+j) % 4, i % 4",
+    );
+    assert_band(&schedule.at([0]), true, &[false, false]);
+    assert_band(&schedule.at([0, 0]), true, &[false, true]);
+    assert_eq!(schedule.at([0, 0, 0]).kind(), isl::ScheduleNodeKind::Leaf);
+
+    let columns = morph_schedule(vec![E::Coord(0), E::Coord(1)], Some(vec![4, 4]));
+    let schedule = stored_schedule(&grid_recurrence(8, false, columns));
+    assert_band(&schedule.at([0]), true, &[false, true]);
+    assert_band(&schedule.at([0, 0]), true, &[false, true]);
+}
+
+#[test]
+fn noncausal_schedule_reports_the_violated_edge_and_both_timestamps() {
+    let hint = morph_schedule(vec![E::Coord(1), E::Neg(Box::new(E::Coord(0)))], None);
+    let K::RecurrenceCycle { table, message } = error(&grid_recurrence(2, true, hint)).kind else {
+        panic!("missing causality witness")
+    };
+    assert_eq!(table, "dp");
+    assert!(
+        message.contains(
+            "violates dependence [0, 1] -> [1, 1] (schedule [1, 0] is not strictly before [1, -1])"
+        ),
+        "{message}"
+    );
+}
+
+#[test]
+fn schedule_timestamps_use_the_sampled_parameters() {
+    let difference = E::Sub(Box::new(E::Coord(0)), Box::new(E::Coord(1)));
+    let shifted = E::Add(Box::new(E::Param("N".into())), Box::new(difference));
+    let mut p = grid_recurrence(2, true, morph_schedule(vec![shifted], None));
+    p.functions[0].params = vec![ParamDecl::new("N")];
+    p.functions[0].param_constraints = vec![ParamConstraint::ge("N", 2)];
+    let K::RecurrenceCycle { table, message } = error(&p).kind else {
+        panic!("missing causality witness")
+    };
+    assert_eq!(table, "dp");
+    let (_, value) = message.rsplit_once(" at N=").unwrap();
+    let n: i64 = value.parse().unwrap();
+    assert!(n >= 2);
+    assert!(
+        message.contains(&format!(
+            "violates dependence [1, 0] -> [1, 1] (schedule [{}] is not strictly before [{n}])",
+            n + 1
+        )),
+        "{message}"
+    );
+}
+
+#[test]
+fn quasi_affine_schedule_preserves_quotient_and_remainder() {
+    let times = vec![
+        E::Div(Box::new(E::Coord(0)), 4),
+        E::Mod(Box::new(E::Coord(0)), 4),
+    ];
+    let schedule = stored_schedule(&grid_recurrence(8, false, morph_schedule(times, None)));
+    assert_grid_schedule(&schedule, "floor(i/4), i % 4");
+    // The remainder decreases when the quotient advances. Within a block,
+    // consecutive points still depend on their immediate predecessors.
+    assert_band(&schedule.at([0]), false, &[false, false]);
+}
+
+#[test]
+fn negative_step_only_prevents_tiling_a_causal_schedule() {
+    let outputs = vec![wave_time(), E::Neg(Box::new(E::Coord(0)))];
+    let hint = morph_schedule(outputs.clone(), None);
+    let schedule = stored_schedule(&grid_recurrence(8, true, hint));
+    assert_grid_schedule(&schedule, "i+j, -i");
+    assert_band(&schedule.at([0]), false, &[false, true]);
+
+    let hint = morph_schedule(outputs, Some(vec![4, 4]));
+    let K::RecurrenceCycle { table, message } = error(&grid_recurrence(2, true, hint)).kind else {
+        panic!("missing tiling witness")
+    };
+    assert_eq!(table, "dp");
+    assert!(
+        message.contains(
+            "is not tilable: dependence [0, 1] -> [1, 1] has negative step in schedule dimension 1"
+        ),
+        "{message}"
+    );
+}
+
+#[test]
+fn affine_and_automatic_schedules_store_the_final_bands() {
+    let matrix = RatMat::from_rows(vec![vec![Rat::new(1, 2), Rat::one()]]).unwrap();
+    let affine = grid_recurrence(8, true, ScheduleHint::Affine(matrix));
+    let schedule = stored_schedule(&affine);
+    assert_grid_schedule(&schedule, "i+2*j");
+    assert_band(&schedule.at([0]), true, &[false]);
+
+    let skew = RatMat::from_int_rows(&[&[1, 1], &[-1, 0]]).unwrap();
+    let schedule = stored_schedule(&grid_recurrence(8, true, ScheduleHint::Affine(skew)));
+    assert_grid_schedule(&schedule, "i+j, -i");
+    assert_band(&schedule.at([0]), false, &[false, true]);
+
+    let tiled = grid_recurrence(8, true, ScheduleHint::Tile(vec![4, 4]));
+    let schedule = stored_schedule(&tiled);
+    assert_band(&schedule.at([0]), true, &[false, false]);
+    assert_band(&schedule.at([0, 0]), true, &[false, false]);
+    let unmatched = grid_recurrence(8, true, ScheduleHint::Tile(vec![4]));
+    let schedule = stored_schedule(&unmatched);
+    assert_eq!(schedule.at([0, 0]).kind(), isl::ScheduleNodeKind::Leaf);
+}
+
+#[test]
+fn empty_recurrences_still_validate_schedule_hints() {
+    let empty = |hint| scheduled_table(DomExpr::Empty(LatticeId(1)), vec![], hint);
+    let mut invalid_sizes = vec![vec![], vec![0]];
+    if i64::try_from(usize::MAX).is_err() {
+        invalid_sizes.push(vec![usize::MAX]);
+    }
+    for sizes in invalid_sizes {
+        for hint in [
+            ScheduleHint::Tile(sizes.clone()),
+            morph_schedule(vec![wave_time()], Some(sizes)),
+        ] {
+            assert!(matches!(error(&empty(hint)).kind, K::InvalidOperation(s)
+                if s == "tile sizes must be positive integers"));
+        }
+    }
+    let mismatch = morph_schedule(vec![wave_time()], Some(vec![4, 4]));
+    assert!(
+        matches!(error(&empty(mismatch)).kind, K::InvalidOperation(s)
+        if s == "tile arity 2 does not match schedule dimension 1")
+    );
+    let wrong_lattice = ScheduleHint::Morph {
+        aff: Box::new(AffExpr::Identity(Box::new(line(0, 2)))),
+        tile: None,
+    };
+    assert!(
+        matches!(error(&empty(wrong_lattice)).kind, K::InvalidOperation(s)
+        if s.contains("schedule morphism source lattice"))
+    );
+    let wrong_shape = ScheduleHint::Affine(RatMat::identity(1));
+    assert!(
+        matches!(error(&empty(wrong_shape)).kind, K::InvalidOperation(s)
+        if s.contains("dimension mismatch"))
+    );
+    let hint = morph_schedule(vec![wave_time()], Some(vec![4]));
+    let schedule = stored_schedule(&empty(hint));
+    assert!(schedule.domain().is_empty().unwrap());
+    assert_eq!(schedule.at([0]).kind(), isl::ScheduleNodeKind::Leaf);
+}
+
+#[test]
+fn schedule_morphism_requires_coverage_of_the_recurrence() {
+    let hint = ScheduleHint::Morph {
+        aff: Box::new(AffExpr::Identity(Box::new(line(0, 4)))),
+        tile: None,
+    };
+    let grid = line(0, 5);
+    let p = scheduled_table(grid.clone(), vec![(grid, Expr::int(0))], hint);
+    assert!(
+        matches!(error(&p).kind, K::IndexOutOfBounds { witness_coords: Some(w), message }
+        if w == [4] && message.contains("recurrence domain exceeds schedule morphism source"))
+    );
+}
+
+#[test]
+fn zero_dimensional_schedules_are_valid_exactly_without_dependences() {
+    let grid = cube(2, 0, ParamAff::constant(2));
+    for hint in [
+        ScheduleHint::Affine(RatMat::zeros(0, 2)),
+        ScheduleHint::Morph {
+            aff: Box::new(components(&grid, &DomExpr::Universe(LatticeId(2)), vec![])),
+            tile: None,
+        },
+    ] {
+        let mut p = scheduled_table(
+            grid.clone(),
+            vec![(grid.clone(), Expr::int(1))],
+            hint.clone(),
+        );
+        standard_lattice(&mut p, 0);
+        let schedule = stored_schedule(&p);
+        assert_eq!(schedule.at([0]).kind(), isl::ScheduleNodeKind::Leaf);
+        let mut p = grid_recurrence(2, true, hint);
+        standard_lattice(&mut p, 0);
+        assert!(matches!(error(&p).kind, K::RecurrenceCycle { .. }));
+    }
 }

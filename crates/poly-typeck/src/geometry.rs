@@ -6,7 +6,8 @@ use poly_geom::{
 };
 use poly_ir::{
     AffExpr, AffId, BinaryOp, CosetId, DomExpr, DomId, Expr, ExprKind, GeoPredicate, LatticeId,
-    ParamAff, ParamConstraint, ParamDecl, PolyExpr, PolyId, Program, SpaceId, Span, UnaryOp,
+    LayoutHint, ParamAff, ParamConstraint, ParamDecl, PolyExpr, PolyId, Program, SpaceId, Span,
+    UnaryOp,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1020,6 +1021,18 @@ impl Resolver<'_> {
         }
     }
 
+    pub fn instantiate_layout(
+        &self,
+        layout: &LayoutHint,
+        params: &[ParamDecl],
+        args: &[ParamAff],
+    ) -> Result<LayoutHint> {
+        if simple_arguments(args) {
+            return Ok(layout.substitute_params(params, args));
+        }
+        self.layout_in(layout, &self.args(params, args, &self.env())?)
+    }
+
     pub fn instantiate_predicate(
         &self,
         predicate: &poly_ir::GeoPredicate,
@@ -1363,6 +1376,14 @@ impl Resolver<'_> {
         Ok(context)
     }
 
+    fn layout_in(&self, layout: &LayoutHint, env: &Env) -> Result<LayoutHint> {
+        if let LayoutHint::CustomAff(aff) = layout {
+            Ok(LayoutHint::CustomAff(Box::new(self.aff_ir(aff, env, 0)?)))
+        } else {
+            Ok(layout.clone())
+        }
+    }
+
     fn type_in(&self, ty: &poly_ir::Ty, env: &Env) -> Result<poly_ir::Ty> {
         use poly_ir::Ty;
         Ok(match ty {
@@ -1374,7 +1395,7 @@ impl Resolver<'_> {
             Ty::Table { dom, elem, layout } => Ty::Table {
                 dom: self.dom_ir(dom, env, 0)?,
                 elem: Box::new(self.type_in(elem, env)?),
-                layout: layout.clone(),
+                layout: self.layout_in(layout, env)?,
             },
             Ty::Bandlimited {
                 poly,

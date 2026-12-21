@@ -1,7 +1,10 @@
 use crate::geometry::{Resolver, build_param_context, invalid, prefix, sample_parameters, unknown};
 use crate::{AnalyticKind, AnalyticSumInfo, CheckedProgram, Result, TypeError, TypeErrorKind as K};
-use isl::{Context, Map, ScheduleConstraints, Set, SetDim, UnionMap, UnionSet};
-use poly_geom::{BijectivityFailure, CoverageError, Dom, Rat, RatMat, RatVec};
+use isl::{
+    Context, Map, MapDim, Schedule, ScheduleConstraints, ScheduleNodeKind, Set, SetDim, UnionMap,
+    UnionSet,
+};
+use poly_geom::{BijectivityFailure, CoverageError, Dom, Morphism, Rat, RatMat, RatVec};
 use poly_ir::analytic::{OscillatoryPlan, domain_lattice, normalize_oscillatory};
 use poly_ir::{
     AffExpr, AffId, AssertKind, BinaryOp, CosetId, DomExpr, Expr, ExprKind, GeoPredicate,
@@ -135,10 +138,11 @@ fn check_definitions(
             let mut r = Resolver::new(ctx, p, &names, &context, primitives);
             r.enforce_unconstrained_dilation =
                 names.is_empty() || !definition.param_constraints.is_empty();
-            if r.dom(&definition.expr)?.lattice() != r.lattice(definition.lattice)? {
+            let dom = r.dom(&definition.expr)?;
+            if dom.lattice() != r.lattice(definition.lattice)? {
                 return Err(invalid("domain definition lattice mismatch"));
             }
-            Ok(())
+            Checker::new(r, &mut CheckedProgram::default()).layout(&dom, &definition.default_layout)
         })();
         if let Err(mut error) = result {
             error.span = definition.span;
@@ -263,6 +267,128 @@ struct Rec {
     n_params: usize,
     deps: Vec<Map>,
 }
+
+fn sample_coords(point: &isl::Point, start: usize, dim: usize) -> String {
+    let coords = (start..start + dim)
+        .map(|i| point.coordinate(SetDim::Set, i).to_string())
+        .collect::<Vec<_>>();
+    format!("[{}]", coords.join(", "))
+}
+
+fn logical_pairs(schedule: &Map, times: &Map) -> Result<Map> {
+    Ok(schedule
+        .clone()
+        .apply_range(times)?
+        .apply_range(schedule.clone().reverse())?)
+}
+
+fn scheduled_pairs(schedule: &Map, dep: &Map) -> Result<Map> {
+    Ok(schedule
+        .clone()
+        .reverse()
+        .apply_range(dep)?
+        .apply_range(schedule)?)
+}
+
+fn strictly_causal(delta: &Map) -> Result<bool> {
+    Ok(delta.is_subset(Map::lex_lt(delta.map_space().range())?)?)
+}
+
+impl Rec {
+    fn fail(&self, message: impl Into<String>) -> TypeError {
+        K::RecurrenceCycle {
+            table: self.name.clone(),
+            message: message.into(),
+        }
+        .into()
+    }
+
+    fn schedule_error(&self, error: &isl::ScheduleError) -> TypeError {
+        match error {
+            isl::ScheduleError::Limit(limit) => (*limit).into(),
+            _ => self.fail(error.to_string()),
+        }
+    }
+
+    fn dependencies(&self, d: &Dom) -> Result<Map> {
+        let identity = d.raw_coords().clone().flatten_map()?;
+        let mut dep = Map::empty(identity.map_space());
+        for edge in &self.deps {
+            dep = dep.union(edge)?;
+        }
+        if !dep.clone().intersect(&identity)?.is_empty()? {
+            return Err(self.fail("self dependence"));
+        }
+        let (closure, exact) = dep.clone().transitive_closure()?;
+        if exact && !closure.intersect(&identity)?.is_empty()? {
+            return Err(self.fail("cyclic dependence"));
+        }
+        Ok(dep)
+    }
+
+    fn schedule_map(&self, schedule: &Schedule) -> Result<Map> {
+        schedule
+            .map()
+            .map_err(|e| self.schedule_error(&e))?
+            .entries()
+            .next()
+            .ok_or_else(|| self.fail("empty schedule"))
+    }
+
+    fn auto_schedule(&self, d: &Dom, domain: UnionSet, dep: &Map) -> Result<Schedule> {
+        let schedule = ScheduleConstraints::on_domain(domain)
+            .set_validity(UnionMap::from_map(dep.clone()))
+            .compute_schedule()
+            .map_err(|e| self.schedule_error(&e))?;
+        if !dep.is_empty()? {
+            let map = self.schedule_map(&schedule)?;
+            if !d.raw_coords().is_subset(map.clone().domain()?)?
+                || !strictly_causal(&scheduled_pairs(&map, dep)?)?
+            {
+                return Err(self.fail("schedule does not strictly carry every dependence"));
+            }
+        }
+        Ok(schedule)
+    }
+
+    fn explicit_schedule(&self, domain: UnionSet, map: Map, permutable: bool) -> Result<Schedule> {
+        if map.map_space().n_range() == 0 {
+            return Ok(Schedule::from_domain(domain));
+        }
+        let partial = isl::MultiUnionPwAff::from_union_map(UnionMap::from_map(map))?
+            .ok_or_else(|| self.fail("schedule morphism is not functional"))?;
+        let band = isl::ScheduleSpec::band(partial, isl::ScheduleSpec::leaf());
+        let schedule = Schedule::from_spec(domain, band).map_err(|e| self.schedule_error(&e))?;
+        Ok(schedule
+            .at([0])
+            .band_set_permutable(permutable)
+            .schedule()
+            .clone())
+    }
+
+    fn mark_coincident(&self, schedule: Schedule, dep: &Map) -> Result<Schedule> {
+        let mut band = schedule.at([0]);
+        if band.kind() != ScheduleNodeKind::Band {
+            return Ok(schedule);
+        }
+        let mut pending = scheduled_pairs(&self.schedule_map(&schedule)?, dep)?;
+        let mut k = 0;
+        while band.kind() == ScheduleNodeKind::Band {
+            for pos in 0..band.band_n_member() {
+                // Only edges tied in all earlier dimensions can be carried here.
+                // Keep this prefix across band boundaries, including tile -> point.
+                let tied = pending.clone().equate(MapDim::In, k, MapDim::Out, k)?;
+                let coincident = pending.is_subset(&tied)?;
+                band = band.band_member_set_coincident(pos, coincident);
+                pending = tied;
+                k += 1;
+            }
+            band = band.first_child();
+        }
+        Ok(band.schedule().clone())
+    }
+}
+
 struct Checker<'a, 'b> {
     r: Resolver<'a>,
     next_xi: usize,
@@ -953,6 +1079,28 @@ impl Checker<'_, '_> {
             ))?
             .intersect_domain(domain)?)
     }
+    fn restricted_morphism(
+        &self,
+        d: &Dom,
+        aff: &AffExpr,
+        lattice_mismatch: &str,
+        outside_source: &str,
+    ) -> Result<Morphism> {
+        let m = self.r.morphism(aff)?;
+        if m.source().lattice() != d.lattice() {
+            return Err(invalid(lattice_mismatch));
+        }
+        let missing = d.subtract(m.source())?;
+        if !missing.is_empty()? {
+            return Err(index_failure(
+                missing.raw_coords(),
+                &self.r.names,
+                outside_source,
+            )?);
+        }
+        Ok(m.restrict(d)?)
+    }
+
     fn layout(&self, d: &Dom, layout: &LayoutHint) -> Result<()> {
         if let LayoutHint::Coset { sublattice } = layout {
             let sub = self.r.lattice(*sublattice)?;
@@ -981,6 +1129,28 @@ impl Checker<'_, '_> {
                     message: "layout is not a total injective integer map".into(),
                 }
                 .into());
+            }
+        }
+        if let LayoutHint::CustomAff(aff) = layout {
+            let restricted = self.restricted_morphism(
+                d,
+                aff,
+                "custom layout morphism source lattice does not match table domain lattice",
+                "table domain exceeds custom layout morphism source",
+            )?;
+            if let Err(collision) = restricted.check_injective()? {
+                return Err(K::NonInjectiveLayout {
+                    message: format!(
+                        "custom layout morphism `{}` is not injective on table domain: {collision}",
+                        self.r.program.format_aff(aff)
+                    ),
+                }
+                .into());
+            }
+            if !restricted.target().is_bounded()? && !restricted.image()?.is_bounded()? {
+                return Err(invalid(
+                    "custom layout morphism produces an unbounded physical storage footprint",
+                ));
             }
         }
         Ok(())
@@ -1758,11 +1928,13 @@ impl Checker<'_, '_> {
         })
     }
 
-    fn default_layout(&self, dom: &DomExpr) -> LayoutHint {
-        if let DomExpr::Ref { id, .. } = dom {
-            self.r.program.dom(*id).default_layout.clone()
+    fn default_layout(&self, dom: &DomExpr) -> Result<LayoutHint> {
+        if let DomExpr::Ref { id, param_args } = dom {
+            let def = self.r.program.dom(*id);
+            self.r
+                .instantiate_layout(&def.default_layout, &def.params, param_args)
         } else {
-            LayoutHint::Affine
+            Ok(LayoutHint::Affine)
         }
     }
 
@@ -1837,7 +2009,7 @@ impl Checker<'_, '_> {
             ));
         }
         let dom = self.r.morphism_source(&aff)?;
-        let layout = self.default_layout(&dom);
+        let layout = self.default_layout(&dom)?;
         self.layout(m.source(), &layout)?;
         let var = self.fresh_name("k");
         let body = Expr::new(ExprKind::AffIndex {
@@ -1889,7 +2061,7 @@ impl Checker<'_, '_> {
         }
         let dom = self.r.morphism_target(&aff)?;
         if layout == LayoutHint::Affine {
-            layout = self.default_layout(&dom);
+            layout = self.default_layout(&dom)?;
         }
         self.layout(m.target(), &layout)?;
         let (y, param_names) = loop {
@@ -2349,105 +2521,164 @@ impl Checker<'_, '_> {
         Ok(first.clone())
     }
     fn schedule(&mut self, d: &Dom, rec: Rec, hint: Option<&ScheduleHint>) -> Result<()> {
-        let fail = |message: String| {
-            K::RecurrenceCycle {
-                table: rec.name.clone(),
-                message,
+        // Resolve explicit maps before the empty-domain shortcut. Even an unused
+        // schedule must have compatible spaces and well-formed tile sizes.
+        let (explicit, tile) = match hint {
+            Some(ScheduleHint::Morph { aff, tile }) => {
+                let m = self.restricted_morphism(
+                    d,
+                    aff,
+                    "schedule morphism source lattice does not match recurrence domain lattice",
+                    "recurrence domain exceeds schedule morphism source",
+                )?;
+                (Some(m.graph().clone()), tile.as_deref())
             }
-            .into()
+            Some(ScheduleHint::Affine(matrix)) => {
+                let (_, denominator) = matrix.clear_denominators();
+                let map = self.affine_map(
+                    d.raw_coords(),
+                    &matrix.scale(&Rat::from(denominator)),
+                    &RatVec::zeros(matrix.rows()),
+                    &RatMat::zeros(matrix.rows(), self.r.names.len()),
+                )?;
+                (Some(map), None)
+            }
+            Some(ScheduleHint::Tile(sizes)) => (None, Some(sizes.as_slice())),
+            None => (None, None),
         };
-        let xs = math_names("a", d.dim(), &self.r.names);
-        let ys = math_names("b", d.dim(), &self.r.names);
-        let mut dep = self.r.ctx.read_map(&format!(
-            "{}{{ [{}] -> [{}] : 1 = 0 }}",
-            prefix(&self.r.names),
-            xs.join(","),
-            ys.join(",")
-        ))?;
-        for m in rec.deps {
-            dep = dep.union(&m)?;
-        }
-        let identity = self.affine_map(
-            d.raw_coords(),
-            &RatMat::identity(d.dim()),
-            &RatVec::zeros(d.dim()),
-            &RatMat::zeros(d.dim(), self.r.names.len()),
-        )?;
-        if !dep.clone().intersect(&identity)?.is_empty()? {
-            return Err(fail("self dependence".into()));
-        }
-        let (closure, exact) = dep.clone().transitive_closure()?;
-        if exact && !closure.intersect(&identity)?.is_empty()? {
-            return Err(fail("cyclic dependence".into()));
-        }
-        if let Some(ScheduleHint::Affine(m)) = hint {
-            let (rows, _) = m.clear_denominators();
-            let matrix = RatMat::from_rows(
-                rows.into_iter()
-                    .map(|row| row.into_iter().map(Rat::from).collect())
-                    .collect(),
-            )?;
-            let map = self.affine_map(
-                d.raw_coords(),
-                &matrix,
-                &RatVec::zeros(m.rows()),
-                &RatMat::zeros(m.rows(), self.r.names.len()),
-            )?;
-            if !map.clone().domain()?.is_equal(d.raw_coords())? || !self.strict(&dep, &map)? {
-                return Err(fail("affine schedule hint is not strictly causal".into()));
+        if let Some(sizes) = tile {
+            if sizes.is_empty() || sizes.iter().any(|&n| n == 0 || i64::try_from(n).is_err()) {
+                return Err(invalid("tile sizes must be positive integers"));
+            }
+            if let Some(map) = &explicit {
+                let dim = map.map_space().n_range();
+                if sizes.len() != dim {
+                    return Err(invalid(format!(
+                        "tile arity {} does not match schedule dimension {dim}",
+                        sizes.len()
+                    )));
+                }
             }
         }
-        let schedule = ScheduleConstraints::on_domain(UnionSet::from_set(d.raw_coords().clone()))
-            .set_validity(UnionMap::from_map(dep.clone()))
-            .compute_schedule()
-            .map_err(|e| match e {
-                isl::ScheduleError::Limit(l) => l.into(),
-                _ => fail(e.to_string()),
-            })?;
-        if !dep.is_empty()? {
-            let schedule_map = schedule.map().map_err(|e| match e {
-                isl::ScheduleError::Limit(l) => l.into(),
-                _ => fail(e.to_string()),
-            })?;
-            let map = schedule_map
-                .entries()
-                .next()
-                .ok_or_else(|| fail("empty schedule".into()))?;
-            if !d.raw_coords().is_subset(&map.clone().domain()?)? || !self.strict(&dep, &map)? {
-                return Err(fail(
-                    "schedule does not strictly carry every dependence".into(),
-                ));
+
+        let dep = rec.dependencies(d)?;
+        let domain = UnionSet::from_set(d.raw_coords().clone());
+        if d.is_empty()? {
+            self.out
+                .rec_schedules
+                .push((rec.name, Schedule::from_domain(domain)));
+            return Ok(());
+        }
+        let mut schedule = if let Some(map) = explicit {
+            let permutable = self.check_explicit_schedule(&rec, d, &dep, &map, hint)?;
+            rec.explicit_schedule(domain, map, permutable)?
+        } else {
+            rec.auto_schedule(d, domain, &dep)?
+        };
+        if let Some(sizes) = tile {
+            let band = schedule.at([0]);
+            if band.kind() == ScheduleNodeKind::Band
+                && band.band_n_member() == sizes.len()
+                && band.band_is_permutable()
+            {
+                let values = isl::MultiVal::from_iter(
+                    band.band_partial_schedule().set_space(),
+                    sizes.iter().map(|&n| self.r.ctx.val(n as i64)),
+                );
+                schedule = band
+                    .band_tile(&values)
+                    .map_err(|e| rec.schedule_error(&e))?
+                    .schedule()
+                    .clone();
             }
         }
+        let schedule = rec.mark_coincident(schedule, &dep)?;
         self.out.rec_schedules.push((rec.name, schedule));
         Ok(())
     }
-    fn strict(&self, dep: &Map, s: &Map) -> Result<bool> {
-        let n = s.clone().range()?.set_space().n_set();
-        let a = math_names("sa", n, &self.r.names);
-        let b = math_names("sb", n, &self.r.names);
-        let clauses = (0..n)
-            .map(|i| {
-                let mut eq = (0..i)
-                    .map(|j| format!("{} = {}", a[j], b[j]))
-                    .collect::<Vec<_>>();
-                eq.push(format!("{} < {}", a[i], b[i]));
-                format!("({})", eq.join(" and "))
-            })
-            .collect::<Vec<_>>();
-        if clauses.is_empty() {
-            return Ok(dep.is_empty()?);
+
+    // Return whether the band can be permuted, a stronger condition than
+    // lexicographic causality. Only an explicit request to tile requires both.
+    fn check_explicit_schedule(
+        &self,
+        rec: &Rec,
+        d: &Dom,
+        dep: &Map,
+        map: &Map,
+        hint: Option<&ScheduleHint>,
+    ) -> Result<bool> {
+        let delta = scheduled_pairs(map, dep)?;
+        if let Some(ScheduleHint::Morph { aff, .. }) = hint {
+            let earlier = Map::lex_lt(map.map_space().range())?;
+            let valid = logical_pairs(map, &earlier)?;
+            let violated = dep.clone().subtract(valid)?;
+            if !violated.is_empty()? {
+                return Err(rec.fail(self.schedule_violation(aff, map, violated, None)?));
+            }
+        } else if !map.clone().domain()?.is_equal(d.raw_coords())? || !strictly_causal(&delta)? {
+            return Err(rec.fail("affine schedule hint is not strictly causal"));
         }
-        let lt = self.r.ctx.read_map(&format!(
-            "{}{{ [{}] -> [{}] : {} }}",
-            prefix(&self.r.names),
-            a.join(","),
-            b.join(","),
-            clauses.join(" or ")
-        ))?;
-        let relation = s.clone().reverse().apply_range(dep)?.apply_range(s)?;
-        Ok(relation.is_subset(&lt)?)
+
+        for k in 0..map.map_space().n_range() {
+            let negative = delta.clone().order_lt(MapDim::Out, k, MapDim::In, k)?;
+            if !negative.is_empty()? {
+                if let Some(ScheduleHint::Morph { aff, tile: Some(_) }) = hint {
+                    // Pull back to actual dependence edges even for a many-to-one schedule.
+                    let violated = dep.clone().intersect(logical_pairs(map, &negative)?)?;
+                    return Err(rec.fail(self.schedule_violation(aff, map, violated, Some(k))?));
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
+
+    fn schedule_violation(
+        &self,
+        aff: &AffExpr,
+        map: &Map,
+        violated: Map,
+        negative_step: Option<usize>,
+    ) -> Result<String> {
+        let sample = violated
+            .wrap()
+            .sample_point()?
+            .ok_or_else(|| invalid("missing schedule violation witness"))?;
+        let dim = map.map_space().n_domain();
+        let prod = sample_coords(&sample, 0, dim);
+        let cons = sample_coords(&sample, dim, dim);
+        let params = sample_parameters(&sample, &self.r.names);
+        let name = self.r.program.format_aff(aff);
+        if let Some(k) = negative_step {
+            return Ok(format!(
+                "schedule morphism `{name}` is not tilable: dependence {prod} -> {cons} has negative step in schedule dimension {k}{params}"
+            ));
+        }
+
+        // Fix the parameters and each endpoint of this very same edge. Keep
+        // isl's arbitrary-precision integers throughout the evaluation.
+        let mut fixed = map.clone();
+        for i in 0..self.r.names.len() {
+            fixed = fixed.fix_val(MapDim::Param, i, sample.coordinate(SetDim::Param, i))?;
+        }
+        let timestamp = |offset: usize| -> Result<String> {
+            let mut graph = fixed.clone();
+            for i in 0..dim {
+                graph = graph.fix_val(MapDim::In, i, sample.coordinate(SetDim::Set, offset + i))?;
+            }
+            let time = graph
+                .range()?
+                .sample_point()?
+                .ok_or_else(|| invalid("missing schedule timestamp"))?;
+            Ok(sample_coords(&time, 0, map.map_space().n_range()))
+        };
+        let t_prod = timestamp(0)?;
+        let t_cons = timestamp(dim)?;
+        Ok(format!(
+            "schedule morphism `{name}` violates dependence {prod} -> {cons} (schedule {t_prod} is not strictly before {t_cons}){params}"
+        ))
+    }
+
     fn analytic(
         &self,
         var: &str,
