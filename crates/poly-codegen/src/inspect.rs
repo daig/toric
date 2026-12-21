@@ -41,12 +41,20 @@ pub fn inspect_program(
                 targets.push(Target::Func(f.name.clone()));
             }
         }
+        let tests: Vec<_> = checked
+            .elaborated
+            .tests
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| item_filter.is_none_or(|n| n == t.name).then_some(i))
+            .collect();
         if let Some(name) = item_filter
             && targets.is_empty()
+            && tests.is_empty()
         {
             return Err(unknown(name));
         }
-        report(ctx, program, checked, &targets)
+        report(ctx, program, checked, &targets, &tests)
     })
 }
 
@@ -59,7 +67,7 @@ pub fn inspect_targets(
     options: TypeckOptions,
 ) -> CodegenResult<String> {
     ctx.with_max_operations(options.max_operations, |ctx| {
-        report(ctx, program, checked, targets)
+        report(ctx, program, checked, targets, &[])
     })
 }
 fn unknown(name: &str) -> CodegenError {
@@ -70,8 +78,12 @@ fn report(
     p: &Program,
     checked: &CheckedProgram,
     targets: &[Target],
+    tests: &[usize],
 ) -> CodegenResult<String> {
-    let functions = function_reports(ctx, p, checked, targets)?;
+    let checked = with_test_kernels(ctx, checked)?;
+    let checked = checked.as_ref();
+    let mut plans = String::new();
+    let functions = function_reports(ctx, p, checked, targets, tests, &mut plans)?;
     let mut out = String::new();
     for t in targets {
         if !out.is_empty() {
@@ -144,6 +156,10 @@ fn report(
             Target::Func(n) => out.push_str(functions.get(n.as_str()).ok_or_else(|| unknown(n))?),
         }
     }
+    if !out.is_empty() && !plans.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&plans);
     Ok(out)
 }
 fn default_layout(p: &Program, hint: &LayoutHint) -> Option<String> {
@@ -288,11 +304,56 @@ struct Walker<'a> {
     fourier: usize,
     analytic: usize,
     rec: usize,
+    extra_kernels: Option<Vec<poly_geom::PolyFourier>>,
 }
 fn missing() -> CodegenError {
     CodegenError::Internal("checked analyses do not match elaborated program".into())
 }
-impl Walker<'_> {
+// Some checkers leave test bodies untouched. Complete only the missing
+// constant Fourier kernels in test order, keeping the caller's analyses intact.
+pub(crate) fn with_test_kernels<'a>(
+    ctx: &isl::Context,
+    checked: &'a CheckedProgram,
+) -> CodegenResult<std::borrow::Cow<'a, CheckedProgram>> {
+    use std::borrow::Cow;
+    if checked.elaborated.tests.is_empty() {
+        return Ok(Cow::Borrowed(checked));
+    }
+    let mut walker = Walker::new(ctx, checked);
+    for f in &checked.elaborated.functions {
+        walker.walk(&f.body, None)?;
+    }
+    if walker.fourier != checked.compiled_fourier.len() {
+        return Ok(Cow::Borrowed(checked));
+    }
+    walker.extra_kernels = Some(Vec::new());
+    for test in &checked.elaborated.tests {
+        walker.walk(&test.body, None)?;
+    }
+    let mut result = Cow::Borrowed(checked);
+    if let Some(extra) = walker.extra_kernels
+        && !extra.is_empty()
+    {
+        let updated = result.to_mut();
+        updated.fourier_kernels += extra.len();
+        updated.compiled_fourier.extend(extra);
+    }
+    Ok(result)
+}
+
+impl<'a> Walker<'a> {
+    fn new(ctx: &'a isl::Context, checked: &'a CheckedProgram) -> Self {
+        Self {
+            ctx,
+            checked,
+            out: String::new(),
+            fourier: 0,
+            analytic: 0,
+            rec: 0,
+            extra_kernels: None,
+        }
+    }
+
     fn walk(&mut self, e: &Expr, s: Option<&Scope>) -> CodegenResult<()> {
         use ExprKind as E;
         match &e.kind {
@@ -370,29 +431,50 @@ impl Walker<'_> {
             E::FourierEval { arg, inverse, poly }
             | E::HausdorffFourierEval { arg, inverse, poly } => {
                 self.walk(arg, s)?;
-                if s.is_some() {
-                    let k = self
-                        .checked
-                        .compiled_fourier
-                        .get(self.fourier)
-                        .ok_or_else(missing)?;
-                    let hausdorff = matches!(e.kind, E::HausdorffFourierEval { .. });
-                    let poly = self.checked.elaborated.format_poly(poly);
-                    writeln!(
-                        self.out,
-                        "  - fourier kernel (inverse: {inverse}, hausdorff: {hausdorff})"
-                    )
-                    .unwrap();
-                    writeln!(self.out, "    poly: {poly}").unwrap();
-                    writeln!(self.out, "    simplices: {}", k.simplices().len()).unwrap();
-                    writeln!(self.out, "    base_volume: {}", k.volume()).unwrap();
-                }
+                let hausdorff = matches!(e.kind, E::HausdorffFourierEval { .. });
+                self.kernel(poly, *inverse, hausdorff, s.is_some())?;
                 self.fourier += 1;
             }
             _ => self.children(e, s)?,
         }
         Ok(())
     }
+    fn kernel(
+        &mut self,
+        poly: &poly_ir::PolyExpr,
+        inverse: bool,
+        hausdorff: bool,
+        active: bool,
+    ) -> CodegenResult<()> {
+        if let Some(extra) = &mut self.extra_kernels {
+            let context = build_param_context(self.ctx, &[], &[])?;
+            let resolved =
+                resolve_poly_expr(self.ctx, &self.checked.elaborated, poly, &[], &context)?;
+            extra.push(if hausdorff {
+                poly_geom::PolyFourier::compile_hausdorff(&resolved)?
+            } else {
+                poly_geom::PolyFourier::compile(&resolved)?
+            });
+        }
+        if active {
+            let k = self
+                .checked
+                .compiled_fourier
+                .get(self.fourier)
+                .ok_or_else(missing)?;
+            let poly = self.checked.elaborated.format_poly(poly);
+            writeln!(
+                self.out,
+                "  - fourier kernel (inverse: {inverse}, hausdorff: {hausdorff})"
+            )
+            .unwrap();
+            writeln!(self.out, "    poly: {poly}").unwrap();
+            writeln!(self.out, "    simplices: {}", k.simplices().len()).unwrap();
+            writeln!(self.out, "    base_volume: {}", k.volume()).unwrap();
+        }
+        Ok(())
+    }
+
     fn children(&mut self, e: &Expr, s: Option<&Scope>) -> CodegenResult<()> {
         use ExprKind as E;
         match &e.kind {
@@ -402,6 +484,7 @@ impl Walker<'_> {
                 }
             }
             E::Binary(_, a, b)
+            | E::Assert(poly_ir::AssertKind::Eq(a, b))
             | E::Let {
                 value: a, body: b, ..
             }
@@ -433,10 +516,6 @@ impl Walker<'_> {
             | E::BandlimitedMake { samples: a, .. }
             | E::BandlimitedResample { field: a, .. }
             | E::BandlimitedModulate { field: a, .. } => self.walk(a, s)?,
-            E::Assert(poly_ir::AssertKind::Eq(a, b)) => {
-                self.walk(a, s)?;
-                self.walk(b, s)?;
-            }
             E::Assert(poly_ir::AssertKind::Near { lhs, rhs, tol }) => {
                 self.walk(lhs, s)?;
                 self.walk(rhs, s)?;
@@ -620,17 +699,12 @@ fn function_reports<'a>(
     p: &Program,
     checked: &'a CheckedProgram,
     targets: &[Target],
+    tests: &[usize],
+    plans: &mut String,
 ) -> CodegenResult<HashMap<&'a str, String>> {
     let mut functions = HashMap::new();
-    if targets.iter().any(|t| matches!(t, Target::Func(_))) {
-        let mut walker = Walker {
-            ctx,
-            checked,
-            out: String::new(),
-            fourier: 0,
-            analytic: 0,
-            rec: 0,
-        };
+    if !tests.is_empty() || targets.iter().any(|t| matches!(t, Target::Func(_))) {
+        let mut walker = Walker::new(ctx, checked);
         for f in &checked.elaborated.functions {
             let active = targets
                 .iter()
@@ -657,6 +731,22 @@ fn function_reports<'a>(
             walker.walk(&f.body, scope.as_ref())?;
             if active {
                 functions.insert(f.name.as_str(), std::mem::take(&mut walker.out));
+            }
+        }
+        for (index, test) in checked.elaborated.tests.iter().enumerate() {
+            let scope = tests
+                .binary_search(&index)
+                .is_ok()
+                .then(|| Scope::new(ctx, &[], &[]))
+                .transpose()?;
+            walker.walk(&test.body, scope.as_ref())?;
+            if !walker.out.is_empty() {
+                if !plans.is_empty() {
+                    plans.push('\n');
+                }
+                writeln!(plans, "test {:?}", test.name).unwrap();
+                plans.push_str(&walker.out);
+                walker.out.clear();
             }
         }
     }

@@ -83,6 +83,10 @@ impl PartialEq for BandlimitedValue {
 
 #[derive(Debug)]
 pub enum EvalError {
+    AssertionFailed {
+        span: poly_ir::Span,
+        message: String,
+    },
     Geom(GeomError),
     Isl(isl::IslError),
     UnknownFunction(String),
@@ -98,6 +102,7 @@ pub enum EvalError {
 impl fmt::Display for EvalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AssertionFailed { message, .. } => write!(f, "assertion failed: {message}"),
             Self::Geom(e) => e.fmt(f),
             Self::Isl(e) => e.fmt(f),
             Self::UnknownFunction(n) => write!(f, "unknown function {n}"),
@@ -252,6 +257,31 @@ pub fn eval_function_with_max_ops(
         .call(func_name, param_values, args)
 }
 
+pub fn eval_test_with_max_ops(
+    ctx: &isl::Context,
+    program: &Program,
+    test_index: usize,
+    max_operations: u64,
+) -> EvalResult<()> {
+    Evaluator::new(ctx, program)
+        .with_max_operations(max_operations)
+        .eval_test(test_index)
+}
+
+pub fn eval_all_tests_with_max_ops(
+    ctx: &isl::Context,
+    program: &Program,
+    max_operations: u64,
+) -> Vec<(String, EvalResult<()>)> {
+    let mut evaluator = Evaluator::new(ctx, program).with_max_operations(max_operations);
+    program
+        .tests
+        .iter()
+        .enumerate()
+        .map(|(i, test)| (test.name.clone(), evaluator.eval_test(i)))
+        .collect()
+}
+
 pub struct Evaluator<'a> {
     ctx: &'a isl::Context,
     program: &'a Program,
@@ -281,6 +311,22 @@ impl<'a> Evaluator<'a> {
     }
     pub fn set_closed_sum_mode(&mut self, mode: ClosedSumMode) {
         self.closed_sum_mode = mode;
+    }
+
+    pub fn eval_test(&mut self, index: usize) -> EvalResult<()> {
+        let test = self
+            .program
+            .tests
+            .get(index)
+            .ok_or_else(|| invalid("test index out of range"))?;
+        let max = self.max_operations.filter(|&n| n > 0);
+        let ctx = self.ctx;
+        let mut run = || self.eval(&test.body, &Params::new(), &Env::new()).map(drop);
+        if let Some(max) = max {
+            ctx.with_max_operations(max, |_| run())
+        } else {
+            run()
+        }
     }
 
     pub fn call(
@@ -700,7 +746,7 @@ impl<'a> Evaluator<'a> {
                 let value = self.eval(vec, params, env)?;
                 self.vector_coordinate(value, *axis)?
             }
-            Assert(_) => Value::Tuple(Vec::new()),
+            Assert(kind) => self.assertion(kind, expr.span, params, env)?,
             Call {
                 func,
                 param_args,

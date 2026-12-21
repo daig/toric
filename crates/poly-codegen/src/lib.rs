@@ -73,12 +73,14 @@ pub type CodegenResult<T> = Result<T, CodegenError>;
 #[derive(Clone, Copy, Debug)]
 pub struct CodegenOptions {
     pub typeck: TypeckOptions,
+    pub emit_tests: bool,
     pub emit_runtime_prelude: bool,
 }
 impl Default for CodegenOptions {
     fn default() -> Self {
         Self {
             typeck: TypeckOptions::default(),
+            emit_tests: false,
             emit_runtime_prelude: true,
         }
     }
@@ -120,11 +122,20 @@ pub struct LoweredLayout {
     pub visitor: String,
 }
 #[derive(Clone, Debug)]
+pub struct LoweredTest {
+    pub name: String,
+    pub fn_name: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct LoweredModule {
+    pub tests: Vec<LoweredTest>,
     pub functions: Vec<LoweredFunction>,
     pub fourier: Vec<LoweredFourier>,
     pub loops: Vec<LoweredLoop>,
     pub layouts: Vec<LoweredLayout>,
+    pub emit_tests: bool,
     pub emit_runtime_prelude: bool,
 }
 pub trait Backend {
@@ -155,6 +166,7 @@ pub fn emit_rust(
     let checked =
         poly_typeck::check_program(ctx, program, options.typeck).map_err(CodegenError::Typeck)?;
     let mut module = lower_program_with_options(ctx, program, &checked, options.typeck)?;
+    module.emit_tests = options.emit_tests;
     module.emit_runtime_prelude = options.emit_runtime_prelude;
     RustBackend.emit_module(&module)
 }

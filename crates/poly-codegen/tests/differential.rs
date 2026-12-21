@@ -2491,3 +2491,203 @@ fn ambient_index_and_coset_operands() {
     let source = poly_codegen::emit_rust_checked(&ctx, program, &checked, true).unwrap();
     execute_source(&source, &driver);
 }
+
+fn assertion_program() -> Program {
+    let (mut p, space, lattice) = setup(1);
+    let hex = p.add_space("Hex2", AmbientSpace::hexagonal_a2());
+    let vector = |space, coords: &[f64]| {
+        Expr::new(ExprKind::VecLit {
+            space,
+            elements: coords.iter().copied().map(Expr::float).collect(),
+        })
+    };
+    let near = |lhs: Expr, rhs: Expr, tol| AssertKind::Near {
+        lhs: lhs.into(),
+        rhs: rhs.into(),
+        tol: Expr::float(tol).into(),
+    };
+    let kernel = Expr::new(ExprKind::FourierEval {
+        poly: PolyExpr::BoxClosed {
+            space,
+            bounds: vec![(Rat::zero(), Rat::one())],
+        },
+        arg: vector(space, &[0.0]).into(),
+        inverse: false,
+    });
+    for (name, kind) in [
+        (
+            "truth",
+            AssertKind::Bool(Expr::new(ExprKind::BoolLit(true)).into()),
+        ),
+        (
+            "equal",
+            AssertKind::Eq(Expr::int(3).into(), Expr::int(3).into()),
+        ),
+        ("real", near(Expr::float(1.0), Expr::float(1.25), 0.25)),
+        (
+            "kernel at 0!",
+            near(kernel, Expr::complex(Complex::ONE), 1e-12),
+        ),
+        (
+            "Hex2",
+            near(vector(hex, &[1.0, -1.0]), vector(hex, &[0.0, 0.0]), 1.0),
+        ),
+        (
+            "fails",
+            near(vector(hex, &[1.0, 1.0]), vector(hex, &[0.0, 0.0]), 1.5),
+        ),
+    ] {
+        p.add_test(TestDef {
+            name: name.into(),
+            body: Expr::new(ExprKind::Assert(kind)),
+            span: Span::default(),
+        });
+    }
+    p.add_test(TestDef {
+        name: "table helpers".into(),
+        body: Expr::new(ExprKind::Let {
+            name: "values".into(),
+            ty: None,
+            value: Expr::new(ExprKind::TableFor {
+                var: "n".into(),
+                dom: box_dom(space, lattice, &[(0, 2)]),
+                layout: LayoutHint::Affine,
+                body: coord("n", 0).into(),
+            })
+            .into(),
+            body: Expr::new(ExprKind::Tuple(vec![])).into(),
+        }),
+        span: Span::default(),
+    });
+    p
+}
+
+#[test]
+fn generated_assertion_tests() {
+    let ctx = Context::new();
+    let p = assertion_program();
+    let dir = std::env::temp_dir().join(format!("poly-assertions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("assertions.rs");
+    let binary = dir.join("assertions");
+    for emit_tests in [false, true] {
+        let options = poly_codegen::CodegenOptions {
+            emit_tests,
+            ..Default::default()
+        };
+        let source = poly_codegen::emit_rust(&ctx, &p, options).unwrap();
+        assert!(source.contains("fn __poly_kernel_0"));
+        assert!(source.contains("fn __poly_layout_0_sizes"));
+        assert!(source.contains("fn __poly_loop_0"));
+        assert_eq!(source.contains("fn __poly_test_3_kernel_at_0_"), emit_tests);
+        std::fs::write(&src, source).unwrap();
+        let flags = if emit_tests {
+            ["--test", "-O"]
+        } else {
+            ["--crate-type", "lib"]
+        };
+        let output = std::process::Command::new("rustc")
+            .args(["--edition", "2024", "-D", "warnings"])
+            .args(flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let passing = std::process::Command::new(&binary)
+        .args(["--skip", "fails"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&passing.stdout);
+    assert!(
+        passing.status.success() && stdout.contains("6 passed"),
+        "{stdout}"
+    );
+    let failing = std::process::Command::new(&binary)
+        .arg("fails")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&failing.stdout);
+    assert!(
+        !failing.status.success() && stdout.contains("assert_near! failed"),
+        "{stdout}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let options = poly_typeck::TypeckOptions::default();
+    let checked = poly_typeck::check_program(&ctx, &p, options).unwrap();
+    let plan =
+        poly_codegen::inspect_program(&ctx, &p, &checked, Some("kernel at 0!"), options).unwrap();
+    assert!(plan.contains("test \"kernel at 0!\"") && plan.contains("fourier kernel"));
+}
+
+#[test]
+fn checked_test_kernels_follow_functions_in_operand_order() {
+    let ctx = Context::new();
+    let (mut p, space, _) = setup(1);
+    // Obtain checked kernels independently of frontend support for test declarations.
+    for width in 1..=4 {
+        let body = Expr::new(ExprKind::FourierEval {
+            poly: PolyExpr::BoxClosed {
+                space,
+                bounds: vec![(Rat::zero(), Rat::from_int(width))],
+            },
+            arg: Expr::new(ExprKind::VecLit {
+                space,
+                elements: vec![Expr::float(0.0)],
+            })
+            .into(),
+            inverse: false,
+        });
+        function(
+            &mut p,
+            &format!("k{width}"),
+            vec![],
+            vec![],
+            Ty::Complex,
+            body,
+        );
+    }
+    let options = poly_typeck::TypeckOptions::default();
+    let mut checked = poly_typeck::check_program(&ctx, &p, options).unwrap();
+    let mut operands = checked
+        .elaborated
+        .functions
+        .split_off(1)
+        .into_iter()
+        .map(|f| f.body);
+    let kind = AssertKind::Near {
+        lhs: operands.next().unwrap().into(),
+        rhs: operands.next().unwrap().into(),
+        tol: Expr::unary(UnaryOp::Re, operands.next().unwrap()).into(),
+    };
+    checked.elaborated.add_test(TestDef {
+        name: "ordered".into(),
+        body: Expr::new(ExprKind::Assert(kind)),
+        span: Span::default(),
+    });
+    let program = &checked.elaborated;
+    let module = poly_codegen::lower_program(&ctx, program, &checked).unwrap();
+    assert!(!module.emit_tests);
+    let body = &module.tests[0].body;
+    for (i, name) in ["__a", "__b", "__t"].iter().enumerate() {
+        let statement = body
+            .lines()
+            .find(|line| line.contains(&format!("let {name} =")))
+            .unwrap();
+        assert!(
+            statement.contains(&format!("__poly_kernel_{}", i + 1)),
+            "{statement}"
+        );
+    }
+    let plan =
+        poly_codegen::inspect_program(&ctx, program, &checked, Some("ordered"), options).unwrap();
+    assert!(!plan.contains("base_volume: 1"));
+    assert_eq!(plan.matches("base_volume: ").count(), 3);
+}
