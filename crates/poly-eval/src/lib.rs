@@ -477,8 +477,38 @@ impl<'a> Evaluator<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn eval(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
+    fn eval(&mut self, mut expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
         use ExprKind::*;
+        let mut owned_env: Option<Env> = None;
+        loop {
+            let cur = owned_env.as_ref().unwrap_or(env);
+            match &expr.kind {
+                Let {
+                    name,
+                    value,
+                    body,
+                    ty,
+                } => {
+                    let v = self.eval(value, params, cur)?;
+                    let inferred = ty.clone().or_else(|| self.expr_ty(value, cur)).map(Rc::new);
+                    let target = owned_env.get_or_insert_with(|| env.clone());
+                    target.insert(name.clone(), Binding::Value(Rc::new(v), inferred));
+                    expr = body;
+                }
+                If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    let Value::Bool(c) = self.eval(cond, params, cur)? else {
+                        return Err(mismatch("boolean condition"));
+                    };
+                    expr = if c { then_br } else { else_br };
+                }
+                _ => break,
+            }
+        }
+        let env = owned_env.as_ref().unwrap_or(env);
         Ok(match &expr.kind {
             IntLit(v) => Value::Int(*v),
             FloatLit(v) => Value::Float(*v),
@@ -650,33 +680,7 @@ impl<'a> Evaluator<'a> {
                 self.eval(a, params, env)?,
                 self.eval(b, params, env)?,
             )?,
-            Let {
-                name,
-                value,
-                body,
-                ty,
-            } => {
-                let v = self.eval(value, params, env)?;
-                let mut inner = env.clone();
-                inner.insert(
-                    name.clone(),
-                    Binding::Value(
-                        Rc::new(v),
-                        ty.clone().or_else(|| self.expr_ty(value, env)).map(Rc::new),
-                    ),
-                );
-                self.eval(body, params, &inner)?
-            }
-            If {
-                cond,
-                then_br,
-                else_br,
-            } => {
-                let Value::Bool(c) = self.eval(cond, params, env)? else {
-                    return Err(mismatch("boolean condition"));
-                };
-                self.eval(if c { then_br } else { else_br }, params, env)?
-            }
+            Let { .. } | If { .. } => unreachable!("handled by iterative tail loop"),
             Tuple(items) => Value::Tuple(
                 items
                     .iter()

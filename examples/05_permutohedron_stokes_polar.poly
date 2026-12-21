@@ -9,21 +9,21 @@ fn perm_perimeter() -> Float { hausdorff_vol(boundary(Perm3)) }
 fn perm_fourier(xi: R^3) -> Complex { hausdorff_fourier(Perm3)(xi) }
 
 // Polar duality on [-1, 1]^3 recovers the 3D cross-polytope (octahedron) of volume 4/3.
-poly UnitCube = { [x,y,z]: R^3 | -1 <= x <= 1 and -1 <= y <= 1 and -1 <= z <= 1 };
+poly UnitCube = [-1..=1]^3;
 poly Cross3 = polar(UnitCube);
 fn cross_vol() -> Float { vol(Cross3) }
 
 // Pick's Theorem (Robins Ex. 11.14): area == I + B/2 - 1.
 poly PickTri = conv([-1,3], [2,-1], [4,1]);
 fn pick_residual() -> Float {
-    vol(PickTri) - (float(card(interior(PickTri) @ Z^2)) + 0.5 * float(card(boundary(PickTri) @ Z^2)) - 1.0)
+    vol(PickTri) - (card(interior(PickTri) @ Z^2) + 0.5 * card(boundary(PickTri) @ Z^2) - 1.0)
 }
 
 // Robins Ch. 12 Stokes / Combinatorial Divergence theorem on a non-simple 3D square pyramid:
 //   -2*pi*i * <w, xi> * hat(1_Pyr)(xi) == sum_{(F, n)} <w, n> * hat(sigma_F)(xi)
 poly Pyr = conv([0,0,0], [1,0,0], [0,1,0], [1,1,0], [0,0,1]);
 fn stokes_residual(w: R^3, xi: R^3) -> Float {
-    let lhs = -2.0 * pi * i * dot(w, xi) * fourier(Pyr)(xi);
+    let lhs = -tau * i * dot(w, xi) * fourier(Pyr)(xi);
     let rhs = facet_sum (F, n) in Pyr => dot(w, n) * hausdorff_fourier(F)(xi);
     norm(lhs - rhs)
 }

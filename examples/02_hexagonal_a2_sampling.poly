@@ -1,5 +1,5 @@
 // Exact rational metric for the hexagonal lattice.
-space Hex2 = Space<2>::with_gram([[1,1/2],[1/2,1]]);
+space Hex2 = Space<2>::with_gram([[1, 1/2], [1/2, 1]]);
 lattice A2 = Lattice::standard(Hex2);
 lattice Dual = A2.dual();
 lattice Fine = Dual.scale(1/2);
@@ -7,24 +7,23 @@ poly Hex = voronoi(A2);
 static_assert!(tiles(Hex, A2, level = 1));
 // Doubling the cell in two dimensions quadruples the tiling multiplicity.
 static_assert!(tiles(2 * Hex, A2, level = 4));
-fn volume() -> Float { vol(Hex) }
-fn transform(xi: VecR(Hex2)) -> Complex { fourier(Hex)(xi) }
 
-poly W = { [x,y]: Hex2 | -2 <= x <= 2 and -2 <= y <= 2 };
+fn volume() -> Float { vol(Hex) }
+fn transform(xi: Hex2) -> Complex { fourier(Hex)(xi) }
+
+poly W = [-2..=2]^2 in Hex2;
 dom Samples = W @ Dual;
-fn make() -> Bandlimited<Hex,Dual,W> {
-    let s: Samples => Complex = for n in Samples => inv_fourier(Hex)(n);
-    bandlimited(Hex,Dual,W,s)
+fn make() -> Bandlimited<Hex, Dual, W> {
+    let s = for n in Samples => inv_fourier(Hex)(n);
+    bandlimited(Hex, s)
 }
-fn reconstruct(x: VecR(Hex2)) -> Complex {
+fn reconstruct(x: Hex2) -> Complex {
+    make().eval(x)
+}
+fn product() -> Bandlimited<Hex + Hex, Fine, W> {
     let f = make();
-    f.eval(x)
+    f.mul_onto(f, Fine)
 }
-fn product() -> Bandlimited<Hex+Hex,Fine,W> {
-    let f = make();
-    f.mul_onto(f,Fine)
-}
-fn dealiased(x: VecR(Hex2)) -> Complex {
-    let f = product();
-    f.eval(x)
+fn dealiased(x: Hex2) -> Complex {
+    product().eval(x)
 }

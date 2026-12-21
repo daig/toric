@@ -19,7 +19,7 @@ fn similarity_fourier_residual(xi: R^2) -> Float {
 dom SimpGrid[t: Int | t >= 2] = (t * BaseTri) @ Z^2;
 
 fn triangle_moment[t: Int | t >= 2]() -> Int {
-    closed_sum [x, y] in SimpGrid[t] => x + y
+    closed_sum [x, y] in SimpGrid => x + y
 }
 
 fn dynamic_dispatch(scale_in: Int) -> Int {
@@ -32,15 +32,14 @@ fn dynamic_dispatch(scale_in: Int) -> Int {
 }
 
 // 3. Paley-Wiener Bandlimited<P, L, W> Hilbert space & cross-band dealiasing (Robins Thm. 15.2):
-poly Band = { [x]: R^1 | -1 <= 4*x <= 1 };
-poly Win = { [x]: R^1 | -2 <= x <= 2 };
+poly Band = [-1/4..=1/4];
+poly Win = [-2..=2];
 dom WinZ = Win @ Z^1;
 lattice Fine = (Z^1).scale(1/2);
 
 fn two_tap_baseband() -> Bandlimited<Band, Z^1, Win> {
-    let samples = for [n] in WinZ =>
-        if 0 <= n and n <= 1 { 1.0 + 0.0i } else { 0.0i };
-    bandlimited(Band, Z^1, Win, samples)
+    let samples = for [n] in WinZ => if 0 <= n <= 1 { 1 } else { 0 };
+    bandlimited(Band, samples)
 }
 
 // Disjoint sub-bands [-1/4, 1/4] and [1/4, 3/4] pack Z^1 without resampling,
@@ -55,13 +54,10 @@ fn orthogonal_subband_check() -> (Complex, Float) {
 // and would alias on Z^1; resampling onto Fine = (1/2) * Z^1 restores Nyquist packing:
 fn cross_band_hilbert_residual(x: R^1) -> Float {
     let u = two_tap_baseband();
-    let u_fine = u.resample(Fine);
-    let w_fine = u.modulate([1]).resample(Fine);
-    let plus = u_fine + w_fine;
-    let minus = u_fine - w_fine;
-    let para_err = norm(plus) * norm(plus) + norm(minus) * norm(minus)
-        - 2.0 * (norm(u_fine) * norm(u_fine) + norm(w_fine) * norm(w_fine));
-    let parseval_err = norm(plus.inner(plus) - complex(norm(plus) * norm(plus), 0.0));
+    let (u_fine, w_fine) = (u.resample(Fine), u.modulate([1]).resample(Fine));
+    let (plus, minus) = (u_fine + w_fine, u_fine - w_fine);
+    let para_err = norm_sq(plus) + norm_sq(minus) - 2.0 * (norm_sq(u_fine) + norm_sq(w_fine));
+    let parseval_err = norm(plus.inner(plus) - norm_sq(plus));
     let scale_err = norm(((2.5 * u - u / 2.0) + (-u)).eval(x) - u.eval(x));
     norm(complex(para_err, parseval_err + scale_err))
 }

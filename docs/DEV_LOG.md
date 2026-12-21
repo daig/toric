@@ -115,3 +115,16 @@ Stress-testing `poly` across all 15 chapters of Sinai Robins' *Fourier Analysis 
    - Added `Program::format_{space,lattice,coset,poly,dom,ty,param_aff,param_constraint}` resolving internal arena IDs back to declared source names (`Hex2`, `Bandlimited<Band | (Band + [1]), Fine, Win>`, `Dual`).
    - Upgraded `TypeError` and `poly-syntax` to a multi-span `Diagnostic` renderer (`^` primary span, `-` secondary spans, `= note:`, `= help:`): `PreconditionFailed` samples concrete failing parameter counterexamples from `active_context \ required`, displays the active Presburger proof context, points a secondary span at the declaration precondition, and suggests `if` guards; `PackingFailed` adds context-specific Nyquist and cross-band resampling guidance; `NotAnalyticIntegrand` pinpoints the offending inner subexpression span inside `closed_sum`.
    - Added lexer, declaration, and block-statement synchronization in `poly-syntax` so `parse_program` recovers and reports multiple syntax errors per pass.
+
+---
+
+## 8. v2.1 Pass B — Surface Readability & Authoring Ergonomics (Completed)
+
+1. **Uniform Chained Comparisons, Bidirectional Numeric Unification, & Math Operators (`poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
+   - Supported Stage-2 comparison chains (`0 <= n <= 1`, `if 2 <= n < 5 { ... }`) keeping atomic `ParamRef` chains directly visible to Presburger `if` refinement while binding non-atomic interior operands once.
+   - Unified numeric types (`Int < Float < Complex`) across `if` branches, `match` arms, `let` annotations, function arguments/returns, `TableFor`/`TableMatch` bodies, and `bandlimited(...)` sample tables, plus `VecR / scalar` division.
+   - Added constant integer powers `x^k` (`0..=64`, analytic-friendly up to degree 12 inside `closed_sum` and $O(\log k)$ binary squaring on compound expressions, with `-x^2 == -(x^2)`), exact `norm_sq(x)` / `x.norm_sq()` (`UnaryOp::NormSq` across `Complex`, Gram-metric `VecR`/`Index`/`Coset`, and `Bandlimited`), and phase shorthands `tau`, `e2pi(x)`, and `inv_e2pi(x)`.
+
+2. **Interval/Box Polytopes, Layout & Window Inference, Destructuring, & Parameter Elision (`poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
+   - Added closed `[a..=b]`, half-open `[a..b]`, power `[-1..=1]^3` / `[0..N]^2`, and custom-space `[-2..=2]^2 in Hex2` box literals supporting rational and Stage-1 affine endpoints.
+   - Added `#[layout(...)] dom` (`DomDef.default_layout`) and expected-layout propagation from return/`let` types, 2-arg `bandlimited(P, samples)` inferring `(L, W)` through `DomDef` aliases, tuple & vector/index `let` destructuring (`let (a, b) = ...;`, `let [x, y] = ...;`, `_` wildcards) plus `v[0]` and `.x/.y/.z/.w` coordinate access (`ExprKind::VecCoord`), name-matched Stage-1 `[N]` elision on function calls, and tail-iterative `Let`/`If` evaluation in `poly-eval`.

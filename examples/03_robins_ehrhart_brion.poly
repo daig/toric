@@ -1,28 +1,28 @@
 // Robins Example 11.12: a rational triangle with period-two Ehrhart counts.
-poly P = { [x,y]: R^2 | x >= 0 and y >= 0 and 2*x + 2*y <= 1 };
+poly P = { [x, y]: R^2 | x >= 0 and y >= 0 and 2*x + 2*y <= 1 };
 dom Tri[t: Int | t >= 1] = (t * P) @ Z^2;
 dom OpenTri[t: Int | t >= 1] = interior(t * P) @ Z^2;
 static_assert!(subset(OpenTri[t], Tri[t]));
 
 // Closed and interior counts illustrate Ehrhart reciprocity.
-fn count[t: Int | t >= 1]() -> Int { card(Tri[t]) }
-fn open_count[t: Int | t >= 1]() -> Int { card(OpenTri[t]) }
+fn count[t: Int | t >= 1]() -> Int { card(Tri) }
+fn open_count[t: Int | t >= 1]() -> Int { card(OpenTri) }
 
 // Discrete Brion evaluation, including removable singularities at DC.
 fn transform[t: Int | t >= 1](xi: R^2) -> Complex {
-    closed_sum n in Tri[t] => exp(2.0 * pi * i * dot(n, xi))
+    closed_sum n in Tri => e2pi(dot(n, xi))
 }
 
 // Polynomial moment, collapsed symbolically without enumerating the line.
-dom Line[N: Int] = { [i]: R^1 | 0 <= i < N } @ Z^1;
+dom Line[N: Int] = [0..N] @ Z^1;
 fn moment[N: Int | N >= 1]() -> Int {
-    closed_sum [i] in Line[N] => i * i
+    closed_sum [i] in Line => i^2
 }
 
 // Spectral derivative & real trigonometric moment in O(1) via polarized Brion cones.
 fn spectral_derivative[t: Int | t >= 1](dir: R^2, xi: R^2) -> Complex {
-    closed_sum n in Tri[t] => dot(n, dir) * exp(2.0 * pi * i * dot(n, xi))
+    closed_sum n in Tri => dot(n, dir) * e2pi(dot(n, xi))
 }
 fn trig_moment[N: Int | N >= 1](alpha: Float) -> Float {
-    closed_sum [k] in Line[N] => float(k) * cos(2.0 * pi * alpha * float(k))
+    closed_sum [k] in Line => k * cos(tau * alpha * k)
 }
