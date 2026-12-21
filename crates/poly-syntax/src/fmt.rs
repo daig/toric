@@ -47,7 +47,7 @@ fn role(text: &str, previous: &str, role: Role) -> Role {
         "(" | "[" | "." | "::" | "^" | ".." | "..=" | "#" => Open,
         ")" | "]" | "}" => Operand,
         "if" | "else" | "for" | "sum" | "closed_sum" | "coset_sum" | "facet_sum" | "match"
-        | "let" | "rec" | "where" | "and" | "or" | "not" | "in" => Word,
+        | "let" | "rec" | "where" | "and" | "or" | "not" | "in" | "ambient" => Word,
         _ if text.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '"') => {
             Operand
         }
@@ -115,7 +115,7 @@ impl<'a> Printer<'a> {
 
     fn classify(&mut self, text: &str) -> Role {
         match text {
-            "<" if matches!(self.previous, "Space" | "Bandlimited") => {
+            "<" if matches!(self.previous, "Space" | "Bandlimited" | "Index") => {
                 self.generics.push((self.braces.len(), self.brackets));
                 Role::Open
             }
@@ -164,6 +164,7 @@ impl<'a> Printer<'a> {
                     | "lattice"
                     | "coset"
                     | "dom"
+                    | "aff"
                     | "static_assert"
                     | "import"
                     | "#"

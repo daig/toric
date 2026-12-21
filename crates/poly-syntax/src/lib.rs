@@ -211,6 +211,88 @@ fn type_diagnostic(err: &poly_typeck::TypeError) -> Diagnostic {
     }
 }
 
+fn morphism_witness(
+    reason: &str,
+    params: &[(String, i64)],
+    points: &[(&str, &poly_geom::MorphismPointWitness)],
+) -> String {
+    let mut message = reason.to_owned();
+    for (i, (name, value)) in params.iter().enumerate() {
+        let separator = if i == 0 { " at " } else { ", " };
+        write!(message, "{separator}{name} = {value}").unwrap();
+    }
+    for (label, point) in points {
+        write!(
+            message,
+            "\n  witness {label}: lattice {:?} (ambient {})",
+            point.lattice_coords, point.ambient_coords
+        )
+        .unwrap();
+    }
+    message
+}
+
+fn invalid_morphism(failure: &poly_geom::MorphismFailure) -> String {
+    use poly_geom::MorphismFailure;
+    match failure {
+        MorphismFailure::NotTotalOrNonIntegral { missing_source } => morphism_witness(
+            "invalid morphism: no integer image for a source point",
+            &missing_source.params,
+            &[("source", missing_source)],
+        ),
+        MorphismFailure::NotSingleValued {
+            source,
+            first_target,
+            second_target,
+        } => morphism_witness(
+            "invalid morphism: a source point has two images",
+            &source.params,
+            &[
+                ("source", source),
+                ("first target", first_target),
+                ("second target", second_target),
+            ],
+        ),
+        MorphismFailure::OutOfTarget {
+            source,
+            target_point,
+        } => morphism_witness(
+            "invalid morphism: source maps outside the target",
+            &source.params,
+            &[("source", source), ("target", target_point)],
+        ),
+        MorphismFailure::InvalidPiecewisePartition { coverage, params } => {
+            let mut message = morphism_witness(
+                "invalid morphism: match arms do not partition the source",
+                params,
+                &[],
+            );
+            write!(message, "\n  witness (ambient coordinates): {coverage}").unwrap();
+            message
+        }
+    }
+}
+
+fn bijectivity_failure(failure: &poly_geom::BijectivityFailure) -> String {
+    use poly_geom::BijectivityFailure;
+    match failure {
+        BijectivityFailure::NotInjective(collision) => morphism_witness(
+            "morphism is not injective: two source points have the same image",
+            &collision.params,
+            &[
+                ("first source", &collision.first_source),
+                ("second source", &collision.second_source),
+                ("target", &collision.target_point),
+            ],
+        ),
+        BijectivityFailure::NotSurjective { uncovered_target } => morphism_witness(
+            "morphism is not surjective: no preimage for a target point",
+            &uncovered_target.params,
+            &[("uncovered target", uncovered_target)],
+        ),
+    }
+}
+
 fn type_error_message(err: &poly_typeck::TypeError) -> String {
     use poly_geom::{CoverageError, TilingFailure};
     use poly_typeck::TypeErrorKind;
@@ -226,6 +308,8 @@ fn type_error_message(err: &poly_typeck::TypeError) -> String {
     }
     let point_text = |point: &poly_geom::RatVec| coordinates(point.as_slice());
     match &err.kind {
+        TypeErrorKind::MorphismInvalid { failure } => invalid_morphism(failure),
+        TypeErrorKind::MorphismNotBijective { failure } => bijectivity_failure(failure),
         TypeErrorKind::PackingFailed { witness }
         | TypeErrorKind::TilingFailed {
             failure: TilingFailure::Overlap(witness),

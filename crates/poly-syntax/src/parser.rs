@@ -229,7 +229,7 @@ impl Parser {
                     self.pos += 1;
                     break;
                 }
-                "space" | "lattice" | "coset" | "type" | "poly" | "dom" | "fn" | "test"
+                "space" | "lattice" | "coset" | "type" | "poly" | "dom" | "aff" | "fn" | "test"
                 | "import" | "static_assert" | "#"
                     if top_level && flat && self.pos >= resume_from =>
                 {
@@ -382,6 +382,15 @@ impl Parser {
             .iter()
             .filter(|t| t.text.starts_with("__"))
             .map(|t| t.text.clone())
+            .collect()
+    }
+    // A runtime call can refer to a function declared later in this file,
+    // even when a morphism with the same name is already in scope.
+    pub fn function_names(&self) -> std::collections::BTreeSet<String> {
+        self.tokens
+            .windows(2)
+            .filter(|pair| pair[0].text == "fn")
+            .map(|pair| pair[1].text.clone())
             .collect()
     }
     pub fn seek(&mut self, pos: usize) -> usize {
@@ -568,7 +577,7 @@ mod tests {
     use crate::{Span, format_source, lower};
     use poly_ir::Program;
 
-    fn normalized(source: &str) -> Program {
+    fn normalized(source: &str) -> (Program, Vec<String>) {
         let (mut parser, errors) = Parser::new(source);
         // Both spans and generated destructuring names use byte offsets.
         // Compare the full IR using token positions instead.
@@ -576,9 +585,26 @@ mod tests {
             token.span = Span::new(i, i + 1);
         }
         let mut program = Program::new();
-        let errors = lower::parse(parser, errors, &mut program, |_, _, _| unreachable!());
+        let mut imports = Vec::new();
+        let errors = lower::parse(parser, errors, &mut program, |_, path, _| {
+            imports.push(path);
+            Ok(())
+        });
         assert!(errors.is_empty(), "{errors:?}");
-        program
+        (program, imports)
+    }
+
+    #[test]
+    fn formatting_preserves_morphism_ir_and_imports() {
+        let source = r#"import"support.poly";dom Grid[N:Int]=[0..N]^2@Z^2;
+        #[explain]aff swap[N:Int]:Grid->Grid=ambient[x,y]->[y,x];
+        aff reflect[N:Int]:Grid->Grid=match[i,j]in Grid{|Grid=>[N-1-i,j],};
+        fn step[N:Int](p:Index < Grid[N] >)->Index<Grid>{
+            aff f=swap.then(reflect);f(p)
+        }
+        fn read[N:Int](t:Grid=>Int,p:Index<Grid>)->Int{t[swap(reflect(step(p)))]}"#;
+        let formatted = format_source(source).unwrap();
+        assert_eq!(normalized(source), normalized(&formatted));
     }
 
     #[test]
