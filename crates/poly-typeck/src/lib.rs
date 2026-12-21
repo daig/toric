@@ -13,7 +13,7 @@ mod checker;
 mod geometry;
 pub use geometry::{
     SimilaritySpec, build_param_context, extend_param_context, refine_param_condition,
-    resolve_dom_expr, resolve_poly_expr, resolve_similarity_expr,
+    resolve_aff_expr, resolve_dom_expr, resolve_poly_expr, resolve_similarity_expr,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +151,13 @@ impl fmt::Display for TypeError {
 }
 impl std::error::Error for TypeError {}
 impl TypeError {
+    fn with_default_span(mut self, span: Span) -> Self {
+        if self.span == Span::default() {
+            self.span = span;
+        }
+        self
+    }
+
     pub fn new(span: Span, kind: TypeErrorKind) -> Self {
         Self {
             span,

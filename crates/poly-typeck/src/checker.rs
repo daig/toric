@@ -1,11 +1,11 @@
 use crate::geometry::{Resolver, build_param_context, invalid, prefix, unknown};
 use crate::{AnalyticKind, AnalyticSumInfo, CheckedProgram, Result, TypeError, TypeErrorKind as K};
 use isl::{Context, Map, ScheduleConstraints, Set, SetDim, UnionMap, UnionSet};
-use poly_geom::{CoverageError, Dom, Rat, RatMat, RatVec};
+use poly_geom::{BijectivityFailure, CoverageError, Dom, Rat, RatMat, RatVec};
 use poly_ir::analytic::{OscillatoryPlan, domain_lattice, normalize_oscillatory};
 use poly_ir::{
-    AssertKind, BinaryOp, CosetId, DomExpr, Expr, ExprKind, GeoPredicate, IndexExpr, LayoutHint,
-    PolyExpr, Program, ScheduleHint, SpaceId, Span, Ty, UnaryOp,
+    AffExpr, AffId, AssertKind, BinaryOp, CosetId, DomExpr, Expr, ExprKind, GeoPredicate,
+    IndexExpr, LayoutHint, PolyExpr, Program, ScheduleHint, SpaceId, Span, Ty, UnaryOp,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -60,6 +60,7 @@ fn validate_names(p: &Program) -> Vec<TypeError> {
         p.polys.iter().map(|d| (&d.name, d.span)),
     );
     duplicates(&mut errors, "dom", p.doms.iter().map(|d| (&d.name, d.span)));
+    duplicates(&mut errors, "aff", p.affs.iter().map(|d| (&d.name, d.span)));
     duplicates(
         &mut errors,
         "function",
@@ -79,6 +80,7 @@ fn validate_names(p: &Program) -> Vec<TypeError> {
         .iter()
         .map(|d| &d.params)
         .chain(p.doms.iter().map(|d| &d.params))
+        .chain(p.affs.iter().map(|d| &d.params))
         .chain(p.param_static_asserts.iter().map(|a| &a.params))
         .chain(p.functions.iter().map(|f| &f.params))
     {
@@ -140,6 +142,18 @@ fn check_definitions(
         if let Err(mut error) = result {
             error.span = definition.span;
             errors.push(error);
+        }
+    }
+    for (i, def) in p.affs.iter().enumerate() {
+        let names = param_names(&def.params);
+        let result = build_param_context(ctx, &names, &def.param_constraints).and_then(|context| {
+            Resolver::new(ctx, p, &names, &context, primitives).morphism(&AffExpr::Ref {
+                id: AffId(i),
+                param_args: names.iter().map(poly_ir::ParamAff::var).collect(),
+            })
+        });
+        if let Err(error) = result {
+            errors.push(error.with_default_span(def.span));
         }
     }
 }
@@ -241,7 +255,7 @@ pub(crate) fn check(
         Err(errors)
     }
 }
-type IndexBlocks = Vec<(String, usize, usize)>;
+type IndexBlocks = Vec<std::ops::Range<usize>>;
 struct Rec {
     name: String,
     consumer: usize,
@@ -252,6 +266,8 @@ struct Checker<'a, 'b> {
     next_xi: usize,
     vars: HashMap<String, Ty>,
     indices: Vec<(String, Dom)>,
+    // Joint coordinates through the most recent let-bound morphism result.
+    index_relation: Option<Set>,
     rec: Vec<Rec>,
     rec_bindings: HashMap<String, usize>,
     index_bindings: HashMap<String, usize>,
@@ -272,6 +288,7 @@ impl<'a, 'b> Checker<'a, 'b> {
             next_xi: 0,
             vars: HashMap::new(),
             indices: Vec::new(),
+            index_relation: None,
             rec: Vec::new(),
             rec_bindings: HashMap::new(),
             index_bindings: HashMap::new(),
@@ -389,6 +406,21 @@ impl Checker<'_, '_> {
             return Ok(());
         }
         match (expected, actual) {
+            (Ty::Index(dst), Ty::Index(src)) => {
+                let source = self.r.dom(src)?;
+                let target = self.r.dom(dst)?;
+                if source.lattice() != target.lattice() {
+                    return Err(self.mismatch(expected, actual));
+                }
+                if !source.is_subset(&target)? {
+                    return Err(index_failure(
+                        source.subtract(&target)?.raw_coords(),
+                        &self.r.names,
+                        "index outside expected domain",
+                    )?);
+                }
+                return Ok(());
+            }
             (
                 Ty::Table { dom, elem, layout },
                 Ty::Table {
@@ -463,7 +495,11 @@ impl Checker<'_, '_> {
                 self.equal(x, y)?;
                 self.r.coset(*a)? == self.r.coset(*b)?
             }
-            (Ty::Index(a), Ty::Index(b)) => self.r.dom(a)?.is_equal(&self.r.dom(b)?)?,
+            (Ty::Index(a), Ty::Index(b)) => {
+                let lhs = self.r.dom(a)?;
+                let rhs = self.r.dom(b)?;
+                lhs.lattice() == rhs.lattice() && lhs.is_equal(&rhs)?
+            }
             (
                 Ty::Bandlimited {
                     poly: a,
@@ -765,60 +801,53 @@ impl Checker<'_, '_> {
         })
     }
     fn prove_predicate(&self, p: &GeoPredicate) -> Result<()> {
-        let (span, result) = match p {
-            GeoPredicate::Packs {
-                poly,
-                lattice,
-                span,
-            } => (*span, self.prove_packing(poly, self.r.lattice(*lattice)?)),
+        let failed = |failure| TypeError::from(K::MorphismNotBijective { failure });
+        match p {
+            GeoPredicate::Packs { poly, lattice, .. } => {
+                self.prove_packing(poly, self.r.lattice(*lattice)?)
+            }
             GeoPredicate::Tiles {
                 poly,
                 lattice,
                 level,
-                span,
-            } => (
-                *span,
-                poly_geom::tiles(&self.static_poly(poly)?, self.r.lattice(*lattice)?, *level)?
-                    .map_err(|failure| K::TilingFailed { failure }.into()),
-            ),
-            GeoPredicate::DomSubset { sub, sup, span } => (
-                *span,
-                Self::predicate_empty(&self.r.dom(sub)?.subtract(&self.r.dom(sup)?)?),
-            ),
-            GeoPredicate::DomDisjoint { lhs, rhs, span } => (
-                *span,
-                Self::predicate_empty(&self.r.dom(lhs)?.intersect(&self.r.dom(rhs)?)?),
-            ),
-            GeoPredicate::DomPartition {
-                target,
-                pieces,
-                span,
-            } => (
-                *span,
-                self.partition(&self.r.dom(target)?, pieces)
-                    .map(|_| ())
-                    .map_err(|e| {
-                        if matches!(e.kind, K::PartitionInvalid { .. }) {
-                            K::PredicateFailed {
-                                message: e.to_string(),
-                            }
-                            .into()
-                        } else {
-                            e
+                ..
+            } => poly_geom::tiles(&self.static_poly(poly)?, self.r.lattice(*lattice)?, *level)?
+                .map_err(|failure| K::TilingFailed { failure }.into()),
+            GeoPredicate::DomSubset { sub, sup, .. } => {
+                Self::predicate_empty(&self.r.dom(sub)?.subtract(&self.r.dom(sup)?)?)
+            }
+            GeoPredicate::DomDisjoint { lhs, rhs, .. } => {
+                Self::predicate_empty(&self.r.dom(lhs)?.intersect(&self.r.dom(rhs)?)?)
+            }
+            GeoPredicate::DomPartition { target, pieces, .. } => self
+                .partition(&self.r.dom(target)?, pieces)
+                .map(|_| ())
+                .map_err(|e| {
+                    if matches!(e.kind, K::PartitionInvalid { .. }) {
+                        K::PredicateFailed {
+                            message: e.to_string(),
                         }
-                    }),
-            ),
-            GeoPredicate::AffInjective { span, .. }
-            | GeoPredicate::AffSurjective { span, .. }
-            | GeoPredicate::AffBijective { span, .. } => (
-                *span,
-                Err(invalid("morphism predicate not yet implemented")),
-            ),
-        };
-        result.map_err(|mut e| {
-            e.span = span;
-            e
-        })
+                        .into()
+                    } else {
+                        e
+                    }
+                }),
+            GeoPredicate::AffInjective { aff, .. } => self
+                .r
+                .morphism(aff)?
+                .check_injective()?
+                .map_err(|collision| failed(BijectivityFailure::NotInjective(collision))),
+            GeoPredicate::AffSurjective { aff, .. } => self
+                .r
+                .morphism(aff)?
+                .check_surjective()?
+                .map_err(|uncovered_target| {
+                    failed(BijectivityFailure::NotSurjective { uncovered_target })
+                }),
+            GeoPredicate::AffBijective { aff, .. } => {
+                self.r.morphism(aff)?.check_bijective()?.map_err(failed)
+            }
+        }
     }
     fn predicate_empty(d: &Dom) -> Result<()> {
         if let Some((point, parameters)) = ambient_sample(d)? {
@@ -969,16 +998,25 @@ impl Checker<'_, '_> {
     fn build_index_map(&self, target: &Dom, index: &IndexExpr) -> Result<(Map, IndexBlocks)> {
         let total = self.indices.iter().map(|(_, d)| d.dim()).sum();
         let mut combined = self.r.context.clone().insert_set_dims(0, total);
+        if let Some(relation) = &self.index_relation {
+            let prefix = relation.set_space().n_set();
+            combined = combined.intersect(
+                relation
+                    .clone()
+                    .align_params(self.r.context.space())
+                    .insert_set_dims(prefix, total - prefix),
+            )?;
+        }
         let mut blocks = Vec::new();
         let mut start = 0;
-        for (name, d) in &self.indices {
+        for (_, d) in &self.indices {
             combined = combined.intersect(
                 d.raw_coords()
                     .clone()
                     .insert_set_dims(0, start)
                     .insert_set_dims(start + d.dim(), total - start - d.dim()),
             )?;
-            blocks.push((name.clone(), start, d.dim()));
+            blocks.push(start..start + d.dim());
             start += d.dim();
         }
         let mut matrix = RatMat::zeros(target.dim(), total);
@@ -996,7 +1034,7 @@ impl Checker<'_, '_> {
             let mat = inv.mul_mat(m)?.mul_mat(d.lattice().basis())?;
             for i in 0..mat.rows() {
                 for j in 0..mat.cols() {
-                    let k = blocks[pos].1 + j;
+                    let k = blocks[pos].start + j;
                     matrix.set(i, k, matrix.get(i, k) + mat.get(i, j));
                 }
             }
@@ -1062,12 +1100,7 @@ impl Checker<'_, '_> {
         result
     }
     fn expr(&mut self, e: &mut Expr) -> Result<Ty> {
-        self.infer(e).map_err(|mut err| {
-            if err.span == Span::default() {
-                err.span = e.span;
-            }
-            err
-        })
+        self.infer(e).map_err(|err| err.with_default_span(e.span))
     }
     // Keep recursive arithmetic trees off the larger geometry inference frame.
     fn infer(&mut self, expression: &mut Expr) -> Result<Ty> {
@@ -1195,9 +1228,12 @@ impl Checker<'_, '_> {
             | E::VecCoord { .. }
             | E::Assert(_) => self.infer_control(e),
             E::Call { .. } => self.infer_call(e),
-            E::TableFor { .. } | E::TableMatch { .. } | E::RecTable { .. } | E::Index { .. } => {
-                self.infer_table(e)
-            }
+            E::TableFor { .. }
+            | E::TableMatch { .. }
+            | E::RecTable { .. }
+            | E::Index { .. }
+            | E::AffIndex { .. }
+            | E::AffApply { .. } => self.infer_table(e),
             E::Sum { .. }
             | E::ClosedSum { .. }
             | E::Card { .. }
@@ -1218,9 +1254,6 @@ impl Checker<'_, '_> {
             | E::BandlimitedEval { .. }
             | E::BandlimitedSamples { .. }
             | E::BandlimitedMulResample { .. } => self.infer_sampling(e),
-            E::AffApply { .. } | E::AffIndex { .. } => {
-                Err(invalid("morphism expression not yet implemented"))
-            }
         }
     }
     fn infer_literal(&mut self, e: &mut Expr) -> Result<Ty> {
@@ -1364,26 +1397,36 @@ impl Checker<'_, '_> {
                 value,
                 body,
             } => {
-                let mut v = self.expr(value)?;
+                let (mut v, relation) = if let ExprKind::AffApply { aff, arg } = &value.kind {
+                    let (ty, access) = self
+                        .aff_apply(aff, arg)
+                        .map_err(|err| err.with_default_span(value.span))?;
+                    (ty, Some(access.wrap().flatten()?))
+                } else {
+                    (self.expr(value)?, None)
+                };
                 if let Some(t) = ty {
                     self.coerce(value, &v, t)?;
                     v = t.clone();
                 }
-                let previous_len = self.indices.len();
-                let alias = if let Some(dom) = self.index_domain(&v)? {
-                    if let ExprKind::Var(source) = &value.kind {
-                        Some(
-                            *self
-                                .index_bindings
-                                .get(source)
-                                .ok_or_else(|| unknown(source))?,
-                        )
-                    } else {
-                        self.indices.push((name.clone(), dom));
-                        Some(previous_len)
+                let alias = match (&value.kind, self.index_domain(&v)?) {
+                    (ExprKind::Var(source), Some(_)) => Some(
+                        *self
+                            .index_bindings
+                            .get(source)
+                            .ok_or_else(|| unknown(source))?,
+                    ),
+                    (_, Some(dom)) => {
+                        let Some(relation) = relation else {
+                            return self.bind_index(name, v, dom, body);
+                        };
+                        // The new graph already includes constraints on earlier bindings.
+                        let old = self.index_relation.replace(relation);
+                        let result = self.bind_index(name, v, dom, body);
+                        self.index_relation = old;
+                        return result;
                     }
-                } else {
-                    None
+                    (_, None) => None,
                 };
                 let old_index = self.index_bindings.remove(name);
                 if let Some(index) = alias {
@@ -1392,7 +1435,6 @@ impl Checker<'_, '_> {
                 let old_rec = self.rec_bindings.remove(name);
                 let old = self.vars.insert(name.clone(), v);
                 let result = self.expr(body);
-                self.indices.truncate(previous_len);
                 restore_binding(&mut self.index_bindings, name, old_index);
                 restore_binding(&mut self.rec_bindings, name, old_rec);
                 if let Some(t) = old {
@@ -1649,34 +1691,85 @@ impl Checker<'_, '_> {
                 self.schedule(&d, rec, schedule_hint.as_ref())?;
                 t
             }
-            ExprKind::Index { table: expr, index } => {
-                let table_type = if let ExprKind::Var(name) = &expr.kind {
-                    self.vars.get(name).cloned().ok_or_else(|| unknown(name))?
-                } else {
-                    self.expr(expr)?
-                };
-                let Ty::Table { dom, elem, .. } = table_type else {
-                    return Err(invalid("indexing requires table"));
-                };
-                let (map, blocks) = self.index_map(&self.r.dom(&dom)?, index)?;
-                if let ExprKind::Var(n) = &expr.kind
-                    && let Some(rec_index) = self.rec_bindings.get(n)
-                {
-                    let rec = &mut self.rec[*rec_index];
-                    let (_, start, dim) = blocks
-                        .get(rec.consumer)
-                        .ok_or_else(|| invalid("missing recurrence consumer"))?;
-                    let total = map.clone().domain()?.set_space().n_set();
-                    let dep = map
-                        .project_out(isl::MapDim::In, start + dim, total - start - dim)?
-                        .project_out(isl::MapDim::In, 0, *start)?
-                        .reverse();
-                    rec.deps.push(dep);
-                }
-                *elem
+            ExprKind::AffApply { aff, arg } => self.aff_apply(aff, arg)?.0,
+            ExprKind::Index { table, index } => self.table_access(table, index, None)?,
+            ExprKind::AffIndex { table, aff, index } => {
+                self.table_access(table, index, Some(aff))?
             }
             _ => unreachable!(),
         })
+    }
+    fn aff_apply(&self, aff: &AffExpr, arg: &IndexExpr) -> Result<(Ty, Map)> {
+        let m = self.r.morphism(aff)?;
+        let (arg, _) = self.index_map(m.source(), arg)?;
+        Ok((
+            Ty::Index(self.r.morphism_target(aff)?),
+            arg.apply_range(m.graph())?,
+        ))
+    }
+
+    fn table_access(
+        &mut self,
+        table: &mut Expr,
+        index: &IndexExpr,
+        aff: Option<&AffExpr>,
+    ) -> Result<Ty> {
+        // A recursive table is only a valid value as the direct operand of a read.
+        let (ty, rec_idx) = if let ExprKind::Var(name) = &table.kind {
+            let ty = self.vars.get(name).cloned().ok_or_else(|| unknown(name))?;
+            (ty, self.rec_bindings.get(name).copied())
+        } else {
+            (self.expr(table)?, None)
+        };
+        let Ty::Table { dom, elem, .. } = ty else {
+            return Err(invalid("indexing requires table"));
+        };
+        let table_dom = self.r.dom(&dom)?;
+        let (access, blocks) = if let Some(aff) = aff {
+            let m = self.r.morphism(aff)?;
+            if m.target().lattice() != table_dom.lattice() {
+                return Err(invalid(
+                    "morphism target lattice does not match table domain lattice",
+                ));
+            }
+            let (arg, blocks) = self.index_map(m.source(), index)?;
+            let access = arg.apply_range(m.graph())?;
+            let outside = access.clone().range()?.subtract(table_dom.raw_coords())?;
+            if !outside.is_empty()? {
+                return Err(index_failure(
+                    &outside,
+                    &self.r.names,
+                    "mapped index outside table domain",
+                )?);
+            }
+            (access, blocks)
+        } else {
+            self.index_map(&table_dom, index)?
+        };
+        if let Some(rec_idx) = rec_idx {
+            self.record_rec_dep(rec_idx, access, &blocks)?;
+        }
+        Ok(*elem)
+    }
+
+    fn record_rec_dep(
+        &mut self,
+        rec_idx: usize,
+        access: Map,
+        blocks: &[std::ops::Range<usize>],
+    ) -> Result<()> {
+        let rec = &mut self.rec[rec_idx];
+        let consumer = blocks
+            .get(rec.consumer)
+            .ok_or_else(|| invalid("missing recurrence consumer"))?;
+        let total = access.map_space().n_domain();
+        // Forget enclosing and nested indices, then orient producer -> consumer.
+        let dep = access
+            .project_out(isl::MapDim::In, consumer.end, total - consumer.end)?
+            .project_out(isl::MapDim::In, 0, consumer.start)?
+            .reverse();
+        rec.deps.push(dep);
+        Ok(())
     }
     fn infer_sum(&mut self, e: &mut Expr) -> Result<Ty> {
         let closed = matches!(e.kind, ExprKind::ClosedSum { .. });

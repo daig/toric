@@ -1,15 +1,15 @@
 use crate::{Result, TypeErrorKind};
 use isl::{Aff, LocalSpace, Set, SetDim};
 use poly_geom::{
-    AmbientSpace, ConstraintRel, CosetGroup, Dom, Lattice, NncPoly, ParamHalfSpace, PresburgerExpr,
-    PresburgerPred, Rat, RatVec,
+    AmbientSpace, ConstraintRel, CosetGroup, Dom, Lattice, Morphism, NncPoly, ParamHalfSpace,
+    PresburgerExpr, PresburgerPred, Rat, RatVec,
 };
 use poly_ir::{
-    BinaryOp, CosetId, DomExpr, DomId, Expr, ExprKind, GeoPredicate, LatticeId, ParamAff,
-    ParamConstraint, ParamDecl, PolyExpr, PolyId, Program, SpaceId, Span, UnaryOp,
+    AffExpr, AffId, BinaryOp, CosetId, DomExpr, DomId, Expr, ExprKind, GeoPredicate, LatticeId,
+    ParamAff, ParamConstraint, ParamDecl, PolyExpr, PolyId, Program, SpaceId, Span, UnaryOp,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 pub(crate) fn invalid(message: impl Into<String>) -> crate::TypeError {
@@ -79,6 +79,12 @@ fn param_context_with(
     };
     Ok(ctx.read_set(&format!("{}{{ [] {guard} }}", prefix(names)))?)
 }
+// Constant arguments and plain renamings can use the IR's symbolic substitution.
+fn simple_arguments(args: &[ParamAff]) -> bool {
+    args.iter()
+        .all(|a| a.terms.is_empty() || (a.constant == 0 && a.terms.len() == 1 && a.terms[0].1 == 1))
+}
+
 type Env = HashMap<String, (RatVec, Rat)>;
 // Raw geometry is independent of the parameter space. Instantiated references
 // are cached separately for each proof context.
@@ -88,10 +94,17 @@ pub(crate) struct Primitives {
     voronoi: HashMap<LatticeId, NncPoly>,
 }
 type RefKey<I> = (I, Vec<(RatVec, Rat)>, bool);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Definition {
+    Dom(DomId),
+    Aff(AffId),
+}
 #[derive(Default)]
 struct References {
     polys: HashMap<RefKey<PolyId>, NncPoly>,
     doms: HashMap<RefKey<DomId>, Dom>,
+    affs: HashMap<RefKey<AffId>, Morphism>,
+    active: HashSet<Definition>,
 }
 pub(crate) struct Resolver<'a> {
     pub ctx: &'a isl::Context,
@@ -135,6 +148,23 @@ pub fn resolve_dom_expr(
         &RefCell::default(),
     )
     .dom(expr)
+}
+/// Resolve and validate a morphism under the supplied parameter constraints.
+pub fn resolve_aff_expr(
+    ctx: &isl::Context,
+    program: &Program,
+    expr: &AffExpr,
+    param_names: &[String],
+    param_context: &isl::Set,
+) -> Result<Morphism> {
+    Resolver::new(
+        ctx,
+        program,
+        param_names,
+        param_context,
+        &RefCell::default(),
+    )
+    .morphism(expr)
 }
 impl<'a> Resolver<'a> {
     pub fn new(
@@ -602,15 +632,222 @@ impl<'a> Resolver<'a> {
 
     pub fn dom(&self, e: &DomExpr) -> Result<Dom> {
         let d = self.dom_in(e, &self.env(), 0, self.enforce_unconstrained_dilation)?;
-        Ok(Dom::from_lattice_coords(
-            d.lattice().clone(),
-            self.names.clone(),
-            d.raw_coords().clone().intersect_params(&self.context)?,
-        )?)
+        Ok(d.intersect_params(&self.context)?)
     }
+
+    // Morphism constructors check totality and range immediately, so both
+    // endpoints must already be restricted to the active parameter context.
+    fn scoped_dom(&self, d: &DomExpr, env: &Env, depth: usize, enforce: bool) -> Result<Dom> {
+        Ok(self
+            .dom_in(d, env, depth + 1, enforce)?
+            .intersect_params(&self.context)?)
+    }
+
+    pub fn morphism(&self, e: &AffExpr) -> Result<Morphism> {
+        self.aff_in(e, &self.env(), 0, self.enforce_unconstrained_dilation)
+    }
+
+    // A reference cycle is invalid even if each step changes its arguments.
+    // Release the borrow before descending into other domains or morphisms.
+    fn resolving<T>(&self, id: Definition, resolve: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.references.borrow_mut().active.insert(id) {
+            return Err(invalid("recursive domain or morphism definition"));
+        }
+        let result = resolve();
+        self.references.borrow_mut().active.remove(&id);
+        result
+    }
+
+    fn aff_def(&self, id: AffId) -> Result<&poly_ir::AffDef> {
+        self.program
+            .affs
+            .get(id.0)
+            .ok_or_else(|| unknown(format!("aff {}", id.0)))
+    }
+
+    fn aff_ref(
+        &self,
+        id: AffId,
+        param_args: &[ParamAff],
+        env: &Env,
+        depth: usize,
+        enforce: bool,
+    ) -> Result<Morphism> {
+        let def = self.aff_def(id)?;
+        let args = self.args(&def.params, param_args, env)?;
+        let key = (
+            id,
+            def.params.iter().map(|p| args[&p.name].clone()).collect(),
+            enforce,
+        );
+        if let Some(value) = self.references.borrow().affs.get(&key) {
+            return Ok(value.clone());
+        }
+        self.require(&def.name, def.span, &def.param_constraints, &args)?;
+        let source = self.scoped_dom(&def.source, &args, depth, true)?;
+        let target = self.scoped_dom(&def.target, &args, depth, true)?;
+        let m = self.aff_in(&def.expr, &args, depth + 1, true)?;
+        if m.source().lattice() != source.lattice() || !m.source().is_equal(&source)? {
+            return Err(invalid(format!(
+                "morphism `{}` source domain differs from its declaration",
+                def.name
+            )));
+        }
+        let resolved = m.with_target(target)?;
+        self.references
+            .borrow_mut()
+            .affs
+            .insert(key, resolved.clone());
+        Ok(resolved)
+    }
+
+    // Composition chains can be long. Keep their intermediate graphs on the
+    // heap so even debug builds can reach the recursion limit safely.
+    fn aff_in(&self, e: &AffExpr, env: &Env, depth: usize, enforce: bool) -> Result<Morphism> {
+        use AffExpr as A;
+        enum Step<'a> {
+            Eval(&'a AffExpr, usize),
+            Then,
+            Inverse,
+            Restrict(&'a DomExpr, usize),
+            OntoImage,
+            WithTarget(&'a DomExpr, usize),
+        }
+        let mut steps = vec![Step::Eval(e, depth)];
+        let mut values: Vec<Morphism> = Vec::new();
+        while let Some(step) = steps.pop() {
+            let mut pop = || values.pop().expect("evaluated morphism operand");
+            let value = match step {
+                Step::Eval(e, depth) => {
+                    if depth > 256 {
+                        return Err(invalid("recursive domain or morphism definition"));
+                    }
+                    let next = depth + 1;
+                    match e {
+                        A::Then(first, second) => {
+                            steps.extend([
+                                Step::Then,
+                                Step::Eval(second, next),
+                                Step::Eval(first, next),
+                            ]);
+                        }
+                        A::Inverse(inner) => steps.extend([Step::Inverse, Step::Eval(inner, next)]),
+                        A::Restrict { aff, subdomain } => {
+                            steps.extend([Step::Restrict(subdomain, depth), Step::Eval(aff, next)]);
+                        }
+                        A::OntoImage(inner) => {
+                            steps.extend([Step::OntoImage, Step::Eval(inner, next)]);
+                        }
+                        A::WithTarget { aff, target } => {
+                            steps.extend([Step::WithTarget(target, depth), Step::Eval(aff, next)]);
+                        }
+                        _ => values.push(self.aff_base(e, env, depth, enforce)?),
+                    }
+                    continue;
+                }
+                Step::Then => {
+                    let second = pop();
+                    pop().then(&second)?
+                }
+                Step::Inverse => pop().inverse()?,
+                Step::Restrict(d, depth) => {
+                    pop().restrict(&self.scoped_dom(d, env, depth, enforce)?)?
+                }
+                Step::OntoImage => pop().onto_image()?,
+                Step::WithTarget(d, depth) => {
+                    pop().with_target(self.scoped_dom(d, env, depth, enforce)?)?
+                }
+            };
+            values.push(value);
+        }
+        Ok(values.pop().expect("resolved morphism"))
+    }
+
+    fn aff_base(&self, e: &AffExpr, env: &Env, depth: usize, enforce: bool) -> Result<Morphism> {
+        use AffExpr as A;
+        let dom = |d| self.scoped_dom(d, env, depth, enforce);
+        let sub = |a| self.aff_in(a, env, depth + 1, enforce);
+        Ok(match e {
+            A::Ref { id, param_args } => {
+                return self.resolving(Definition::Aff(*id), || {
+                    self.aff_ref(*id, param_args, env, depth, enforce)
+                });
+            }
+            A::Identity(d) => Morphism::identity(&dom(d)?)?,
+            A::QuasiAffine {
+                source,
+                target,
+                outputs,
+                mode,
+                ..
+            } => {
+                let src = dom(source)?;
+                let dst = dom(target)?;
+                let outputs = outputs
+                    .iter()
+                    .map(|o| self.presburger_expr(o, env))
+                    .collect::<Result<Vec<_>>>()?;
+                Morphism::from_quasi_affine(src, dst, &outputs, *mode)?
+            }
+            A::Piecewise {
+                source,
+                target,
+                arms,
+            } => {
+                let src = dom(source)?;
+                let dst = dom(target)?;
+                let arms = arms
+                    .iter()
+                    .map(|(d, a)| Ok((dom(d)?, sub(a)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                Morphism::piecewise(src, dst, &arms)?
+            }
+            _ => unreachable!("composition handled by aff_in"),
+        })
+    }
+
+    /// Instantiate only the selected endpoint. A symbolic dilation by an
+    /// expression like 2*n+1 cannot be represented by renaming its parameter.
+    pub fn morphism_target(&self, expr: &AffExpr) -> Result<DomExpr> {
+        self.endpoint(expr, true)
+    }
+
+    fn endpoint(&self, expr: &AffExpr, target: bool) -> Result<DomExpr> {
+        use AffExpr as A;
+        match expr {
+            A::Ref { id, param_args } if !simple_arguments(param_args) => {
+                let def = self.aff_def(*id)?;
+                let dom = if target { &def.target } else { &def.source };
+                let env = self.args(&def.params, param_args, &self.env())?;
+                self.dom_ir(dom, &env, 0)
+            }
+            A::Then(a, b) => self.endpoint(if target { b } else { a }, target),
+            A::Inverse(inner) => self.endpoint(inner, !target),
+            A::Restrict { aff, .. } if target => self.endpoint(aff, true),
+            A::Restrict { subdomain, .. } => Ok((**subdomain).clone()),
+            A::WithTarget { aff, .. } if !target => self.endpoint(aff, false),
+            A::WithTarget { target, .. } => Ok((**target).clone()),
+            A::OntoImage(inner) => {
+                let source = self.endpoint(inner, false)?;
+                if target {
+                    Ok(DomExpr::Image {
+                        aff: inner.clone(),
+                        dom: Box::new(source),
+                    })
+                } else {
+                    Ok(source)
+                }
+            }
+            _ => {
+                let (src, dst) = self.program.aff_endpoints(expr);
+                Ok(if target { dst } else { src })
+            }
+        }
+    }
+
     fn dom_in(&self, e: &DomExpr, env: &Env, depth: usize, enforce: bool) -> Result<Dom> {
         if depth > 256 {
-            return Err(invalid("recursive domain definition"));
+            return Err(invalid("recursive domain or morphism definition"));
         }
         let sub = |e| self.dom_in(e, env, depth + 1, enforce);
         Ok(match e {
@@ -641,7 +878,9 @@ impl<'a> Resolver<'a> {
                     return Ok(value.clone());
                 }
                 self.require(&d.name, d.span, &d.param_constraints, &args)?;
-                let resolved = self.dom_in(&d.expr, &args, depth + 1, true)?;
+                let resolved = self.resolving(Definition::Dom(*id), || {
+                    self.dom_in(&d.expr, &args, depth + 1, true)
+                })?;
                 if resolved.lattice() != self.lattice(d.lattice)? {
                     return Err(invalid("domain definition lattice mismatch"));
                 }
@@ -676,9 +915,12 @@ impl<'a> Resolver<'a> {
             DomExpr::Union(a, b) => sub(a)?.union(&sub(b)?)?,
             DomExpr::Subtract(a, b) => sub(a)?.subtract(&sub(b)?)?,
             DomExpr::Translate { dom, shift } => sub(dom)?.translate(shift)?,
-            DomExpr::Image { .. } | DomExpr::Preimage { .. } => {
-                return Err(invalid("morphism domain not yet implemented"));
-            }
+            DomExpr::Image { aff, dom } => self
+                .aff_in(aff, env, depth + 1, enforce)?
+                .image_of(&self.scoped_dom(dom, env, depth, enforce)?)?,
+            DomExpr::Preimage { aff, dom } => self
+                .aff_in(aff, env, depth + 1, enforce)?
+                .preimage(&self.scoped_dom(dom, env, depth, enforce)?)?,
         })
     }
 }
@@ -693,9 +935,7 @@ impl Resolver<'_> {
     ) -> Result<poly_ir::Ty> {
         let env = self.args(params, args, &self.env())?;
         let resolved = self.type_in(ty, &env)?;
-        if args.iter().all(|a| {
-            a.terms.is_empty() || (a.constant == 0 && a.terms.len() == 1 && a.terms[0].1 == 1)
-        }) {
+        if simple_arguments(args) {
             Ok(ty.substitute_params(params, args))
         } else {
             Ok(resolved)
@@ -753,11 +993,18 @@ impl Resolver<'_> {
                     .collect::<Result<_>>()?,
                 span: *span,
             },
-            P::AffInjective { .. } | P::AffSurjective { .. } | P::AffBijective { .. } => {
-                return Err(invalid(
-                    "morphism predicate instantiation not yet implemented",
-                ));
-            }
+            P::AffInjective { aff, span } => P::AffInjective {
+                aff: self.aff_ir(aff, &env, 0)?,
+                span: *span,
+            },
+            P::AffSurjective { aff, span } => P::AffSurjective {
+                aff: self.aff_ir(aff, &env, 0)?,
+                span: *span,
+            },
+            P::AffBijective { aff, span } => P::AffBijective {
+                aff: self.aff_ir(aff, &env, 0)?,
+                span: *span,
+            },
         })
     }
 
@@ -902,6 +1149,50 @@ impl Resolver<'_> {
         .map(Some)
     }
 
+    fn infer_aff_constraints<'b>(
+        &self,
+        aff: &'b AffExpr,
+        doms: &mut Vec<&'b DomExpr>,
+        mut assume: impl FnMut(&[ParamDecl], &[ParamAff], &[ParamConstraint]) -> Result<()>,
+    ) -> Result<()> {
+        use AffExpr as A;
+        let mut affs = vec![aff];
+        while let Some(aff) = affs.pop() {
+            match aff {
+                A::Ref { id, param_args } => {
+                    let def = self.aff_def(*id)?;
+                    assume(&def.params, param_args, &def.param_constraints)?;
+                }
+                A::Identity(d) => doms.push(d),
+                A::QuasiAffine { source, target, .. } => {
+                    doms.extend([source.as_ref(), target.as_ref()]);
+                }
+                A::Piecewise {
+                    source,
+                    target,
+                    arms,
+                } => {
+                    doms.extend([source.as_ref(), target.as_ref()]);
+                    for (d, a) in arms {
+                        doms.push(d);
+                        affs.push(a);
+                    }
+                }
+                A::Then(a, b) => affs.extend([a.as_ref(), b.as_ref()]),
+                A::Inverse(a) | A::OntoImage(a) => affs.push(a),
+                A::Restrict {
+                    aff,
+                    subdomain: dom,
+                }
+                | A::WithTarget { aff, target: dom } => {
+                    affs.push(aff);
+                    doms.push(dom);
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Gather only the contracts visible at the assertion site. Each referenced
     // definition must independently justify references within its own body.
     pub fn inferred_context(&self, predicate: &GeoPredicate) -> Result<isl::Set> {
@@ -910,16 +1201,6 @@ impl Resolver<'_> {
         use PolyExpr as P;
         let mut polys = Vec::new();
         let mut doms = Vec::new();
-        match predicate {
-            G::Packs { poly, .. } | G::Tiles { poly, .. } => polys.push(poly),
-            G::DomSubset { sub, sup, .. } => doms.extend([sub, sup]),
-            G::DomDisjoint { lhs, rhs, .. } => doms.extend([lhs, rhs]),
-            G::DomPartition { target, pieces, .. } => {
-                doms.push(target);
-                doms.extend(pieces);
-            }
-            G::AffInjective { .. } | G::AffSurjective { .. } | G::AffBijective { .. } => {}
-        }
         let env = self.env();
         let mut context = self.context.clone();
         let mut assume = |params: &[ParamDecl],
@@ -932,6 +1213,20 @@ impl Resolver<'_> {
             }
             Ok(())
         };
+        match predicate {
+            G::Packs { poly, .. } | G::Tiles { poly, .. } => polys.push(poly),
+            G::DomSubset { sub, sup, .. } => doms.extend([sub, sup]),
+            G::DomDisjoint { lhs, rhs, .. } => doms.extend([lhs, rhs]),
+            G::DomPartition { target, pieces, .. } => {
+                doms.push(target);
+                doms.extend(pieces);
+            }
+            G::AffInjective { aff, .. }
+            | G::AffSurjective { aff, .. }
+            | G::AffBijective { aff, .. } => {
+                self.infer_aff_constraints(aff, &mut doms, &mut assume)?;
+            }
+        }
         while let Some(dom) = doms.pop() {
             match dom {
                 D::Ref { id, param_args } => {
@@ -947,10 +1242,11 @@ impl Resolver<'_> {
                     doms.extend([a.as_ref(), b.as_ref()]);
                 }
                 D::ShiftCoset { var, .. } => return Err(unbound_shift(var)),
-                D::Sublattice { dom, .. }
-                | D::Translate { dom, .. }
-                | D::Image { dom, .. }
-                | D::Preimage { dom, .. } => doms.push(dom),
+                D::Sublattice { dom, .. } | D::Translate { dom, .. } => doms.push(dom),
+                D::Image { aff, dom } | D::Preimage { aff, dom } => {
+                    doms.push(dom);
+                    self.infer_aff_constraints(aff, &mut doms, &mut assume)?;
+                }
                 D::Presburger { .. } | D::Universe(_) | D::Empty(_) => {}
             }
         }
@@ -1043,9 +1339,78 @@ impl Resolver<'_> {
         Ok(result)
     }
 
+    fn aff_ir(&self, expr: &AffExpr, env: &Env, depth: usize) -> Result<AffExpr> {
+        use AffExpr as A;
+        if depth > 256 {
+            return Err(invalid("recursive domain or morphism definition"));
+        }
+        let sub = |a| self.aff_ir(a, env, depth + 1).map(Box::new);
+        let dom = |d| self.dom_ir(d, env, depth + 1).map(Box::new);
+        Ok(match expr {
+            A::Ref { id, param_args } => {
+                let def = self.aff_def(*id)?;
+                let args = self.args(&def.params, param_args, env)?;
+                self.require(&def.name, def.span, &def.param_constraints, &args)?;
+                // Inlining keeps arbitrary-precision substitutions exact. Preserve
+                // the declared codomain even if the body has a narrower target.
+                self.resolving(Definition::Aff(*id), || {
+                    Ok(A::WithTarget {
+                        aff: Box::new(self.aff_ir(&def.expr, &args, depth + 1)?),
+                        target: Box::new(self.dom_ir(&def.target, &args, depth + 1)?),
+                    })
+                })?
+            }
+            A::Identity(d) => A::Identity(dom(d)?),
+            A::QuasiAffine {
+                source,
+                target,
+                outputs,
+                mode,
+                ..
+            } => A::QuasiAffine {
+                source: dom(source)?,
+                target: dom(target)?,
+                param_names: self.names.clone(),
+                outputs: outputs
+                    .iter()
+                    .map(|o| self.presburger_expr(o, env))
+                    .collect::<Result<_>>()?,
+                mode: *mode,
+            },
+            A::Piecewise {
+                source,
+                target,
+                arms,
+            } => A::Piecewise {
+                source: dom(source)?,
+                target: dom(target)?,
+                arms: arms
+                    .iter()
+                    .map(|(d, a)| {
+                        Ok((
+                            self.dom_ir(d, env, depth + 1)?,
+                            self.aff_ir(a, env, depth + 1)?,
+                        ))
+                    })
+                    .collect::<Result<_>>()?,
+            },
+            A::Then(first, second) => A::Then(sub(first)?, sub(second)?),
+            A::Inverse(inner) => A::Inverse(sub(inner)?),
+            A::Restrict { aff, subdomain } => A::Restrict {
+                aff: sub(aff)?,
+                subdomain: dom(subdomain)?,
+            },
+            A::OntoImage(inner) => A::OntoImage(sub(inner)?),
+            A::WithTarget { aff, target } => A::WithTarget {
+                aff: sub(aff)?,
+                target: dom(target)?,
+            },
+        })
+    }
+
     fn dom_ir(&self, expr: &DomExpr, env: &Env, depth: usize) -> Result<DomExpr> {
         if depth > 256 {
-            return Err(invalid("recursive domain definition"));
+            return Err(invalid("recursive domain or morphism definition"));
         }
         let sub = |expr| self.dom_ir(expr, env, depth + 1);
         Ok(match expr {
@@ -1072,7 +1437,9 @@ impl Resolver<'_> {
                     &definition.param_constraints,
                     &env,
                 )?;
-                self.dom_ir(&definition.expr, &env, depth + 1)?
+                self.resolving(Definition::Dom(*id), || {
+                    self.dom_ir(&definition.expr, &env, depth + 1)
+                })?
             }
             DomExpr::PolyAtLattice { poly, lattice } => DomExpr::PolyAtLattice {
                 poly: self.poly_ir(poly, env)?,
@@ -1089,7 +1456,15 @@ impl Resolver<'_> {
                 dom: Box::new(sub(dom)?),
                 shift: shift.clone(),
             },
-            _ => expr.clone(),
+            DomExpr::Image { aff, dom } => DomExpr::Image {
+                aff: Box::new(self.aff_ir(aff, env, depth + 1)?),
+                dom: Box::new(sub(dom)?),
+            },
+            DomExpr::Preimage { aff, dom } => DomExpr::Preimage {
+                aff: Box::new(self.aff_ir(aff, env, depth + 1)?),
+                dom: Box::new(sub(dom)?),
+            },
+            DomExpr::Empty(_) | DomExpr::Universe(_) => expr.clone(),
         })
     }
 }
