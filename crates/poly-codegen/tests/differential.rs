@@ -2770,14 +2770,21 @@ fn bind(name: &str, value: Expr, body: Expr) -> Expr {
 }
 
 fn tags(dom: &DomExpr) -> Expr {
-    tabulate(
-        dom,
-        Expr::binary(
+    tags_with_layout(dom, LayoutHint::Affine)
+}
+
+fn tags_with_layout(dom: &DomExpr, layout: LayoutHint) -> Expr {
+    Expr::new(ExprKind::TableFor {
+        var: "p".into(),
+        dom: dom.clone(),
+        body: Expr::binary(
             BinaryOp::Add,
             Expr::binary(BinaryOp::Mul, Expr::int(100), coord("p", 0)),
             coord("p", 1),
-        ),
-    )
+        )
+        .into(),
+        layout,
+    })
 }
 
 fn compare_call(ctx: &Context, p: &Program, func: &str, params: &[i64]) -> String {
@@ -3546,4 +3553,394 @@ fn push_add_folds_clamped_boundary_and_is_complex_adjoint() {
          assert!((lhs - rhs).norm() < 1e-10);",
     );
     execute_lowered(&module, &driver);
+}
+
+fn standard_space(p: &mut Program, dim: usize) -> (SpaceId, LatticeId) {
+    let space = AmbientSpace::euclidean(dim);
+    let s = p.add_space(format!("R^{dim}"), space.clone());
+    let z = p.add_lattice(format!("Z^{dim}"), s, Lattice::standard(space));
+    (s, z)
+}
+
+fn int_table(dom: &DomExpr, layout: &LayoutHint) -> Ty {
+    Ty::Table {
+        dom: dom.clone(),
+        elem: Ty::Int.into(),
+        layout: layout.clone(),
+    }
+}
+
+fn swizzle8(dom: &DomExpr) -> LayoutHint {
+    use PresburgerExpr::{Add, Coord, Mod};
+    let bank = Mod(Add(Coord(1).into(), Coord(0).into()).into(), 8);
+    LayoutHint::CustomAff(component_map(dom, dom, vec![Coord(0), bank]).into())
+}
+
+#[test]
+fn morphism_layout_tile4_index_pullback_and_push_add() {
+    use PresburgerExpr::{Coord, Div, Mod};
+    use poly_codegen::layout::LayoutStrategy;
+    let (mut p, s, z) = setup(2);
+    let (s4, z4) = standard_space(&mut p, 4);
+    let grid = box_dom(s, z, &[(0, 7); 2]);
+    let physical = box_dom(s4, z4, &[(0, 1), (0, 1), (0, 3), (0, 3)]);
+    let tile = component_map(
+        &grid,
+        &physical,
+        vec![
+            Div(Coord(0).into(), 4),
+            Div(Coord(1).into(), 4),
+            Mod(Coord(0).into(), 4),
+            Mod(Coord(1).into(), 4),
+        ],
+    );
+    let id = p.add_aff("tile4", vec![], grid.clone(), physical, tile);
+    let layout = LayoutHint::CustomAff(
+        AffExpr::Ref {
+            id,
+            param_args: vec![],
+        }
+        .into(),
+    );
+    let dom = DomExpr::Ref {
+        id: p.add_dom_with_layout("Grid", z, vec![], vec![], grid, layout.clone()),
+        param_args: vec![],
+    };
+    let ty = int_table(&dom, &layout);
+    let transpose = component_map(&dom, &dom, vec![Coord(1), Coord(0)]);
+    let fold = component_map(&dom, &dom, vec![Coord(0), Mod(Coord(1).into(), 4)]);
+    let result = Expr::new(ExprKind::Tuple(vec![
+        Expr::var("t"),
+        tabulate(&dom, read_at_p(Expr::var("t"))),
+        pullback(Expr::var("t"), &transpose),
+        push_add(Expr::var("t"), &fold),
+    ]));
+    function(
+        &mut p,
+        "tiled",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![
+            ty.clone(),
+            table_ty(dom.clone(), Ty::Int),
+            ty.clone(),
+            ty,
+        ]),
+        bind("t", tags_with_layout(&dom, layout), result),
+    );
+    let ctx = Context::new();
+    let module = lower_checked(&ctx, &p);
+    // The materialized pullback and pushforward inherit Grid's default layout.
+    let tiled = module
+        .layouts
+        .iter()
+        .filter(|l| l.storage.strategy == LayoutStrategy::CustomAffine);
+    assert_eq!(tiled.clone().count(), 3);
+    for l in tiled {
+        assert_eq!(l.storage.buffer_sizes(&[]).unwrap(), [64]);
+        for i in 0..8 {
+            for j in 0..8 {
+                let block = (i / 4) * 2 + j / 4;
+                let offset = 16 * block + 4 * (i % 4) + j % 4;
+                assert_eq!(
+                    l.storage.locate(&[], &[i, j]).unwrap(),
+                    (0, offset as usize)
+                );
+            }
+        }
+    }
+    execute_lowered(&module, &compare_call(&ctx, &p, "tiled", &[]));
+}
+
+fn quadrant_map(grid: &DomExpr, s: SpaceId, z: LatticeId, target: &DomExpr) -> AffExpr {
+    use PresburgerExpr::{Add, Const, Coord, Scale};
+    let mut arms = Vec::new();
+    for row in [0, 4] {
+        for col in [0, 4] {
+            let quadrant = box_dom(s, z, &[(row, row + 3), (col, col + 3)]);
+            let start = 16 * (2 * (row / 4) + col / 4);
+            let linear = Add(Scale(4.into(), Coord(0).into()).into(), Coord(1).into());
+            let offset = Const((start - 4 * row - col).into());
+            let arm = component_map(&quadrant, target, vec![Add(linear.into(), offset.into())]);
+            arms.push((quadrant, arm));
+        }
+    }
+    AffExpr::Piecewise {
+        source: grid.clone().into(),
+        target: target.clone().into(),
+        arms,
+    }
+}
+
+#[test]
+fn morphism_layout_swizzle_padding_and_piecewise_quadrants() {
+    use PresburgerExpr::{Add, Coord, Scale};
+    let (mut p, s, z) = setup(2);
+    let (line, z1) = standard_space(&mut p, 1);
+    let grid = box_dom(s, z, &[(0, 7); 2]);
+    let buffer = box_dom(line, z1, &[(0, 71)]);
+    let stride = Add(Scale(9.into(), Coord(0).into()).into(), Coord(1).into());
+    let padded = component_map(&grid, &buffer, vec![stride]);
+    let quadrants = quadrant_map(&grid, s, z, &box_dom(line, z1, &[(0, 63)]));
+    for (name, layout) in [
+        ("swizzled", swizzle8(&grid)),
+        ("padded", LayoutHint::CustomAff(padded.into())),
+        ("blocked", LayoutHint::CustomAff(quadrants.into())),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            int_table(&grid, &layout),
+            tags_with_layout(&grid, layout),
+        );
+    }
+    let ctx = Context::new();
+    let module = lower_checked(&ctx, &p);
+    assert_eq!(module.layouts.len(), module.functions.len());
+    let mut driver = String::new();
+    for (f, l) in module.functions.iter().zip(&module.layouts) {
+        let size = if f.name == "padded" { 72 } else { 64 };
+        assert_eq!(l.storage.alloc_size(&[]).unwrap(), size);
+        for i in 0..8 {
+            for j in 0..8 {
+                let offset = match f.name.as_str() {
+                    "swizzled" => i * 8 + (i + j) % 8,
+                    "padded" => i * 9 + j,
+                    "blocked" => (i / 4) * 32 + (j / 4) * 16 + (i % 4) * 4 + j % 4,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    l.storage.locate(&[], &[i, j]).unwrap(),
+                    (0, offset as usize)
+                );
+            }
+        }
+        let expected = table(eval_function(&ctx, &p, &f.name, &[], &[]).unwrap());
+        driver.push_str(&checks(&expected, &format!("{}()", f.name), size));
+    }
+    execute_lowered(&module, &driver);
+}
+
+#[test]
+fn morphism_layout_restricted_image_and_empty_parameters() {
+    use PresburgerExpr::{Add, Coord, Scale};
+    let (mut p, s, z) = setup(2);
+    let (line, z1) = standard_space(&mut p, 1);
+    let source = box_dom(s, z, &[(0, 7); 2]);
+    let dom = grid(s, z, 2);
+    for (name, target) in [
+        ("tight", DomExpr::Universe(z1)),
+        ("reserved", box_dom(line, z1, &[(0, 79)])),
+    ] {
+        let stride = Add(Scale(10.into(), Coord(0).into()).into(), Coord(1).into());
+        let map = component_map(&source, &target, vec![stride]);
+        let layout = LayoutHint::CustomAff(map.into());
+        p.add_function(FuncDef {
+            name: name.into(),
+            params: vec![ParamDecl::new("N")],
+            param_constraints: vec![ParamConstraint::ge("N", 0), ParamConstraint::le("N", 8)],
+            geo_obligations: vec![],
+            args: vec![],
+            ret_ty: int_table(&dom, &layout),
+            body: tags_with_layout(&dom, layout),
+            span: Span::default(),
+        });
+    }
+    let ctx = Context::new();
+    let module = lower_checked(&ctx, &p);
+    assert_eq!(module.layouts.len(), module.functions.len());
+    let mut driver = String::new();
+    for (f, l) in module.functions.iter().zip(&module.layouts) {
+        for n in [0, 1, 4, 8] {
+            let size = if n == 0 {
+                0
+            } else if f.name == "tight" {
+                (11 * (n - 1) + 1) as usize
+            } else {
+                80
+            };
+            assert_eq!(l.storage.alloc_size(&[n]).unwrap(), size);
+            for i in 0..n {
+                for j in 0..n {
+                    assert_eq!(
+                        l.storage.locate(&[n], &[i, j]).unwrap(),
+                        (0, (10 * i + j) as usize)
+                    );
+                }
+            }
+            let expected = table(eval_function(&ctx, &p, &f.name, &[n], &[]).unwrap());
+            driver.push_str(&checks(&expected, &format!("{}({n})", f.name), size));
+        }
+    }
+    execute_lowered(&module, &driver);
+}
+
+#[test]
+fn morphism_layout_named_targets_and_zero_dimensions() {
+    use poly_codegen::layout::plan_morphism_layout;
+    use poly_geom::{Dom, Morphism};
+    let ctx = Context::new();
+    let domain = |dim, text| {
+        Dom::from_lattice_coords(
+            Lattice::standard(AmbientSpace::euclidean(dim)),
+            vec!["N".into()],
+            ctx.read_set(text).unwrap(),
+        )
+        .unwrap()
+    };
+    let point = domain(1, "[N] -> { Input[i] : i = 2 and N > 0 }");
+    let empty = domain(1, "[N] -> { Input[i] : false }");
+    for (target, map, size, offset) in [
+        (
+            domain(2, "[N] -> { Buffer[i,j] : 0 <= i,j < 4 }"),
+            "[N] -> { Input[i] -> Buffer[i,1] }",
+            16,
+            9,
+        ),
+        (
+            domain(0, "[N] -> { Scalar[] }"),
+            "[N] -> { Input[i] -> Scalar[] }",
+            1,
+            0,
+        ),
+    ] {
+        let m = Morphism::from_map(point.clone(), target, ctx.read_map(map).unwrap()).unwrap();
+        let plan = plan_morphism_layout(&point, &m).unwrap();
+        assert_eq!(plan.alloc_size(&[0]).unwrap(), 0);
+        assert_eq!(plan.alloc_size(&[1]).unwrap(), size);
+        assert_eq!(plan.locate(&[1], &[2]).unwrap(), (0, offset));
+        let inactive = plan_morphism_layout(&empty, &m).unwrap();
+        assert_eq!(inactive.alloc_size(&[1]).unwrap(), 0);
+    }
+}
+
+#[test]
+fn morphism_wavefront_schedules_lower_once_with_custom_storage() {
+    use PresburgerExpr::{Add, Coord};
+    let (mut p, s, z) = setup(2);
+    let (_, z1) = standard_space(&mut p, 1);
+    let grid = box_dom(s, z, &[(0, 7); 2]);
+    let interior = box_dom(s, z, &[(1, 7); 2]);
+    let boundary = DomExpr::Subtract(grid.clone().into(), interior.clone().into());
+    let time = Add(Coord(0).into(), Coord(1).into());
+    let wave1d = component_map(&grid, &DomExpr::Universe(z1), vec![time.clone()]);
+    let wave2d = component_map(&grid, &DomExpr::Universe(z), vec![time, Coord(0)]);
+    let schedule = |aff: &AffExpr, tile| ScheduleHint::Morph {
+        aff: aff.clone().into(),
+        tile,
+    };
+    let tiled = schedule(&wave2d, Some(vec![2, 2]));
+    let update = Expr::binary(
+        BinaryOp::Add,
+        index("dp", "p", &[-1, 0]),
+        index("dp", "p", &[0, -1]),
+    );
+    for (name, hint, layout) in [
+        ("diagonal", schedule(&wave1d, None), LayoutHint::Affine),
+        ("wave", schedule(&wave2d, None), LayoutHint::Affine),
+        ("tiled", tiled.clone(), LayoutHint::Affine),
+        ("combined", tiled, swizzle8(&grid)),
+        (
+            "automatic",
+            ScheduleHint::Tile(vec![2, 2]),
+            LayoutHint::Affine,
+        ),
+        (
+            "matrix",
+            ScheduleHint::Affine(poly_geom::RatMat::from_int_rows(&[&[1, 1], &[1, 0]]).unwrap()),
+            LayoutHint::Affine,
+        ),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            int_table(&grid, &layout),
+            Expr::new(ExprKind::RecTable {
+                name: "dp".into(),
+                elem_ty: Ty::Int.into(),
+                var: "p".into(),
+                dom: grid.clone().into(),
+                arms: vec![
+                    (boundary.clone(), Expr::int(1)),
+                    (interior.clone(), update.clone()),
+                ],
+                layout,
+                schedule_hint: Some(hint),
+            }),
+        );
+    }
+    let ctx = Context::new();
+    let checked =
+        poly_typeck::check_program(&ctx, &p, poly_typeck::TypeckOptions::default()).unwrap();
+    let module = poly_codegen::lower_program(&ctx, &p, &checked).unwrap();
+    assert_eq!(module.layouts.len(), module.functions.len());
+    // A second tiling pass can preserve results. Compare the actual loop trees
+    // against direct lowering of the schedules the checker verified.
+    let loops: Vec<_> = module
+        .loops
+        .iter()
+        .filter(|l| !module.layouts.iter().any(|layout| layout.visitor == l.name))
+        .collect();
+    assert_eq!(loops.len(), checked.rec_schedules.len());
+    for (l, (_, schedule)) in loops.iter().zip(&checked.rec_schedules) {
+        let expected = isl::AstBuild::new(&ctx)
+            .node_from_schedule(schedule)
+            .unwrap();
+        assert_eq!(
+            l.ast.as_ref().unwrap().to_str().unwrap(),
+            expected.to_str().unwrap()
+        );
+    }
+    let mut driver = String::new();
+    for (f, l) in module.functions.iter().zip(&module.layouts) {
+        if f.name == "combined" {
+            assert_eq!(l.storage.locate(&[], &[3, 7]).unwrap(), (0, 26));
+        }
+        let expected = table(eval_function(&ctx, &p, &f.name, &[], &[]).unwrap());
+        driver.push_str(&checks(&expected, &format!("{}()", f.name), 64));
+    }
+    execute_lowered(&module, &driver);
+}
+
+#[test]
+fn empty_morphism_recurrence_has_no_band_or_allocation() {
+    let (mut p, s, z) = setup(2);
+    let source = box_dom(s, z, &[(0, 7); 2]);
+    let dom = DomExpr::Empty(z);
+    let layout = swizzle8(&source);
+    function(
+        &mut p,
+        "empty_wave",
+        vec![],
+        vec![],
+        int_table(&dom, &layout),
+        Expr::new(ExprKind::RecTable {
+            name: "dp".into(),
+            elem_ty: Ty::Int.into(),
+            var: "p".into(),
+            dom: dom.into(),
+            arms: vec![],
+            layout,
+            schedule_hint: Some(ScheduleHint::Morph {
+                aff: AffExpr::Identity(source.into()).into(),
+                tile: Some(vec![2, 2]),
+            }),
+        }),
+    );
+    let ctx = Context::new();
+    let options = poly_typeck::TypeckOptions::default();
+    let checked = poly_typeck::check_program(&ctx, &p, options).unwrap();
+    let out = poly_codegen::inspect_program(&ctx, &p, &checked, None, options).unwrap();
+    assert!(
+        out.contains("schedule: ") && out.contains("tile(2, 2)"),
+        "{out}"
+    );
+    assert!(!out.contains("coincident:"), "{out}");
+    let module = poly_codegen::lower_program(&ctx, &p, &checked).unwrap();
+    let expected = table(eval_function(&ctx, &p, "empty_wave", &[], &[]).unwrap());
+    execute_lowered(&module, &checks(&expected, "empty_wave()", 0));
 }
