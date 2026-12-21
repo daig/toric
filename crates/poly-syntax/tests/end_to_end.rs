@@ -483,10 +483,7 @@ fn rational_witnesses() {
             message: "invalid partition".into(),
         },
     ] {
-        let err = poly_typeck::TypeError {
-            span: poly_ir::Span::new(0, 1),
-            kind,
-        };
+        let err = poly_typeck::TypeError::new(poly_ir::Span::new(0, 1), kind);
         let rendered = render_type_error("x", "test.poly", &err);
         assert!(rendered.contains("[1/2, 1/2]"), "{rendered}");
         assert!(!rendered.contains("RatVec") && !rendered.contains("Some("));
@@ -1028,4 +1025,164 @@ fn lattice_invariants() {
     assert_float(&v[7], 0.5);
     assert_eq!(v[8], Value::Int(240));
     assert_float(&v[9], PI.powi(4) / 384.);
+}
+
+fn rendered_failure(source: &str) -> String {
+    let program = parse_program(source).unwrap();
+    let errors =
+        check_program(&isl::Context::new(), &program, TypeckOptions::default()).unwrap_err();
+    render_type_error(source, "test.poly", &errors[0])
+}
+
+#[test]
+fn precondition_diagnostic() {
+    let source = "fn need_two[t: Int | t >= 2]() -> Int { t }
+fn caller[n: Int | n >= 1]() -> Int { need_two[n]() }";
+    let rendered = rendered_failure(source);
+    for part in [
+        "counterexample: n = 1",
+        "unproven under active context `{ n : Int | n >= 1 }`",
+        "1 | fn need_two[t: Int | t >= 2]() -> Int { t }\n   |                      ------ required by precondition on `need_two` here",
+        "= help: refine parameter context with `if n >= 2 { ... }`",
+    ] {
+        assert!(rendered.contains(part), "{rendered}");
+    }
+}
+
+#[test]
+fn spectral_diagnostics() {
+    let rendered = rendered_failure(
+        "poly P = { [x]: R^1 | -1 <= 2*x <= 1 };
+poly W = { [x]: R^1 | -2 <= x <= 2 };
+fn bad(u: Bandlimited<P,Z^1,W>) -> Complex { (u + u.modulate([1])).eval([0]) }",
+    );
+    for part in [
+        "witness lattice shift",
+        "witness overlap point",
+        "= note: cross-band Nyquist packing failed",
+        "= help: resample both fields",
+    ] {
+        assert!(rendered.contains(part), "{rendered}");
+    }
+    let rendered = rendered_failure(
+        "dom Line[N: Int | N >= 1] = { [k]: R^1 | 0 <= k < N } @ Z^1;
+fn bad[N: Int | N >= 1]() -> Complex {
+    closed_sum [k] in Line[N] => exp(i * float(k * k))
+}",
+    );
+    assert!(
+        rendered.contains(&format!("| {}^^^^^ type error", " ".repeat(47))),
+        "{rendered}"
+    );
+    assert!(rendered.contains("--- in this `closed_sum`"), "{rendered}");
+}
+
+#[test]
+fn explain_declarations() {
+    use poly_ir::{CosetId, DomId, ExplainTarget as Target, LatticeId, PolyId};
+    let program = parse_program(
+        "
+        #[explain] space S = Space<1>::euclidean();
+        #[explain] lattice L = 2 * Z^1;
+        #[explain] coset C = Z^1 / L;
+        #[explain] type Dual = C.dual();
+        #[explain] poly P = { [x]: R^1 | 0 <= x <= 1 };
+        #[explain] dom D = P @ L;
+        #[explain] fn f() -> Int { 1 }
+    ",
+    )
+    .unwrap();
+    assert_eq!(
+        program.explain_targets,
+        [
+            Target::Space(SpaceId(0)),
+            Target::Lattice(LatticeId(0)),
+            Target::Coset(CosetId(0)),
+            Target::Coset(CosetId(1)),
+            Target::Poly(PolyId(0)),
+            Target::Dom(DomId(0)),
+            Target::Func("f".into()),
+        ]
+    );
+    for (source, message) in [
+        (
+            "#[explain] static_assert!(true);",
+            "only valid on declarations",
+        ),
+        (
+            "fn f() -> Int { #[explain] let x = 1; x }",
+            "only valid on top-level",
+        ),
+        ("#[explain] #[explain] fn f() -> Int { 1 }", "duplicate"),
+        ("#[other] fn f() -> Int { 1 }", "unsupported"),
+    ] {
+        let errors = parse_program(source).unwrap_err();
+        assert!(errors[0].message.contains(message), "{errors:?}");
+    }
+}
+
+#[test]
+fn recover_declarations_and_bindings() {
+    let source = "fn bad() -> Int { let x = ; let y = ; 0 } poly P = ;";
+    let errors = parse_program(source).unwrap_err();
+    assert_eq!(
+        errors.iter().map(|e| e.span.start).collect::<Vec<_>>(),
+        source
+            .match_indices(';')
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>(),
+        "{errors:?}"
+    );
+    let errors =
+        parse_program("💥 β fn f() -> Int { rec a: Int = 0; let b = ; 0 } /*").unwrap_err();
+    assert_eq!(errors.len(), 5, "{errors:?}");
+    assert_eq!(errors[0].span.end, 4);
+    assert_eq!(errors[1].span.end, 7);
+    assert!(errors[2].message.contains("unterminated"));
+}
+
+#[test]
+fn recover_nested_and_annotated_errors() {
+    let source = "#[explain] poly P = ;
+fn bad() -> Int { let x = { let y = ; 1 }; let z = ; 0 }
+fn broken() -> Int { 0 + }
+poly Q = ;";
+    let errors = parse_program(source).unwrap_err();
+    let lines = errors
+        .iter()
+        .map(|e| source[..e.span.start].lines().count())
+        .collect::<Vec<_>>();
+    assert_eq!(lines, [1, 2, 2, 3, 4], "{errors:?}");
+}
+
+#[test]
+fn rich_diagnostic_aligns_gutter_to_last_label() {
+    use poly_syntax::{Diagnostic, Span, render_rich_diagnostic};
+    let source = "éx\n\n\n\n\n\n\n\n\nabc";
+    let diag = Diagnostic {
+        message: "failure".into(),
+        primary_span: Span::new(2, 3),
+        primary_label: "here".into(),
+        secondary: vec![
+            (Span::new(0, 2), "first".into()),
+            (Span::new(12, 15), "last".into()),
+        ],
+        notes: vec!["detail".into()],
+        helps: vec!["suggestion".into()],
+    };
+    assert_eq!(
+        render_rich_diagnostic(source, "test.poly", &diag),
+        "error: failure
+  --> test.poly:1:2
+    |
+  1 | éx
+    |  ^ here
+  1 | éx
+    | - first
+ 10 | abc
+    | --- last
+    = note: detail
+    = help: suggestion
+"
+    );
 }

@@ -3,7 +3,7 @@
 
 use poly_ir::Program;
 pub use poly_ir::Span;
-use std::fmt;
+use std::fmt::{self, Write};
 
 mod lower;
 mod parser;
@@ -26,9 +26,8 @@ impl fmt::Display for SyntaxError {
 impl std::error::Error for SyntaxError {}
 
 pub fn parse_program(source: &str) -> Result<Program, Vec<SyntaxError>> {
-    parser::Parser::new(source)
-        .and_then(lower::parse)
-        .map_err(|err| vec![err])
+    let (parser, errors) = parser::Parser::new(source);
+    lower::parse(parser, errors)
 }
 
 pub fn render_diagnostic(
@@ -38,6 +37,38 @@ pub fn render_diagnostic(
     label: &str,
     message: &str,
 ) -> String {
+    render_rich_diagnostic(
+        source,
+        filename,
+        &Diagnostic {
+            message: message.into(),
+            primary_span: span,
+            primary_label: label.into(),
+            secondary: Vec::new(),
+            notes: Vec::new(),
+            helps: Vec::new(),
+        },
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub message: String,
+    pub primary_span: Span,
+    pub primary_label: String,
+    pub secondary: Vec<(Span, String)>,
+    pub notes: Vec<String>,
+    pub helps: Vec<String>,
+}
+
+struct Excerpt<'a> {
+    text: &'a str,
+    line: usize,
+    column: usize,
+    width: usize,
+}
+
+fn excerpt(source: &str, span: Span) -> Excerpt<'_> {
     let mut start = span.start.min(source.len());
     while !source.is_char_boundary(start) {
         start -= 1;
@@ -53,14 +84,52 @@ pub fn render_diagnostic(
         end -= 1;
     }
     let width = source[start..end].chars().count().max(1);
-    let gutter = line.to_string().len();
-    format!(
-        "error: {message}\n {pad:>gutter$}--> {filename}:{line}:{column}\n {pad:>gutter$} |\n {line:>gutter$} | {}\n {pad:>gutter$} | {}{} {label}\n",
-        &source[line_start..line_end],
-        " ".repeat(column - 1),
-        "^".repeat(width),
-        pad = ""
-    )
+    Excerpt {
+        text: &source[line_start..line_end],
+        line,
+        column,
+        width,
+    }
+}
+
+pub fn render_rich_diagnostic(source: &str, filename: &str, diag: &Diagnostic) -> String {
+    let primary = excerpt(source, diag.primary_span);
+    let secondary = diag
+        .secondary
+        .iter()
+        .map(|(span, label)| (excerpt(source, *span), label))
+        .collect::<Vec<_>>();
+    let gutter = secondary
+        .iter()
+        .fold(primary.line, |max, (part, _)| max.max(part.line))
+        .to_string()
+        .len();
+    let pad = " ".repeat(gutter + 2);
+    let mut out = format!(
+        "error: {}\n  --> {filename}:{}:{}\n{pad}|\n",
+        diag.message, primary.line, primary.column
+    );
+    let mut annotate = |part: Excerpt<'_>, marker: &str, label: &str| {
+        writeln!(out, " {:>gutter$} | {}", part.line, part.text).unwrap();
+        writeln!(
+            out,
+            "{pad}| {}{} {label}",
+            " ".repeat(part.column - 1),
+            marker.repeat(part.width)
+        )
+        .unwrap();
+    };
+    annotate(primary, "^", &diag.primary_label);
+    for (part, label) in secondary {
+        annotate(part, "-", label);
+    }
+    for note in &diag.notes {
+        writeln!(out, "{pad}= note: {note}").unwrap();
+    }
+    for help in &diag.helps {
+        writeln!(out, "{pad}= help: {help}").unwrap();
+    }
+    out
 }
 
 pub fn render_syntax_error(source: &str, filename: &str, err: &SyntaxError) -> String {
@@ -68,6 +137,50 @@ pub fn render_syntax_error(source: &str, filename: &str, err: &SyntaxError) -> S
 }
 
 pub fn render_type_error(source: &str, filename: &str, err: &poly_typeck::TypeError) -> String {
+    use poly_typeck::TypeErrorKind;
+    let (message, primary_label) = match &err.kind {
+        TypeErrorKind::PreconditionFailed {
+            target,
+            requirement,
+            active_context,
+            counterexample,
+        } => {
+            let mut message =
+                format!("parameter precondition `{requirement}` for `{target}` is not satisfied");
+            if !counterexample.is_empty() {
+                let witness = counterexample
+                    .iter()
+                    .map(|(k, v)| format!("{k} = {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(message, " (counterexample: {witness})").unwrap();
+            }
+            (
+                message,
+                format!("unproven under active context `{active_context}`"),
+            )
+        }
+        _ => (type_error_message(err), "type error".into()),
+    };
+    render_rich_diagnostic(
+        source,
+        filename,
+        &Diagnostic {
+            message,
+            primary_label,
+            primary_span: err.span,
+            secondary: err
+                .secondary
+                .iter()
+                .map(|l| (l.span, l.message.clone()))
+                .collect(),
+            notes: err.notes.clone(),
+            helps: err.helps.clone(),
+        },
+    )
+}
+
+fn type_error_message(err: &poly_typeck::TypeError) -> String {
     use poly_geom::{CoverageError, TilingFailure};
     use poly_typeck::TypeErrorKind;
     fn coordinates<T: fmt::Display>(values: &[T]) -> String {
@@ -81,7 +194,7 @@ pub fn render_type_error(source: &str, filename: &str, err: &poly_typeck::TypeEr
         )
     }
     let point_text = |point: &poly_geom::RatVec| coordinates(point.as_slice());
-    let message = match &err.kind {
+    match &err.kind {
         TypeErrorKind::PackingFailed { witness }
         | TypeErrorKind::TilingFailed {
             failure: TilingFailure::Overlap(witness),
@@ -151,6 +264,5 @@ pub fn render_type_error(source: &str, filename: &str, err: &poly_typeck::TypeEr
             text.split_once(": ")
                 .map_or(text.clone(), |(_, message)| message.to_owned())
         }
-    };
-    render_diagnostic(source, filename, err.span, "type error", &message)
+    }
 }
