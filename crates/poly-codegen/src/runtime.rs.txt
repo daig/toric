@@ -343,10 +343,14 @@ impl PartialEq for Bandlimited {
     }
 }
 impl Bandlimited {
-    pub fn norm_l2(&self) -> f64 {
+    pub fn norm_sqr_l2(&self) -> f64 {
         let mut sum = 0.0f64;
         self.samples.for_each(|_, v| sum += v.norm_sqr());
-        (sum * self.lattice_det).max(0.0).sqrt()
+        (sum * self.lattice_det).max(0.0)
+    }
+
+    pub fn norm_l2(&self) -> f64 {
+        self.norm_sqr_l2().sqrt()
     }
 
     pub fn eval(&self, x: &[f64]) -> Complex {

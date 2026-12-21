@@ -26,6 +26,10 @@ impl Value {
 pub(super) fn unary(program: &Program, op: UnaryOp, value: Value) -> EvalResult<Value> {
     use UnaryOp::*;
     use Value::*;
+    let norm = |squared: f64| {
+        let sq = squared.max(0.0);
+        Float(if op == Norm { sq.sqrt() } else { sq })
+    };
     Ok(match (op, value) {
         (Neg, Coset { coset, coords }) => Coset {
             coset,
@@ -37,13 +41,13 @@ pub(super) fn unary(program: &Program, op: UnaryOp, value: Value) -> EvalResult<
             }
             Bandlimited(f)
         }
-        (Norm, Bandlimited(f)) => {
+        (Norm | NormSq, Bandlimited(f)) => {
             let det = program.lattice(f.lattice).lattice.det_f64()?;
             let mut sum = 0.0;
             for v in f.samples.entries.values() {
                 sum += v.complex()?.norm_sqr();
             }
-            Float((det * sum).max(0.0).sqrt())
+            norm(det * sum)
         }
         (Neg, Int(v)) => Int(v.checked_neg().ok_or_else(|| invalid("integer overflow"))?),
         (Neg, Float(v)) => Float(-v),
@@ -56,9 +60,19 @@ pub(super) fn unary(program: &Program, op: UnaryOp, value: Value) -> EvalResult<
         (Conj, Complex(v)) => Complex(v.conj()),
         (Re, Complex(v)) => Float(v.re),
         (Im, Complex(v)) => Float(v.im),
-        (Norm, VecR { space, coords }) => {
-            Float(dot(program, space, &coords, &coords)?.max(0.0).sqrt())
+        (Norm | NormSq, VecR { space, coords }) => norm(dot(program, space, &coords, &coords)?),
+        (
+            Norm | NormSq,
+            Index {
+                lattice,
+                ambient_coords,
+                ..
+            },
+        ) => {
+            let space = program.lattice(lattice).space;
+            norm(dot(program, space, &ambient_coords, &ambient_coords)?)
         }
+        (NormSq, Complex(v)) => Float(v.norm_sqr()),
         (Norm, Complex(v)) => Float(v.norm()),
         (Exp, Complex(v)) => Complex(v.exp()),
         (Exp, Float(v)) => Float(v.exp()),

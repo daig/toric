@@ -246,6 +246,25 @@ impl Evaluator<'_> {
             LatticeCoord { var: n, axis } if n == var => {
                 (QPolynomial::var_on_domain(space, SetDim::Set, *axis), false)
             }
+            Unary(UnaryOp::NormSq, e) if matches!(&e.kind, Var(n) | IndexToVecR(n) if n == var) => {
+                // Lattice coordinates k have squared length k^T (B^T G B) k.
+                let gram = dom.lattice().gram()?;
+                let coord = |i| QPolynomial::var_on_domain(space.clone(), SetDim::Set, i);
+                let mut sum = QPolynomial::val_on_domain(space.clone(), 0);
+                for i in 0..dom.dim() {
+                    for j in 0..dom.dim() {
+                        let coefficient = gram.get(i, j);
+                        if !coefficient.is_zero() {
+                            let c = QPolynomial::val_on_domain(
+                                space.clone(),
+                                coefficient.to_isl_val(dom.ctx())?,
+                            );
+                            sum = sum.add(c.mul(coord(i))?.mul(coord(j))?)?;
+                        }
+                    }
+                }
+                (sum, true)
+            }
             Unary(UnaryOp::Neg | UnaryOp::IntToFloat, e) => {
                 let Some((p, is_float)) = Self::polynomial(var, e, dom, params, env)? else {
                     return Ok(None);
@@ -374,6 +393,7 @@ impl Evaluator<'_> {
             | Vol(_)
             | HausdorffVol(_)
             | LatticeInvariant { .. }
+            | VecCoord { .. }
             | LatticeDet(_)
             | Binary(BinaryOp::Dot, _, _) => Ty::Float,
             CosetCharacter { .. }
@@ -463,7 +483,6 @@ impl Evaluator<'_> {
                 };
                 items.get(*i)?.clone()
             }
-            VecCoord { .. } => Ty::Float,
             TableFor {
                 dom, body, layout, ..
             } => Ty::Table {
