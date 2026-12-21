@@ -2,12 +2,12 @@
 use crate::{CodegenError, CodegenResult, layout, math};
 use poly_geom::{CosetGroup, DiscreteBrion, Dom, RatMat, RatVec, ehrhart_card};
 use poly_ir::{
-    DomExpr, ExplainTarget as Target, Expr, ExprKind, LayoutHint, ParamConstraint, ParamDecl,
-    Program, ScheduleHint,
+    AffExpr, AffId, DomExpr, ExplainTarget as Target, Expr, ExprKind, LayoutHint, ParamAff,
+    ParamConstraint, ParamDecl, Program, ScheduleHint,
 };
 use poly_typeck::{
-    AnalyticKind, CheckedProgram, TypeckOptions, build_param_context, resolve_dom_expr,
-    resolve_poly_expr,
+    AnalyticKind, CheckedProgram, TypeckOptions, build_param_context, resolve_aff_expr,
+    resolve_dom_expr, resolve_poly_expr,
 };
 use std::{collections::HashMap, fmt::Write};
 
@@ -36,6 +36,7 @@ pub fn inspect_program(
         collect!(cosets, Coset, CosetId, "__coset_");
         collect!(polys, Poly, PolyId, "__facet_");
         collect!(doms, Dom, DomId);
+        collect!(affs, Aff, AffId);
         for f in &program.functions {
             if item_filter.is_none_or(|n| n == f.name) {
                 targets.push(Target::Func(f.name.clone()));
@@ -153,17 +154,7 @@ fn report(
                     pieces(&mut out, "  card", &ehrhart_card(&dom)?, &scope.names)?;
                 }
             }
-            Target::Aff(id) => {
-                let d = p.aff(*id);
-                writeln!(
-                    out,
-                    "aff {}: {} -> {}",
-                    d.name,
-                    p.format_dom(&d.source),
-                    p.format_dom(&d.target)
-                )
-                .unwrap();
-            }
+            Target::Aff(id) => aff(&mut out, ctx, p, *id)?,
             Target::Func(n) => out.push_str(functions.get(n.as_str()).ok_or_else(|| unknown(n))?),
         }
     }
@@ -265,6 +256,63 @@ fn poly(
     }
     Ok(())
 }
+fn coord_names(dim: usize, params: &[String]) -> Vec<String> {
+    if dim <= 3 && !params.iter().any(|x| matches!(x.as_str(), "i" | "j" | "k")) {
+        ["i", "j", "k"][..dim].iter().map(|x| (*x).into()).collect()
+    } else {
+        layout::fresh_names("k", dim, params)
+    }
+}
+
+fn aff(out: &mut String, ctx: &isl::Context, p: &Program, id: AffId) -> CodegenResult<()> {
+    let d = p
+        .affs
+        .get(id.0)
+        .ok_or_else(|| unknown(&format!("Aff({id:?})")))?;
+    let scope = Scope::new(ctx, &d.params, &d.param_constraints)?;
+    let reference = AffExpr::Ref {
+        id,
+        param_args: scope.names.iter().map(ParamAff::var).collect(),
+    };
+    let m = resolve_aff_expr(ctx, p, &reference, &scope.names, &scope.context)?;
+    writeln!(
+        out,
+        "aff {}{}: {} -> {}",
+        d.name,
+        params(p, &d.params, &d.param_constraints),
+        p.format_dom(&d.source),
+        p.format_dom(&d.target)
+    )
+    .unwrap();
+    let inj = m.is_injective()?;
+    let surj = m.is_surjective()?;
+    writeln!(
+        out,
+        "  injective: {inj}, surjective: {surj}, bijective: {}",
+        inj && surj
+    )
+    .unwrap();
+    let names = &scope.names;
+    let coords = coord_names(m.source().dim(), names);
+    let map = m.as_pw_multi_aff()?;
+    writeln!(out, "  lattice coordinates [{}]:", coords.join(", ")).unwrap();
+    if map.plain_is_empty() {
+        writeln!(out, "    empty source").unwrap();
+    }
+    for (set, tuple) in map.pieces() {
+        let guard = math::predicate(&set, names.len(), coords.len())?
+            .simplify()
+            .display_math(names, &coords);
+        let mut outputs = Vec::with_capacity(m.target().dim());
+        for j in 0..m.target().dim() {
+            let expr = math::integer_affine(tuple.at(j), names.len(), coords.len())?;
+            outputs.push(expr.simplify().display_math(names, &coords));
+        }
+        writeln!(out, "    when {guard} => [{}]", outputs.join(", ")).unwrap();
+    }
+    Ok(())
+}
+
 fn pieces(
     out: &mut String,
     label: &str,
@@ -605,19 +653,7 @@ impl<'a> Walker<'a> {
         } else {
             writeln!(out, "    density: card / total allocation").unwrap();
         }
-        let coords = if dom.dim() <= 3
-            && !s
-                .names
-                .iter()
-                .any(|x| matches!(x.as_str(), "i" | "j" | "k"))
-        {
-            ["i", "j", "k"][..dom.dim()]
-                .iter()
-                .map(|x| (*x).into())
-                .collect()
-        } else {
-            layout::fresh_names("k", dom.dim(), &s.names)
-        };
+        let coords = coord_names(dom.dim(), &s.names);
         if storage.split.is_some() {
             writeln!(out, "    indices use sublattice coordinates").unwrap();
         }
