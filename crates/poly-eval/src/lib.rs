@@ -301,6 +301,13 @@ pub fn eval_all_tests_with_max_ops(
         .collect()
 }
 
+pub(crate) struct CachedMorphism {
+    pub expr: AffExpr,
+    pub params: Params,
+    pub morphism: poly_geom::Morphism,
+    pub outputs: Vec<isl::PwAff>,
+}
+
 pub struct Evaluator<'a> {
     ctx: &'a isl::Context,
     program: &'a Program,
@@ -308,6 +315,7 @@ pub struct Evaluator<'a> {
     pub closed_sum_mode: ClosedSumMode,
     fourier_cache: Vec<(PolyExpr, bool, Params, PolyFourier)>,
     brion_cache: Vec<(DomExpr, Params, DiscreteBrion)>,
+    morphism_cache: std::cell::RefCell<Vec<CachedMorphism>>,
 }
 impl<'a> Evaluator<'a> {
     pub fn new(ctx: &'a isl::Context, program: &'a Program) -> Self {
@@ -318,6 +326,7 @@ impl<'a> Evaluator<'a> {
             closed_sum_mode: ClosedSumMode::default(),
             fourier_cache: Vec::new(),
             brion_cache: Vec::new(),
+            morphism_cache: std::cell::RefCell::new(Vec::new()),
         }
     }
     pub fn with_max_operations(mut self, max_operations: u64) -> Self {
@@ -467,9 +476,25 @@ impl<'a> Evaluator<'a> {
         params: &Params,
         env: &Env,
     ) -> EvalResult<Vec<i64>> {
-        let m = self.resolve_morphism(aff, params)?;
+        let (m, pw_affs) = self.cached_morphism(aff, params)?;
         let source = self.index_key(m.source().lattice(), index, params, env)?;
-        Ok(m.apply_lattice_point(&[], &source)?)
+        if source.len() != m.source().dim() {
+            return Err(invalid("morphism input dimension mismatch"));
+        }
+        if pw_affs.is_empty() {
+            return Ok(m.apply_lattice_point(&[], &source)?);
+        }
+        let space = m.source().raw_coords().set_space();
+        let point = isl::Point::new(space, 1, self.ctx.int_vec(source.iter().copied()));
+        let mut out = Vec::with_capacity(pw_affs.len());
+        for pw in &pw_affs {
+            let val = pw.eval(&point)?;
+            let Some(coord) = val.to_i64() else {
+                return Ok(m.apply_lattice_point(&[], &source)?);
+            };
+            out.push(coord);
+        }
+        Ok(out)
     }
     fn choose_arm<'b>(
         &self,

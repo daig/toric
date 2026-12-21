@@ -153,10 +153,35 @@ impl Evaluator<'_> {
             MinkowskiDiff(a, b) => resolve(a)?.minkowski_diff(&resolve(b)?)?,
         })
     }
-    pub(super) fn resolve_morphism(&self, expr: &AffExpr, params: &Params) -> EvalResult<Morphism> {
-        Ok(self
+    pub(super) fn cached_morphism(
+        &self,
+        expr: &AffExpr,
+        params: &Params,
+    ) -> EvalResult<(Morphism, Vec<isl::PwAff>)> {
+        if let Some(entry) = self
+            .morphism_cache
+            .borrow()
+            .iter()
+            .find(|c| &c.expr == expr && &c.params == params)
+        {
+            return Ok((entry.morphism.clone(), entry.outputs.clone()));
+        }
+        let morphism = self
             .resolve_geometry(Step::Aff(expr, 0), params)?
-            .morphism())
+            .morphism();
+        let pma = morphism.as_pw_multi_aff()?;
+        let outputs = (0..morphism.target().dim())
+            .map(|j| Ok(pma.pw_aff_at(j)?))
+            .collect::<EvalResult<Vec<_>>>()?;
+        self.morphism_cache
+            .borrow_mut()
+            .push(super::CachedMorphism {
+                expr: expr.clone(),
+                params: params.clone(),
+                morphism: morphism.clone(),
+                outputs: outputs.clone(),
+            });
+        Ok((morphism, outputs))
     }
 
     pub(super) fn resolve_dom(

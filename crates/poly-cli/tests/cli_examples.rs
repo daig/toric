@@ -828,3 +828,87 @@ test \"repl inline test\" {
     assert!(success(cli("fmt", &messy, &[])).contains("Formatted 1 of 1 file(s)."));
     assert!(success(cli("fmt", &messy, &["--check"])).contains("All 1 file(s) formatted."));
 }
+
+#[test]
+fn phase2_aff_morphisms_cli_and_build() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("morphisms_p2.poly");
+    let source = r#"
+dom Grid[N: Int | N >= 3] = [0..N]^2 @ Z^2;
+dom Interior[N: Int | N >= 3] = [1..N]^2 @ Z^2;
+dom Boundary[N: Int | N >= 3] = Grid[N] \ Interior[N];
+dom RightEdge[N: Int | N >= 3] = { [i, j] in Z^2 | i == N - 1 and 0 <= j < N };
+dom Bulk[N: Int | N >= 3] = Grid[N] \ RightEdge[N];
+
+aff west[N: Int | N >= 3]: Interior[N] -> Grid[N] = [i, j] -> [i - 1, j];
+aff south[N: Int | N >= 3]: Interior[N] -> Grid[N] = [i, j] -> [i, j - 1];
+
+#[explain]
+aff wrap_east[N: Int | N >= 3]: Grid[N] -> Grid[N] = match [i, j] in Grid[N] {
+    | RightEdge[N] => [0, j],
+    | Bulk[N] => [i + 1, j],
+};
+aff wrap_west[N: Int | N >= 3] = wrap_east[N].inv();
+
+static_assert!(injective(west[N]));
+static_assert!(bijective(wrap_east[N]));
+static_assert!(disjoint(west[N].image() \ Interior[N], Interior[N]));
+
+fn step_back[N: Int | N >= 3](p: Index<Grid[N]>) -> Index<Grid[N]> {
+    wrap_west(p)
+}
+
+fn wavefront_corner[N: Int | N >= 3]() -> Int {
+    rec dp: Grid[N] => Int = match p in Grid[N] {
+        | Boundary[N] => 1,
+        | Interior[N] => dp[west(p)] + dp[south(p)],
+    };
+    let tbl = for [i, j] in Grid[N] => 10 * i + j;
+    aff roundtrip = wrap_east[N].then(wrap_west[N]);
+    let zero_err = sum p in Grid[N] => tbl[step_back(wrap_east(p))] - tbl[roundtrip(p)];
+    dp[N - 1, N - 1] + zero_err
+}
+
+test "morphisms end to end" {
+    assert_eq!(wavefront_corner[5](), 70);
+}
+"#;
+    fs::write(&file, source).unwrap();
+    success(cli("fmt", &file, &[]));
+    success(cli("fmt", &file, &["--check"]));
+
+    let check_out = success(cli("check", &file, &[]));
+    assert!(check_out.contains("4 morphisms"), "{check_out}");
+    assert!(check_out.contains("3 static_assert!s"), "{check_out}");
+    assert!(
+        check_out.contains("injective: true, surjective: true, bijective: true"),
+        "{check_out}"
+    );
+
+    let test_out = success(cli("test", &file, &[]));
+    assert!(test_out.contains("PASS"), "{test_out}");
+
+    let rs_path = scratch.0.join("morphisms_p2.rs");
+    let bin_path = scratch.0.join("morphisms_p2_bin");
+    success(cli(
+        "build",
+        &file,
+        &["--tests", "-o", rs_path.to_str().unwrap()],
+    ));
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    success(
+        Command::new(compiler)
+            .args(["--edition", "2024", "--test", "-O", "-D", "warnings"])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .unwrap(),
+    );
+    let bin_out = Command::new(&bin_path).output().unwrap();
+    assert!(
+        bin_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bin_out.stdout)
+    );
+}

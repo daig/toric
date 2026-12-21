@@ -2719,10 +2719,26 @@ impl Lower {
                 {
                     return self.apply_aff(aff, inputs, n.span, Some(table));
                 }
-                let target_lattice = &self.program.lattice(self.dom_lattice(&dom)).lattice;
-                ExprKind::Index {
-                    table: Box::new(table),
-                    index: self.index(args, target_lattice, n.span)?,
+                let dim = self.program.lattice(self.dom_lattice(&dom)).lattice.dim();
+                let direct = {
+                    let target_lattice = &self.program.lattice(self.dom_lattice(&dom)).lattice;
+                    self.index(args, target_lattice, n.span)
+                };
+                match (direct, args) {
+                    (Ok(index), _) => ExprKind::Index {
+                        table: Box::new(table),
+                        index,
+                    },
+                    (Err(err), [single]) => {
+                        let Ok(value) = self.runtime(single, None) else {
+                            return Err(err);
+                        };
+                        if !matches!(self.expr_ty(&value), Some(Ty::Index(_))) {
+                            return Err(err);
+                        }
+                        self.bind_computed_index(table, value, dim, single.span, n.span, None)
+                    }
+                    (Err(err), _) => return Err(err),
                 }
             }
             _ => return Err(n.error("expected table")),

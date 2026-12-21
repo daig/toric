@@ -333,16 +333,15 @@ impl Lower {
         let dim = lattice.dim();
         let direct = self.index(args, lattice, span);
         let aff = Box::new(aff);
-        let apply = |index| match table {
-            Some(table) => ExprKind::AffIndex {
-                table: Box::new(table),
-                aff,
-                index,
-            },
-            None => ExprKind::AffApply { aff, arg: index },
-        };
         match (direct, args) {
-            (Ok(index), _) => Ok(apply(index)),
+            (Ok(index), _) => Ok(match table {
+                Some(table) => ExprKind::AffIndex {
+                    table: Box::new(table),
+                    aff,
+                    index,
+                },
+                None => ExprKind::AffApply { aff, arg: index },
+            }),
             (Err(error), [single]) => {
                 let value = self.runtime(single, None)?;
                 if self
@@ -351,6 +350,16 @@ impl Lower {
                 {
                     return Err(error);
                 }
+                if let Some(table) = table {
+                    return Ok(self.bind_computed_index(
+                        table,
+                        value,
+                        dim,
+                        single.span,
+                        span,
+                        Some(aff),
+                    ));
+                }
                 let name = self.fresh("aff_arg");
                 let mut index = IndexExpr::var(&name, dim);
                 index.span = single.span;
@@ -358,10 +367,62 @@ impl Lower {
                     name,
                     ty: None,
                     value: Box::new(value),
-                    body: Box::new(Expr::with_span(apply(index), span)),
+                    body: Box::new(Expr::with_span(
+                        ExprKind::AffApply { aff, arg: index },
+                        span,
+                    )),
                 })
             }
             (Err(error), _) => Err(error),
+        }
+    }
+
+    pub(super) fn bind_computed_index(
+        &mut self,
+        table: Expr,
+        value: Expr,
+        dim: usize,
+        arg_span: Span,
+        span: Span,
+        aff: Option<Box<AffExpr>>,
+    ) -> ExprKind {
+        let name = self.fresh("idx_arg");
+        let mut index = IndexExpr::var(&name, dim);
+        index.span = arg_span;
+        let wrap_table = !matches!(table.kind, ExprKind::Var(_));
+        let (tbl_binding, table_ref) = if wrap_table {
+            let tbl_name = self.fresh("idx_tbl");
+            let var = Expr::with_span(ExprKind::Var(tbl_name.clone()), table.span);
+            (Some((tbl_name, table)), var)
+        } else {
+            (None, table)
+        };
+        let access = match aff {
+            Some(aff) => ExprKind::AffIndex {
+                table: Box::new(table_ref),
+                aff,
+                index,
+            },
+            None => ExprKind::Index {
+                table: Box::new(table_ref),
+                index,
+            },
+        };
+        let inner = ExprKind::Let {
+            name,
+            ty: None,
+            value: Box::new(value),
+            body: Box::new(Expr::with_span(access, span)),
+        };
+        if let Some((tbl_name, tbl_expr)) = tbl_binding {
+            ExprKind::Let {
+                name: tbl_name,
+                ty: None,
+                value: Box::new(tbl_expr),
+                body: Box::new(Expr::with_span(inner, span)),
+            }
+        } else {
+            inner
         }
     }
 }
