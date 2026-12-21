@@ -2253,16 +2253,22 @@ fn recurrence_through_mapped_neighbors() {
     let mut neighbor = |name: &str, delta: &[i64]| {
         let shift = offset_map(&interior, &grid, delta);
         let id = p.add_aff(name, vec![], interior.clone(), grid.clone(), shift);
-        let aff = AffExpr::Ref {
+        AffExpr::Ref {
             id,
             param_args: vec![],
-        };
-        aff_index(Expr::var("dp"), &aff, IndexExpr::var("p", 2))
+        }
     };
+    let west = neighbor("west", &[-1, 0]);
+    let south = neighbor("south", &[0, -1]);
     let mapped = Expr::binary(
         BinaryOp::Add,
-        neighbor("west", &[-1, 0]),
-        neighbor("south", &[0, -1]),
+        aff_index(Expr::var("dp"), &west, IndexExpr::var("p", 2)),
+        aff_index(Expr::var("dp"), &south, IndexExpr::var("p", 2)),
+    );
+    let views = Expr::binary(
+        BinaryOp::Add,
+        at_point(pullback(Expr::var("dp"), &west), IndexExpr::var("p", 2)),
+        at_point(pullback(Expr::var("dp"), &south), IndexExpr::var("p", 2)),
     );
     let direct = Expr::binary(
         BinaryOp::Add,
@@ -2274,7 +2280,12 @@ fn recurrence_through_mapped_neighbors() {
         &AffExpr::Identity(interior.clone().into()),
         IndexExpr::var("p", 2),
     );
-    for (name, body) in [("direct", direct), ("mapped", mapped), ("cycle", cycle)] {
+    for (name, body) in [
+        ("direct", direct),
+        ("mapped", mapped),
+        ("views", views),
+        ("cycle", cycle),
+    ] {
         function(
             &mut p,
             name,
@@ -2296,6 +2307,7 @@ fn recurrence_through_mapped_neighbors() {
     let mut eval = Evaluator::new(&ctx, &p);
     let actual = table(eval.call("mapped", &[], &[]).unwrap());
     assert_eq!(actual, table(eval.call("direct", &[], &[]).unwrap()));
+    assert_eq!(actual, table(eval.call("views", &[], &[]).unwrap()));
     assert_eq!(actual.get(&[5, 5]), Some(&Value::Int(252)));
     assert!(
         matches!(eval.call("cycle", &[], &[]), Err(EvalError::CyclicRecurrence(name)) if name == "dp")
@@ -2574,4 +2586,655 @@ fn domain_and_morphism_share_the_recursion_limit() {
             if msg == "recursive domain or morphism definition")
         );
     }
+}
+
+fn fiber(aff: &AffExpr, point: Vec<ParamAff>) -> DomExpr {
+    DomExpr::Fiber {
+        aff: aff.clone().into(),
+        point,
+    }
+}
+
+fn over_fibers(p: &Program, aff: &AffExpr, body: impl FnOnce(DomExpr) -> Expr) -> Expr {
+    let target = p.aff_endpoints(aff).1;
+    let dim = p.lattice(p.aff_lattices(aff).1).lattice.dim();
+    let param_names: Vec<_> = (0..dim).map(|i| format_fiber_param("y", 0, i)).collect();
+    let point = param_names.iter().map(ParamAff::var).collect();
+    tabulate(
+        "y",
+        &target,
+        Expr::new(ExprKind::WithIndexParams {
+            index: "y".into(),
+            dom: target.clone().into(),
+            param_names,
+            body: body(fiber(aff, point)).into(),
+        }),
+    )
+}
+
+fn clamp_west(s: SpaceId, l: LatticeId, last: i64) -> AffExpr {
+    let grid = box_dom(s, l, &[(0, last); 2]);
+    let edge = box_dom(s, l, &[(0, 0), (0, last)]);
+    let rest = box_dom(s, l, &[(1, last), (0, last)]);
+    AffExpr::Piecewise {
+        source: grid.clone().into(),
+        target: grid.clone().into(),
+        arms: vec![
+            (edge.clone(), offset_map(&edge, &grid, &[0, 0])),
+            (rest.clone(), offset_map(&rest, &grid, &[-1, 0])),
+        ],
+    }
+}
+
+#[test]
+fn clamp_fibers_share_a_morphism_under_quota() {
+    let (mut p, s, l) = setup(2);
+    let clamp = clamp_west(s, l, 49);
+    let (source, target) = p.aff_endpoints(&clamp);
+    let aff = AffExpr::Ref {
+        id: p.add_aff("clamp", vec![], source, target.clone(), clamp),
+        param_args: vec![],
+    };
+    check_domain(
+        &p,
+        &fiber(&aff, vec![ParamAff::constant(0), ParamAff::constant(7)]),
+        l,
+        vec![vec![0, 7], vec![1, 7]],
+    );
+    let counts = over_fibers(&p, &aff, |dom| {
+        Expr::new(ExprKind::Sum {
+            var: "x".into(),
+            dom,
+            body: Expr::int(1).into(),
+        })
+    });
+    function(
+        &mut p,
+        "counts",
+        vec![],
+        vec![],
+        table_ty(target, Ty::Int),
+        counts,
+    );
+    let result = table(
+        eval_function_with_max_ops(&Context::new(), &p, "counts", &[], &[], 500_000).unwrap(),
+    );
+    assert_eq!(result.len(), 2500);
+    for i in 0..50 {
+        let count = match i {
+            0 => 2,
+            49 => 0,
+            _ => 1,
+        };
+        for j in 0..50 {
+            assert_eq!(result.get(&[i, j]), Some(&Value::Int(count)));
+        }
+    }
+}
+
+fn stride_two(source: &DomExpr, target: &DomExpr) -> AffExpr {
+    use PresburgerExpr::{Coord, Scale};
+    quasi(
+        source,
+        target,
+        vec![Scale(Rat::from_int(2), Coord(0).into())],
+    )
+}
+
+#[test]
+fn stage_one_fibers_distinguish_empty_from_out_of_bounds() {
+    let (mut p, s, z) = setup(1);
+    let even = p.add_lattice(
+        "even",
+        s,
+        p.lattice(z).lattice.scale(&Rat::from(2)).unwrap(),
+    );
+    let source = box_dom(s, z, &[(0, 3)]);
+    // The target's lattice components are 0..=6, its ambient points are 0, 2, ..., 12.
+    let stride = stride_two(&source, &box_dom(s, even, &[(0, 12)]));
+    check_domain(
+        &p,
+        &fiber(&stride, vec![ParamAff::constant(4)]),
+        z,
+        vec![vec![2]],
+    );
+    check_domain(&p, &fiber(&stride, vec![ParamAff::constant(5)]), z, vec![]);
+    for (name, point) in [
+        ("count", vec![ParamAff::new(vec![("k".into(), 1)], 1)]),
+        ("bad_dim", vec![]),
+    ] {
+        function(
+            &mut p,
+            name,
+            vec![ParamDecl::new("k")],
+            vec![],
+            Ty::Int,
+            Expr::new(ExprKind::Card(fiber(&stride, point))),
+        );
+    }
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    assert_eq!(eval.call("count", &[5], &[]).unwrap(), Value::Int(1));
+    assert_eq!(eval.call("count", &[4], &[]).unwrap(), Value::Int(0));
+    assert!(matches!(eval.call("count", &[6], &[]), Err(EvalError::OutOfBounds(y)) if y == [7]));
+    assert!(
+        matches!(eval.call("bad_dim", &[0], &[]), Err(EvalError::InvalidArgs(msg)) if msg == "fiber point dimension mismatch")
+    );
+}
+
+fn addition(p: &mut Program, plane: SpaceId, grid: LatticeId) -> AffExpr {
+    use PresburgerExpr::{Add, Coord};
+    let line = p.add_space("R1", AmbientSpace::euclidean(1));
+    let z = p.add_lattice("Z1", line, Lattice::standard(p.space(line).space.clone()));
+    let source = DomExpr::PolyAtLattice {
+        lattice: grid,
+        poly: PolyExpr::ParamBox {
+            space: plane,
+            bounds: vec![(ParamAff::constant(0), ParamAff::var("N")); 2],
+            half_open: true,
+        },
+    };
+    let target = DomExpr::PolyAtLattice {
+        lattice: z,
+        poly: PolyExpr::ParamBox {
+            space: line,
+            bounds: vec![(
+                ParamAff::constant(0),
+                ParamAff::new(vec![("N".into(), 2)], -2),
+            )],
+            half_open: false,
+        },
+    };
+    let add = quasi(
+        &source,
+        &target,
+        vec![Add(Coord(0).into(), Coord(1).into())],
+    );
+    AffExpr::Ref {
+        id: p.add_aff("add", vec![ParamDecl::new("N")], source, target, add),
+        param_args: vec![ParamAff::var("size")],
+    }
+}
+
+#[test]
+fn promoted_fiber_cardinalities_follow_the_tent_distribution() {
+    let (mut p, s, l) = setup(2);
+    let add = addition(&mut p, s, l);
+    let counts = over_fibers(&p, &add, |dom| Expr::new(ExprKind::Card(dom)));
+    let target = p.aff_endpoints(&add).1;
+    function(
+        &mut p,
+        "tent",
+        vec![ParamDecl::new("size")],
+        vec![],
+        table_ty(target, Ty::Int),
+        counts,
+    );
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    // The graph depends on size even though it does not depend on the promoted y.
+    for n in [1_i64, 7, 3, 7] {
+        let t = table(eval.call("tent", &[n], &[]).unwrap());
+        assert_eq!(t.lattice, p.aff_lattices(&add).1);
+        assert_eq!(t.len(), (2 * n - 1) as usize);
+        for y in 0..=2 * (n - 1) {
+            assert_eq!(t.get(&[y]), Some(&Value::Int(n - (n - 1 - y).abs())));
+        }
+    }
+}
+
+#[test]
+fn promotion_keeps_the_index_and_specializes_dependent_morphisms() {
+    let (mut p, s, l) = setup(1);
+    let target = box_dom(s, l, &[(0, 3)]);
+    let name = format_fiber_param("y", 0, 0);
+    // Here the promoted value really is part of the morphism's cache key.
+    let constant = AffExpr::QuasiAffine {
+        source: box_dom(s, l, &[(0, 1)]).into(),
+        target: target.clone().into(),
+        param_names: vec![name.clone()],
+        outputs: vec![PresburgerExpr::Param(name)],
+        mode: AffCoordMode::Component,
+    };
+    let counts = over_fibers(&p, &constant, |dom| {
+        Expr::new(ExprKind::Tuple(vec![
+            Expr::var("y"),
+            Expr::new(ExprKind::Card(dom)),
+        ]))
+    });
+    let index_ty = Ty::Index(target.clone());
+    function(
+        &mut p,
+        "dependent",
+        vec![],
+        vec![],
+        table_ty(target.clone(), Ty::Tuple(vec![index_ty.clone(), Ty::Int])),
+        counts,
+    );
+    function(
+        &mut p,
+        "arity",
+        vec![],
+        vec![ArgDecl::new("y", index_ty)],
+        Ty::Int,
+        Expr::new(ExprKind::WithIndexParams {
+            index: "y".into(),
+            dom: target.into(),
+            param_names: vec![],
+            body: Expr::int(0).into(),
+        }),
+    );
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    let t = table(eval.call("dependent", &[], &[]).unwrap());
+    for y in 0..4 {
+        let index = Value::Index {
+            lattice: l,
+            lattice_coords: vec![y],
+            ambient_coords: vec![y as f64],
+        };
+        assert_eq!(
+            t.get(&[y]),
+            Some(&Value::Tuple(vec![index.clone(), Value::Int(2)]))
+        );
+        assert!(
+            matches!(eval.call("arity", &[], &[index]), Err(EvalError::InvalidArgs(msg)) if msg == "WithIndexParams arity mismatch")
+        );
+    }
+}
+
+fn closed_fiber_weights(dom: DomExpr) -> Expr {
+    use BinaryOp::{Add, Mul, Sub};
+    let polynomial = Expr::binary(
+        Add,
+        Expr::binary(Mul, coord("x", 0), coord("x", 1)),
+        coord("y", 0),
+    );
+    let argument = Expr::binary(
+        Add,
+        Expr::binary(Sub, coord("x", 0), coord("x", 1)),
+        coord("y", 0),
+    );
+    let angle = Expr::binary(
+        Mul,
+        Expr::float(0.25),
+        Expr::unary(UnaryOp::IntToFloat, argument),
+    );
+    let closed = |body: Expr| {
+        Expr::new(ExprKind::ClosedSum {
+            var: "x".into(),
+            dom: dom.clone(),
+            body: body.into(),
+        })
+    };
+    Expr::new(ExprKind::Tuple(vec![
+        closed(polynomial),
+        closed(Expr::unary(UnaryOp::ExpI, angle)),
+        Expr::param(format_fiber_param("y", 0, 0)),
+    ]))
+}
+
+#[test]
+fn closed_fiber_sums_use_outer_coordinates_in_polynomials_and_phases() {
+    let (mut p, s, l) = setup(2);
+    let add = addition(&mut p, s, l);
+    let body = over_fibers(&p, &add, closed_fiber_weights);
+    let target = p.aff_endpoints(&add).1;
+    function(
+        &mut p,
+        "weights",
+        vec![ParamDecl::new("size")],
+        vec![],
+        table_ty(target, Ty::Tuple(vec![Ty::Int, Ty::Complex, Ty::Int])),
+        body,
+    );
+    let ctx = Context::new();
+    let mut fast = Evaluator::new(&ctx, &p).with_closed_sum_mode(ClosedSumMode::DiscreteBrion);
+    let mut slow = Evaluator::new(&ctx, &p).with_closed_sum_mode(ClosedSumMode::BruteForce);
+    let actual = table(fast.call("weights", &[8], &[]).unwrap());
+    let expected = table(slow.call("weights", &[8], &[]).unwrap());
+    assert_eq!(actual.len(), 15);
+    for y in 0..15 {
+        let (Some(Value::Tuple(a)), Some(Value::Tuple(b))) = (actual.get(&[y]), expected.get(&[y]))
+        else {
+            panic!("missing weights at {y}");
+        };
+        assert_eq!(a[0], b[0], "polynomial at {y}");
+        assert!(
+            (complex(a[1].clone()) - complex(b[1].clone())).norm() < 1e-10,
+            "phase at {y}"
+        );
+        assert_eq!(a[2], Value::Int(y));
+    }
+}
+
+#[test]
+fn closed_sums_on_a_large_fiber_avoid_enumeration() {
+    let (mut p, s, l) = setup(2);
+    let add = addition(&mut p, s, l);
+    let target = p.aff_endpoints(&add).1;
+    let name = format_fiber_param("y", 0, 0);
+    let slice = fiber(&add, vec![ParamAff::var(&name)]);
+    function(
+        &mut p,
+        "diagonal",
+        vec![ParamDecl::new("size")],
+        vec![ArgDecl::new("y", Ty::Index(target.clone()))],
+        Ty::Tuple(vec![Ty::Int, Ty::Complex, Ty::Int]),
+        Expr::new(ExprKind::WithIndexParams {
+            index: "y".into(),
+            dom: target.into(),
+            param_names: vec![name],
+            body: closed_fiber_weights(slice).into(),
+        }),
+    );
+    // On the central diagonal (i, n - i), the phase is exactly i/2.
+    let n = 100_000;
+    let y = Value::Index {
+        lattice: p.aff_lattices(&add).1,
+        lattice_coords: vec![n],
+        ambient_coords: vec![n as f64],
+    };
+    let result =
+        eval_function_with_max_ops(&Context::new(), &p, "diagonal", &[n + 1], &[y], 100_000)
+            .unwrap();
+    let Value::Tuple(weights) = result else {
+        panic!("expected weights")
+    };
+    let polynomial = n * (n + 1) * (n - 1) / 6 + n * (n + 1);
+    let wave = (Complex::ONE - Complex::exp_i(0.5 * (n + 1) as f64))
+        / (Complex::ONE - Complex::exp_i(0.5));
+    assert_eq!(weights[0], Value::Int(polynomial));
+    assert!((complex(weights[1].clone()) - wave).norm() < 1e-9);
+    assert_eq!(weights[2], Value::Int(n));
+}
+
+fn pullback(table: Expr, aff: &AffExpr) -> Expr {
+    Expr::new(ExprKind::Pullback {
+        table: table.into(),
+        aff: aff.clone().into(),
+    })
+}
+
+fn at_point(table: Expr, index: IndexExpr) -> Expr {
+    Expr::new(ExprKind::Index {
+        table: table.into(),
+        index,
+    })
+}
+
+#[test]
+fn chained_pullbacks_apply_the_outer_map_first() {
+    use PresburgerExpr::{Add, Coord, Scale};
+    let (mut p, s, line) = setup(1);
+    let (_, grid, g) = tiling(&mut p, s, line);
+    let (source, middle) = p.aff_endpoints(&g);
+    // Unpack k into (k / 4, k % 4), then repack in column-major order.
+    let f = quasi(
+        &middle,
+        &source,
+        vec![Add(
+            Coord(0).into(),
+            Scale(Rat::from_int(3), Coord(1).into()).into(),
+        )],
+    );
+    let first = pullback(Expr::var("t"), &f);
+    let chain = pullback(first.clone(), &g);
+    let indexed = at_point(chain.clone(), IndexExpr::var("p", 1));
+    let mapped = aff_index(first.clone(), &g, IndexExpr::var("p", 1));
+    let ty = table_ty(source.clone(), Ty::Int);
+    function(
+        &mut p,
+        "views",
+        vec![],
+        vec![ArgDecl::new("t", ty.clone())],
+        Ty::Tuple(vec![table_ty(middle, Ty::Int), ty.clone(), ty.clone(), ty]),
+        Expr::new(ExprKind::Tuple(vec![
+            first,
+            chain,
+            tabulate("p", &source, indexed),
+            tabulate("p", &source, mapped),
+        ])),
+    );
+    let input = Value::Table(TableValue {
+        lattice: line,
+        entries: (0..12).map(|i| (vec![i], Value::Int(10 + i))).collect(),
+    });
+    let Value::Tuple(results) = eval_function(&Context::new(), &p, "views", &[], &[input]).unwrap()
+    else {
+        panic!("expected views");
+    };
+    let Value::Table(first) = &results[0] else {
+        panic!("expected table");
+    };
+    assert_eq!(first.lattice, grid);
+    assert_eq!(first.len(), 12);
+    let mut expected = TableValue {
+        lattice: line,
+        entries: BTreeMap::new(),
+    };
+    for k in 0..12 {
+        let (i, j) = (k / 4, k % 4);
+        let value = Value::Int(10 + i + 3 * j);
+        assert_eq!(first.get(&[i, j]), Some(&value));
+        expected.entries.insert(vec![k], value);
+    }
+    let expected = Value::Table(expected);
+    for view in &results[1..] {
+        assert_eq!(view, &expected);
+    }
+}
+
+#[test]
+fn indexed_pullback_checks_the_view_source_without_materializing_it() {
+    let (mut p, s, l) = setup(1);
+    let source = box_dom(s, l, &[(0, 1_000_000)]);
+    let target = box_dom(s, l, &[(0, 0)]);
+    let constant = quasi(&source, &target, vec![PresburgerExpr::Const(Rat::zero())]);
+    let view = pullback(tabulate("t", &target, Expr::int(42)), &constant);
+    let mut point = IndexExpr::constant(RatVec::zeros(1));
+    point
+        .param_terms
+        .push(("k".into(), RatVec::from_ints(&[1])));
+    function(
+        &mut p,
+        "lookup",
+        vec![ParamDecl::new("k")],
+        vec![],
+        Ty::Int,
+        at_point(view, point),
+    );
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p).with_max_operations(50_000);
+    assert_eq!(
+        eval.call("lookup", &[765_432], &[]).unwrap(),
+        Value::Int(42)
+    );
+    assert!(matches!(eval.call("lookup", &[-1], &[]), Err(EvalError::OutOfBounds(k)) if k == [-1]));
+}
+
+fn push_add(table: Expr, aff: &AffExpr) -> Expr {
+    Expr::new(ExprKind::PushAdd {
+        table: table.into(),
+        aff: aff.clone().into(),
+        layout: LayoutHint::Packed,
+    })
+}
+
+// Evaluate both inner products in the IR, with conjugation on the second
+// argument. Also compare the whole pushforward to independent fiber sums.
+fn check_adjoint(mut p: Program, aff: &AffExpr, ty: Ty, u: Expr, v: Expr, expected: TableValue) {
+    let (source, target) = p.aff_endpoints(aff);
+    let (a, b) = p.aff_lattices(aff);
+    let x = IndexExpr::var("x", p.lattice(a).lattice.dim());
+    let y = IndexExpr::var("y", p.lattice(b).lattice.dim());
+    let inner = |var: &str, dom, left, right| {
+        let right = if ty == Ty::Complex {
+            Expr::unary(UnaryOp::Conj, right)
+        } else {
+            right
+        };
+        Expr::new(ExprKind::Sum {
+            var: var.into(),
+            dom,
+            body: Expr::binary(BinaryOp::Mul, left, right).into(),
+        })
+    };
+    let vx = at_point(Expr::var("v"), x.clone());
+    let left = inner(
+        "x",
+        source,
+        at_point(pullback(Expr::var("u"), aff), x),
+        vx.clone(),
+    );
+    let right = inner(
+        "y",
+        target.clone(),
+        at_point(Expr::var("u"), y.clone()),
+        at_point(Expr::var("pushed"), y),
+    );
+    let by_fiber = over_fibers(&p, aff, |dom| {
+        Expr::new(ExprKind::Sum {
+            var: "x".into(),
+            dom,
+            body: vx.into(),
+        })
+    });
+    let results = Expr::new(ExprKind::Tuple(vec![
+        left,
+        right,
+        Expr::var("pushed"),
+        by_fiber,
+    ]));
+    let bind = |name: &str, value: Expr, body: Expr| {
+        Expr::new(ExprKind::Let {
+            name: name.into(),
+            ty: None,
+            value: value.into(),
+            body: body.into(),
+        })
+    };
+    let pushed = bind("pushed", push_add(Expr::var("v"), aff), results);
+    let out = table_ty(target, ty.clone());
+    function(
+        &mut p,
+        "adjoint",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![ty.clone(), ty, out.clone(), out]),
+        bind("u", u, bind("v", v, pushed)),
+    );
+    let Value::Tuple(values) = eval_function(&Context::new(), &p, "adjoint", &[], &[]).unwrap()
+    else {
+        panic!("expected inner products and tables");
+    };
+    assert_eq!(values[0], values[1]);
+    assert_eq!(values[2], Value::Table(expected));
+    assert_eq!(values[2], values[3]);
+}
+
+#[test]
+fn push_add_accumulates_at_clamped_boundaries() {
+    let (p, s, l) = setup(2);
+    let clamp = clamp_west(s, l, 3);
+    let grid = p.aff_endpoints(&clamp).0;
+    let u = tabulate(
+        "i",
+        &grid,
+        Expr::binary(BinaryOp::Add, coord("i", 0), coord("i", 1)),
+    );
+    let v = tabulate(
+        "i",
+        &grid,
+        Expr::binary(
+            BinaryOp::Add,
+            Expr::binary(BinaryOp::Mul, Expr::int(10), coord("i", 0)),
+            coord("i", 1),
+        ),
+    );
+    let mut expected = TableValue {
+        lattice: l,
+        entries: BTreeMap::new(),
+    };
+    for j in 0..4 {
+        for (i, n) in [10 + 2 * j, 20 + j, 30 + j, 0].into_iter().enumerate() {
+            expected.entries.insert(vec![i as i64, j], Value::Int(n));
+        }
+    }
+    check_adjoint(p, &clamp, Ty::Int, u, v, expected);
+}
+
+#[test]
+fn push_add_zero_fills_stride_gaps() {
+    let (p, s, l) = setup(1);
+    let source = box_dom(s, l, &[(1, 4)]);
+    let target = box_dom(s, l, &[(1, 8)]);
+    let stride = stride_two(&source, &target);
+    let u = tabulate("i", &target, coord("i", 0));
+    let v = tabulate("i", &source, coord("i", 0));
+    let expected = TableValue {
+        lattice: l,
+        entries: (1..=8)
+            .map(|i| (vec![i], Value::Int(if i % 2 == 0 { i / 2 } else { 0 })))
+            .collect(),
+    };
+    check_adjoint(p, &stride, Ty::Int, u, v, expected);
+}
+
+#[test]
+fn complex_push_add_is_adjoint_across_different_dimensions() {
+    use PresburgerExpr::{Add, Coord};
+    let (mut p, s, z) = setup(1);
+    let plane = p.add_space("R2", AmbientSpace::euclidean(2));
+    let grid = p.add_lattice("Z2", plane, Lattice::standard(p.space(plane).space.clone()));
+    let source = box_dom(plane, grid, &[(0, 1); 2]);
+    let target = box_dom(s, z, &[(0, 3)]);
+    let add = quasi(
+        &source,
+        &target,
+        vec![Add(Coord(0).into(), Coord(1).into())],
+    );
+    let complex_weight = |real, imag| {
+        Expr::binary(
+            BinaryOp::Add,
+            Expr::unary(UnaryOp::IntToFloat, real),
+            Expr::binary(
+                BinaryOp::Mul,
+                Expr::complex(Complex::new(0., 1.)),
+                Expr::unary(UnaryOp::IntToFloat, imag),
+            ),
+        )
+    };
+    let u = tabulate("i", &target, complex_weight(coord("i", 0), Expr::int(-1)));
+    let v = tabulate("i", &source, complex_weight(coord("i", 0), coord("i", 1)));
+    let expected = TableValue {
+        lattice: z,
+        entries: [
+            (vec![0], Value::Complex(Complex::ZERO)),
+            (vec![1], Value::Complex(Complex::new(1., 1.))),
+            (vec![2], Value::Complex(Complex::new(1., 1.))),
+            (vec![3], Value::Complex(Complex::ZERO)),
+        ]
+        .into(),
+    };
+    check_adjoint(p, &add, Ty::Complex, u, v, expected);
+}
+
+#[test]
+fn push_add_from_an_empty_float_table_preserves_the_element_type() {
+    let (p, s, l) = setup(1);
+    let source = DomExpr::Empty(l);
+    let target = box_dom(s, l, &[(0, 3)]);
+    let aff = offset_map(&source, &target, &[0]);
+    let u = tabulate("i", &target, Expr::float(2.5));
+    let v = tabulate(
+        "i",
+        &source,
+        Expr::unary(UnaryOp::IntToFloat, coord("i", 0)),
+    );
+    let expected = TableValue {
+        lattice: l,
+        entries: (0..4).map(|i| (vec![i], Value::Float(0.0))).collect(),
+    };
+    check_adjoint(p, &aff, Ty::Float, u, v, expected);
 }
