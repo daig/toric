@@ -1817,3 +1817,94 @@ fn bandlimited_squared_norm_weights_samples_by_determinant() {
     // Five samples with squared magnitude five and lattice determinant 1/2.
     assert_float(&energy, 12.5);
 }
+
+#[test]
+fn assertions_report_spans_and_continue_after_failures() {
+    let ctx = Context::new();
+    let mut p = Program::new();
+    let span = Span::new(7, 21);
+    let space = p.add_space("Hex2", Lattice::hexagonal_a2().space().clone());
+    let vector = |x, y| {
+        Expr::new(ExprKind::VecLit {
+            space,
+            elements: vec![Expr::float(x), Expr::float(y)],
+        })
+    };
+    let near = |a: Expr, b: Expr, tol: Expr| AssertKind::Near {
+        lhs: a.into(),
+        rhs: b.into(),
+        tol: tol.into(),
+    };
+    let boolean = |ok| AssertKind::Bool(Expr::new(ExprKind::BoolLit(ok)).into());
+    let equal = |a: Expr, b: Expr| AssertKind::Eq(a.into(), b.into());
+    let mut add = |name: &str, kind| {
+        p.add_test(TestDef {
+            name: name.into(),
+            body: Expr::with_span(ExprKind::Assert(kind), span),
+            span: Span::default(),
+        });
+    };
+    add("false", boolean(false));
+    add("unequal", equal(Expr::int(3), Expr::float(4.0)));
+    add(
+        "far",
+        near(vector(1.0, 1.0), vector(0.0, 0.0), Expr::float(1.5)),
+    );
+    for t in [-1.0, f64::INFINITY, f64::NAN] {
+        add(
+            &format!("invalid {t}"),
+            near(Expr::int(0), Expr::int(0), Expr::float(t)),
+        );
+    }
+    add(
+        "nan",
+        near(vector(f64::NAN, 0.0), vector(0.0, 0.0), Expr::int(0)),
+    );
+    add("true", boolean(true));
+    add(
+        "mixed",
+        equal(Expr::int(3), Expr::complex(Complex::from_real(3.0))),
+    );
+    add(
+        "boundary",
+        near(
+            Expr::float(1.0),
+            Expr::complex(Complex::new(1.0, 2.0)),
+            Expr::int(2),
+        ),
+    );
+    add(
+        "hex",
+        near(vector(1.0, -1.0), vector(0.0, 0.0), Expr::int(1)),
+    );
+
+    let results = eval_all_tests_with_max_ops(&ctx, &p, 100_000);
+    assert_eq!(results.len(), p.tests.len());
+    for ((name, result), test) in results.iter().zip(&p.tests) {
+        assert_eq!(name, &test.name);
+        let expected = match name.as_str() {
+            "false" => "condition evaluated to false",
+            "unequal" => "left != right\n  left:  3\n  right: 4.0",
+            "far" => "> tol = 1.5e0\n  left:  [1.0, 1.0]",
+            "nan" => "|left - right| = NaN",
+            n if n.starts_with("invalid") => "invalid negative or non-finite tolerance",
+            _ => {
+                result.as_ref().unwrap();
+                continue;
+            }
+        };
+        let err = result.as_ref().unwrap_err();
+        let EvalError::AssertionFailed {
+            span: actual,
+            message,
+        } = err
+        else {
+            panic!("{err}")
+        };
+        assert_eq!(*actual, span);
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(err.to_string(), format!("assertion failed: {message}"));
+    }
+    eval_test_with_max_ops(&ctx, &p, 7, 0).unwrap();
+    assert!(Evaluator::new(&ctx, &p).eval_test(p.tests.len()).is_err());
+}

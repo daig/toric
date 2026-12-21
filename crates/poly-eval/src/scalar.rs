@@ -219,3 +219,127 @@ fn dot(program: &Program, space: poly_ir::SpaceId, a: &[f64], b: &[f64]) -> Eval
     }
     Ok(dot)
 }
+
+fn fmt_val(value: &Value) -> String {
+    match value {
+        Value::Int(n) => n.to_string(),
+        Value::Float(x) => format!("{x:?}"),
+        Value::Bool(b) => b.to_string(),
+        Value::Complex(c) => format!("{}{:+}i", c.re, c.im),
+        Value::VecR { coords, .. } => format!("{coords:?}"),
+        _ => format!("{value:?}"),
+    }
+}
+
+impl super::Evaluator<'_> {
+    fn near_operand(&self, value: Value) -> EvalResult<Value> {
+        Ok(match value {
+            Value::Index {
+                lattice,
+                ambient_coords,
+                ..
+            } => Value::VecR {
+                space: self.program.lattice(lattice).space,
+                coords: ambient_coords,
+            },
+            Value::Coset { .. } => self.coset_vector(value)?,
+            Value::Int(n) => Value::Float(n as f64),
+            _ => value,
+        })
+    }
+
+    fn distance(&self, a: &Value, b: &Value) -> EvalResult<f64> {
+        match (a, b) {
+            (Value::Float(x), Value::Float(y)) => Ok((x - y).abs()),
+            (
+                Value::VecR { space, coords: x },
+                Value::VecR {
+                    space: other,
+                    coords: y,
+                },
+            ) => {
+                if space != other || x.len() != y.len() {
+                    return Err(mismatch("vector space"));
+                }
+                let delta: Vec<_> = x.iter().zip(y).map(|(x, y)| x - y).collect();
+                let squared = dot(self.program, *space, &delta, &delta)?;
+                // f64::max would silently turn NaN into zero.
+                Ok(if squared.is_finite() {
+                    squared.max(0.0).sqrt()
+                } else {
+                    squared
+                })
+            }
+            _ => Ok((a.promoted_complex()? - b.promoted_complex()?).norm()),
+        }
+    }
+
+    pub(super) fn assertion(
+        &mut self,
+        kind: &poly_ir::AssertKind,
+        span: poly_ir::Span,
+        params: &super::Params,
+        env: &super::Env,
+    ) -> EvalResult<Value> {
+        use poly_ir::AssertKind;
+        let fail = |message| EvalError::AssertionFailed { span, message };
+        match kind {
+            AssertKind::Bool(cond) => {
+                let Value::Bool(ok) = self.eval(cond, params, env)? else {
+                    return Err(mismatch("Bool"));
+                };
+                if !ok {
+                    return Err(fail("condition evaluated to false".into()));
+                }
+            }
+            AssertKind::Eq(lhs, rhs) => {
+                let a = self.eval(lhs, params, env)?;
+                let b = self.eval(rhs, params, env)?;
+                let equal = match (&a, &b) {
+                    (Value::Coset { .. }, Value::Coset { .. }) => {
+                        binary(self.program, BinaryOp::Eq, a.clone(), b.clone())?
+                            == Value::Bool(true)
+                    }
+                    (Value::Int(_), Value::Int(_)) => a == b,
+                    (
+                        Value::Int(_) | Value::Float(_) | Value::Complex(_),
+                        Value::Int(_) | Value::Float(_) | Value::Complex(_),
+                    ) => a.promoted_complex()? == b.promoted_complex()?,
+                    _ => a == b,
+                };
+                if !equal {
+                    return Err(fail(format!(
+                        "left != right\n  left:  {}\n  right: {}",
+                        fmt_val(&a),
+                        fmt_val(&b)
+                    )));
+                }
+            }
+            AssertKind::Near { lhs, rhs, tol } => {
+                let a = self.eval(lhs, params, env)?;
+                let b = self.eval(rhs, params, env)?;
+                let t = match self.eval(tol, params, env)? {
+                    Value::Float(x) => x,
+                    Value::Int(n) => n as f64,
+                    _ => return Err(mismatch("Float")),
+                };
+                if !t.is_finite() || t < 0.0 {
+                    return Err(fail(format!(
+                        "invalid negative or non-finite tolerance {t}"
+                    )));
+                }
+                let a = self.near_operand(a)?;
+                let b = self.near_operand(b)?;
+                let diff = self.distance(&a, &b)?;
+                if !diff.is_finite() || diff > t {
+                    return Err(fail(format!(
+                        "|left - right| = {diff:e} > tol = {t:e}\n  left:  {}\n  right: {}",
+                        fmt_val(&a),
+                        fmt_val(&b)
+                    )));
+                }
+            }
+        }
+        Ok(Value::Tuple(Vec::new()))
+    }
+}

@@ -1,7 +1,7 @@
 //! Standalone Rust emission.
 use crate::{
     Backend, CodegenError, CodegenResult, LoweredFourier, LoweredFunction, LoweredLayout,
-    LoweredLoop, LoweredModule, ast, layout, math,
+    LoweredLoop, LoweredModule, LoweredTest, ast, layout, math,
 };
 use poly_geom::{DiscreteBrion, Dom, PolyFourier, RatMat};
 use poly_ir::{
@@ -15,9 +15,9 @@ use std::fmt::Write;
 pub struct RustBackend;
 impl Backend for RustBackend {
     fn emit_module(&self, module: &LoweredModule) -> CodegenResult<String> {
-        let mut result = "#![forbid(unsafe_code)]\n#![allow(unused_parens, unused_variables, unused_mut, non_snake_case, dead_code)]\n".to_owned();
+        let mut result = "#![forbid(unsafe_code)]\n#![allow(unused_parens, unused_variables, unused_mut, non_snake_case)]\n".to_owned();
         if module.emit_runtime_prelude {
-            result.push_str("#[doc(hidden)] pub mod __poly_rt {\n");
+            result.push_str("#[allow(dead_code)]\n#[doc(hidden)] pub mod __poly_rt {\n");
             result.push_str(include_str!("runtime.rs.txt"));
             result.push_str(include_str!("precision.rs.txt"));
             result.push_str("\n}\npub use __poly_rt::{Complex, Table, CosetTable, Bandlimited};\n");
@@ -42,6 +42,17 @@ impl Backend for RustBackend {
                 indent_body(&f.body)
             )
             .unwrap();
+        }
+        if module.emit_tests {
+            for test in &module.tests {
+                writeln!(
+                    result,
+                    "#[test]\nfn {}() {{\n{};\n}}",
+                    test.fn_name,
+                    indent_body(&test.body)
+                )
+                .unwrap();
+            }
         }
         for layout in &module.layouts {
             result.push_str(&emit_layout(layout));
@@ -130,7 +141,7 @@ fn emit_layout(layout: &LoweredLayout) -> String {
     let guard = layout.contains.rust(&params, &coords);
     let guard = indent_body(&format!("{bindings} k.len()=={} && {guard}", layout.dim));
     format!(
-        "fn {name}_sizes(params:&[i64])->Vec<usize> {{\n{size}\n}}\nfn {name}_index(params:&[i64],k:&[i64])->(usize,usize) {{\n{index}\n}}\nfn {name}_contains(params:&[i64],k:&[i64])->bool {{\n{guard}\n}}\n"
+        "#[allow(dead_code)]\nfn {name}_sizes(params:&[i64])->Vec<usize> {{\n{size}\n}}\n#[allow(dead_code)]\nfn {name}_index(params:&[i64],k:&[i64])->(usize,usize) {{\n{index}\n}}\n#[allow(dead_code)]\nfn {name}_contains(params:&[i64],k:&[i64])->bool {{\n{guard}\n}}\n"
     )
 }
 fn emit_loop(schedule: &LoweredLoop) -> CodegenResult<String> {
@@ -141,7 +152,7 @@ fn emit_loop(schedule: &LoweredLoop) -> CodegenResult<String> {
     };
     let body = indent_body(&format!("{}{statements}", param_bindings(&schedule.params)));
     Ok(format!(
-        "fn {}<F:FnMut(&[i64])+?Sized>(params:&[i64],f:&mut F) {{\n{body}\n}}\n",
+        "#[allow(dead_code)]\nfn {}<F:FnMut(&[i64])+?Sized>(params:&[i64],f:&mut F) {{\n{body}\n}}\n",
         schedule.name
     ))
 }
@@ -177,7 +188,7 @@ fn emit_fourier(kernel: &LoweredFourier) -> String {
     }
     body.push_str("total");
     format!(
-        "fn {}(x: &[f64]) -> Complex {{\n{}\n}}\n",
+        "#[allow(dead_code)]\nfn {}(x: &[f64]) -> Complex {{\n{}\n}}\n",
         kernel.name,
         indent_body(&body)
     )
@@ -794,6 +805,48 @@ impl Compiler<'_> {
         ))
     }
 
+    fn assertion(&mut self, kind: &poly_ir::AssertKind, env: &Env) -> CodegenResult<String> {
+        use poly_ir::AssertKind;
+        Ok(match kind {
+            AssertKind::Bool(cond) => {
+                let (code, _) = self.expr(cond, env)?;
+                format!(r#"{{ assert!({code}, "assertion failed"); }}"#)
+            }
+            AssertKind::Eq(lhs, rhs) => {
+                let (a, _) = self.expr(lhs, env)?;
+                let (b, _) = self.expr(rhs, env)?;
+                format!("{{ assert_eq!({a}, {b}); }}")
+            }
+            AssertKind::Near { lhs, rhs, tol } => {
+                let (a, ty) = self.expr(lhs, env)?;
+                let (b, _) = self.expr(rhs, env)?;
+                let (t, _) = self.expr(tol, env)?;
+                let diff = match ty {
+                    Ty::Float => "(__a - __b).abs()".into(),
+                    Ty::Complex => "(__a - __b).norm()".into(),
+                    Ty::VecR { space, dim } => {
+                        let gram = self.program.space(space).space.gram();
+                        let product = matrix_vector(gram, "__delta");
+                        format!("{{ let __delta = std::array::from_fn::<f64, {dim}, _>(|i| __a[i] - __b[i]);
+                            let sq = __poly_rt::dot(&__delta, &{product});
+                            if sq.is_finite() {{ sq.max(0.0).sqrt() }} else {{ sq }} }}")
+                    }
+                    _ => return Err(unsupported("assert_near! operand")),
+                };
+                format!(
+                    r#"{{
+                    let __a = {a};
+                    let __b = {b};
+                    let __t = {t};
+                    assert!(__t.is_finite() && __t >= 0.0, "invalid tolerance {{__t}}");
+                    let __d = {diff};
+                    assert!(__d.is_finite() && __d <= __t, "assert_near! failed: left = {{__a:?}}, right = {{__b:?}}, diff = {{__d:e}} > tol = {{__t:e}}");
+                }}"#
+                )
+            }
+        })
+    }
+
     #[allow(
         clippy::too_many_lines,
         clippy::many_single_char_names,
@@ -1149,7 +1202,7 @@ impl Compiler<'_> {
                 };
                 (format!("({v})[{axis}]"), Ty::Float)
             }
-            Assert(_) => ("()".into(), Ty::Tuple(Vec::new())),
+            Assert(kind) => (self.assertion(kind, env)?, Ty::Tuple(Vec::new())),
             Call {
                 func,
                 param_args,
@@ -1694,6 +1747,8 @@ pub(crate) fn lower(
     _program: &Program,
     checked: &CheckedProgram,
 ) -> CodegenResult<LoweredModule> {
+    let checked = crate::inspect::with_test_kernels(ctx, checked)?;
+    let checked = checked.as_ref();
     let program = &checked.elaborated;
     let mut compiler = Compiler {
         ctx,
@@ -1728,6 +1783,22 @@ pub(crate) fn lower(
             body,
         });
     }
+    compiler.names.clear();
+    compiler.context = poly_typeck::build_param_context(ctx, &[], &[])?;
+    let mut tests = Vec::new();
+    for (idx, test) in program.tests.iter().enumerate() {
+        let sanitized = test.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let mut fn_name = format!("__poly_test_{idx}_{sanitized}");
+        while program.function(&fn_name).is_some() {
+            fn_name.push('_');
+        }
+        let (body, _) = compiler.expr(&test.body, &Env::new())?;
+        tests.push(LoweredTest {
+            name: test.name.clone(),
+            fn_name,
+            body,
+        });
+    }
     if compiler.fourier_index != checked.compiled_fourier.len()
         || compiler.analytic_index != checked.closed_sums.len()
         || compiler.rec_index != checked.rec_schedules.len()
@@ -1738,6 +1809,8 @@ pub(crate) fn lower(
     }
     Ok(LoweredModule {
         functions,
+        tests,
+        emit_tests: false,
         fourier: compiler.helpers,
         loops: compiler.loops,
         layouts: compiler.layouts,
