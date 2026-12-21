@@ -15,7 +15,7 @@ const REPL_HELP: &str = "REPL commands:
   :inspect [<item>]     Inspect synthesized polynomials, layouts, schedules, and kernels
   :clear                Reset all REPL declarations and bindings
   :quit | :q            Exit the REPL
-  <declaration>         Add space, lattice, coset, type, poly, dom, static_assert!, fn, test, or import
+  <declaration>         Add space, lattice, coset, type, poly, dom, aff, static_assert!, fn, test, or import
   let <pat> = <expr>;   Bind persistent local value(s) for subsequent expressions
   <expr>                Evaluate an expression and print `<value> : <type>`";
 
@@ -346,6 +346,7 @@ fn is_declaration(snippet: &str) -> bool {
             | "type"
             | "poly"
             | "dom"
+            | "aff"
             | "static_assert"
             | "import"
             | "fn"

@@ -491,11 +491,12 @@ pub(crate) fn check_summary(
     options: TypeckOptions,
 ) -> Result<String, String> {
     let mut summary = format!(
-        "Verified {} spaces, {} lattices, {} polytopes, {} domains, {} static_assert!s, {} functions, {} causal recurrence schedules, {} closed_sums, {} Fourier kernels.",
+        "Verified {} spaces, {} lattices, {} polytopes, {} domains, {} morphisms, {} static_assert!s, {} functions, {} causal recurrence schedules, {} closed_sums, {} Fourier kernels.",
         program.spaces.len(),
         program.lattices.len(),
         program.polys.len(),
         program.doms.len(),
+        program.affs.len(),
         program.total_static_asserts(),
         checked.func_types.len(),
         checked.rec_schedules.len(),
