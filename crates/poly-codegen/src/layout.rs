@@ -203,6 +203,9 @@ pub fn plan_layout_with_sublattice(
                 index.substitute_coordinates(&transformed),
             ))
         }
+        LayoutHint::CustomAff(_) => Err(CodegenError::Unsupported(
+            "custom morphism layout stub".into(),
+        )),
     }
 }
 pub(crate) fn prefix(names: &[String]) -> String {

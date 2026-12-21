@@ -178,6 +178,7 @@ fn default_layout(p: &Program, hint: &LayoutHint) -> Option<String> {
         LayoutHint::Custom { matrix: m, offset } => {
             Some(format!("custom({}, {})", matrix(m), vector(offset)))
         }
+        LayoutHint::CustomAff(aff) => Some(format!("custom({})", p.format_aff(aff))),
     }
 }
 fn join(xs: impl Iterator<Item = String>) -> String {
@@ -726,6 +727,9 @@ impl<'a> Walker<'a> {
                     format!("tile({})", join(sizes.iter().map(ToString::to_string)))
                 }
                 ScheduleHint::Affine(m) => format!("affine({})", matrix(&m.transpose())),
+                ScheduleHint::Morph { aff, .. } => {
+                    format!("schedule({})", self.checked.elaborated.format_aff(aff))
+                }
             };
             writeln!(self.out, "    schedule_hint: {text}").unwrap();
         }

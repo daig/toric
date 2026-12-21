@@ -99,10 +99,29 @@ fn aff_uses(aff: &crate::AffExpr, target: &str) -> bool {
     }
 }
 
+fn layout_uses(layout: &crate::LayoutHint, target: &str) -> bool {
+    match layout {
+        crate::LayoutHint::CustomAff(aff) => aff_uses(aff, target),
+        crate::LayoutHint::Affine
+        | crate::LayoutHint::Packed
+        | crate::LayoutHint::Coset { .. }
+        | crate::LayoutHint::Custom { .. } => false,
+    }
+}
+
+fn schedule_uses(hint: &crate::ScheduleHint, target: &str) -> bool {
+    match hint {
+        crate::ScheduleHint::Morph { aff, .. } => aff_uses(aff, target),
+        crate::ScheduleHint::Tile(_) | crate::ScheduleHint::Affine(_) => false,
+    }
+}
+
 fn ty_uses(ty: &Ty, target: &str) -> bool {
     match ty {
         Ty::Index(dom) => dom_uses(dom, target),
-        Ty::Table { dom, elem, .. } => dom_uses(dom, target) || ty_uses(elem, target),
+        Ty::Table { dom, elem, layout } => {
+            dom_uses(dom, target) || ty_uses(elem, target) || layout_uses(layout, target)
+        }
         Ty::CosetTable { elem, .. } => ty_uses(elem, target),
         Ty::Bandlimited { poly, window, .. } => {
             poly_uses(poly, target) || poly_uses(window, target)
@@ -170,8 +189,9 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         E::AffIndex { table, aff, index } => {
             free(table) || aff_uses(aff, target) || index.var_terms.iter().any(|(v, _)| v == target)
         }
-        E::Pullback { table, aff } | E::PushAdd { table, aff, .. } => {
-            free(table) || aff_uses(aff, target)
+        E::Pullback { table, aff } => free(table) || aff_uses(aff, target),
+        E::PushAdd { table, aff, layout } => {
+            free(table) || aff_uses(aff, target) || layout_uses(layout, target)
         }
         E::WithIndexParams {
             index, dom, body, ..
@@ -225,25 +245,42 @@ fn binder_uses(kind: &E, target: &str) -> bool {
         E::CosetFor { var, body, .. }
         | E::CosetRuntimeSum { var, body, .. }
         | E::CosetStaticSum { var, body, .. } => var != target && free(body),
-        E::TableFor { var, dom, body, .. }
-        | E::Sum { var, dom, body }
-        | E::ClosedSum { var, dom, body } => dom_uses(dom, target) || (var != target && free(body)),
+        E::TableFor {
+            var,
+            dom,
+            body,
+            layout,
+        } => dom_uses(dom, target) || layout_uses(layout, target) || (var != target && free(body)),
+        E::Sum { var, dom, body } | E::ClosedSum { var, dom, body } => {
+            dom_uses(dom, target) || (var != target && free(body))
+        }
         E::RecTable {
             name,
             elem_ty,
             dom,
             var,
             arms,
-            ..
+            layout,
+            schedule_hint,
         } => {
             ty_uses(elem_ty, target)
                 || dom_uses(dom, target)
+                || layout_uses(layout, target)
+                || schedule_hint
+                    .as_ref()
+                    .is_some_and(|h| schedule_uses(h, target))
                 || arms.iter().any(|(d, x)| {
                     dom_uses(d, target) || (name != target && var != target && free(x))
                 })
         }
-        E::TableMatch { dom, var, arms, .. } => {
+        E::TableMatch {
+            dom,
+            var,
+            arms,
+            layout,
+        } => {
             dom_uses(dom, target)
+                || layout_uses(layout, target)
                 || arms
                     .iter()
                     .any(|(d, x)| dom_uses(d, target) || (var != target && free(x)))

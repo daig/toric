@@ -418,6 +418,9 @@ impl Program {
                         join((0..matrix.rows()).map(|i| vector(&matrix.row(i)))),
                         vector(offset)
                     ),
+                    LayoutHint::CustomAff(aff) => {
+                        format!("#[layout(custom({}))] ", self.format_aff(aff))
+                    }
                 };
                 format!(
                     "{prefix}{} => {}",

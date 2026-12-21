@@ -475,15 +475,22 @@ pub enum LayoutHint {
     Coset { sublattice: LatticeId },
     /// Explicit affine storage map `k -> M * k + offset`, statically checked for injectivity.
     Custom { matrix: RatMat, offset: RatVec },
+    /// Verified CuTe-style Stage-1 morphism layout `#[layout(custom(aff))]`.
+    CustomAff(Box<AffExpr>),
 }
 
-/// Optional user schedule hint for `TableFor` / `RecTable` lowering.
+/// Optional user schedule hint for `RecTable` lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleHint {
     /// Tile the outer band with constant tile sizes.
     Tile(Vec<usize>),
     /// Explicit affine schedule matrix (rows are schedule dimensions applied to lattice coords).
     Affine(RatMat),
+    /// First-class Stage-1 morphism schedule `#[schedule(aff)]`, optionally composed with `#[tile(...)]`.
+    Morph {
+        aff: Box<AffExpr>,
+        tile: Option<Vec<usize>>,
+    },
 }
 
 /// Static type in `poly-ir`.
@@ -1584,13 +1591,54 @@ impl AffExpr {
     }
 }
 
+impl LayoutHint {
+    /// Whether this layout references the symbolic parameter `param`.
+    pub fn mentions_param(&self, param: &str) -> bool {
+        match self {
+            Self::CustomAff(aff) => aff.mentions_param(param),
+            Self::Affine | Self::Packed | Self::Coset { .. } | Self::Custom { .. } => false,
+        }
+    }
+
+    /// Substitute formal Stage-1 parameters `params` with `args`.
+    pub fn substitute_params(&self, params: &[ParamDecl], args: &[ParamAff]) -> Self {
+        match self {
+            Self::CustomAff(aff) => Self::CustomAff(Box::new(aff.substitute_params(params, args))),
+            Self::Affine | Self::Packed | Self::Coset { .. } | Self::Custom { .. } => self.clone(),
+        }
+    }
+}
+
+impl ScheduleHint {
+    /// Whether this schedule hint references the symbolic parameter `param`.
+    pub fn mentions_param(&self, param: &str) -> bool {
+        match self {
+            Self::Morph { aff, .. } => aff.mentions_param(param),
+            Self::Tile(_) | Self::Affine(_) => false,
+        }
+    }
+
+    /// Substitute formal Stage-1 parameters `params` with `args`.
+    pub fn substitute_params(&self, params: &[ParamDecl], args: &[ParamAff]) -> Self {
+        match self {
+            Self::Morph { aff, tile } => Self::Morph {
+                aff: Box::new(aff.substitute_params(params, args)),
+                tile: tile.clone(),
+            },
+            Self::Tile(_) | Self::Affine(_) => self.clone(),
+        }
+    }
+}
+
 impl Ty {
     /// Whether this value references the symbolic parameter `param`.
     pub fn mentions_param(&self, param: &str) -> bool {
         match self {
             Self::Index(dom) => dom.mentions_param(param),
-            Self::Table { dom, elem, .. } => {
-                dom.mentions_param(param) || elem.mentions_param(param)
+            Self::Table { dom, elem, layout } => {
+                dom.mentions_param(param)
+                    || elem.mentions_param(param)
+                    || layout.mentions_param(param)
             }
             Self::CosetTable { elem, .. } => elem.mentions_param(param),
             Self::Bandlimited { poly, window, .. } => {
@@ -1646,7 +1694,7 @@ impl Ty {
             Self::Table { dom, elem, layout } => Self::Table {
                 dom: dom.substitute_params(params, args),
                 elem: Box::new(elem.substitute_params(params, args)),
-                layout: layout.clone(),
+                layout: layout.substitute_params(params, args),
             },
             Self::CosetTable { coset, elem } => Self::CosetTable {
                 coset: *coset,
@@ -1870,13 +1918,26 @@ impl Substitution<'_> {
         }
     }
 
+    fn layout(&self, layout: &mut LayoutHint) {
+        if let LayoutHint::CustomAff(aff) = layout {
+            self.aff(aff);
+        }
+    }
+
+    fn schedule_hint(&self, hint: &mut ScheduleHint) {
+        if let ScheduleHint::Morph { aff, .. } = hint {
+            self.aff(aff);
+        }
+    }
+
     fn ty(&self, ty: &mut Ty) {
         match ty {
             Ty::CosetTable { elem, .. } => self.ty(elem),
             Ty::Index(dom) => self.dom(dom),
-            Ty::Table { dom, elem, .. } => {
+            Ty::Table { dom, elem, layout } => {
                 self.dom(dom);
                 self.ty(elem);
+                self.layout(layout);
             }
             Ty::Bandlimited { poly, window, .. } => {
                 self.poly(poly);
@@ -1934,9 +1995,14 @@ impl Substitution<'_> {
                 self.aff(aff);
                 self.index(index);
             }
-            E::Pullback { table, aff } | E::PushAdd { table, aff, .. } => {
+            E::Pullback { table, aff } => {
                 self.expr(table);
                 self.aff(aff);
+            }
+            E::PushAdd { table, aff, layout } => {
+                self.expr(table);
+                self.aff(aff);
+                self.layout(layout);
             }
             E::CosetProject { index, .. } => self.index(index),
             E::CosetFor { var, body, .. }
@@ -2044,16 +2110,32 @@ impl Substitution<'_> {
                 self.expr(then_br);
                 self.expr(else_br);
             }
-            E::TableFor { var, dom, body, .. }
-            | E::Sum { var, dom, body, .. }
-            | E::ClosedSum { var, dom, body, .. } => {
+            E::TableFor {
+                var,
+                dom,
+                body,
+                layout,
+            } => {
+                self.dom(dom);
+                self.layout(layout);
+                if !self.shadows(var) {
+                    self.expr(body);
+                }
+            }
+            E::Sum { var, dom, body, .. } | E::ClosedSum { var, dom, body, .. } => {
                 self.dom(dom);
                 if !self.shadows(var) {
                     self.expr(body);
                 }
             }
-            E::TableMatch { var, dom, arms, .. } => {
+            E::TableMatch {
+                var,
+                dom,
+                arms,
+                layout,
+            } => {
                 self.dom(dom);
+                self.layout(layout);
                 self.arms(arms, self.shadows(var));
             }
             E::RecTable {
@@ -2062,10 +2144,15 @@ impl Substitution<'_> {
                 elem_ty,
                 dom,
                 arms,
-                ..
+                layout,
+                schedule_hint,
             } => {
                 self.ty(elem_ty);
                 self.dom(dom);
+                self.layout(layout);
+                if let Some(hint) = schedule_hint {
+                    self.schedule_hint(hint);
+                }
                 self.arms(arms, self.shadows(var) || self.shadows(name));
             }
             E::Card(dom) => self.dom(dom),
@@ -2817,5 +2904,48 @@ mod tests {
         });
         assert!(analytic::contains_free_var(&wrapped, "out_pt"));
         assert!(!analytic::contains_free_var(&wrapped, "other"));
+    }
+
+    #[test]
+    fn custom_morphism_layouts_and_schedules_track_parameters_and_format() {
+        let mut p = Program::new();
+        let space = p.add_space("R2", AmbientSpace::euclidean(2));
+        let lat = p.add_lattice("Z2", space, Lattice::standard(AmbientSpace::euclidean(2)));
+        let dom = DomExpr::Universe(lat);
+        let swizzle = p.add_aff(
+            "swizzle",
+            vec![ParamDecl::new("N")],
+            dom.clone(),
+            dom.clone(),
+            AffExpr::Identity(Box::new(dom.clone())),
+        );
+        let aff_ref = AffExpr::Ref {
+            id: swizzle,
+            param_args: vec![ParamAff::var("N")],
+        };
+        let layout = LayoutHint::CustomAff(Box::new(aff_ref.clone()));
+        let ty = Ty::Table {
+            dom,
+            elem: Box::new(Ty::Float),
+            layout,
+        };
+        assert_eq!(
+            p.format_ty(&ty),
+            "#[layout(custom(swizzle[N]))] Z2 => Float"
+        );
+        assert!(ty.mentions_param("N"));
+        assert!(!ty.mentions_param("M"));
+        let inst = ty.substitute_params(&[ParamDecl::new("N")], &[ParamAff::var("M")]);
+        assert!(inst.mentions_param("M"));
+        assert!(!inst.mentions_param("N"));
+
+        let sched = ScheduleHint::Morph {
+            aff: Box::new(aff_ref),
+            tile: Some(vec![4, 4]),
+        };
+        assert!(sched.mentions_param("N"));
+        let inst_sched = sched.substitute_params(&[ParamDecl::new("N")], &[ParamAff::var("K")]);
+        assert!(inst_sched.mentions_param("K"));
+        assert!(!inst_sched.mentions_param("N"));
     }
 }
