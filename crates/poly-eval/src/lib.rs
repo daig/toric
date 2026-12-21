@@ -332,6 +332,26 @@ impl<'a> Evaluator<'a> {
         self.eval(&func.body, &params, &env)
     }
 
+    fn vector_coordinate(&self, value: Value, axis: usize) -> EvalResult<Value> {
+        let coordinate = match value {
+            Value::VecR { coords, .. }
+            | Value::Index {
+                ambient_coords: coords,
+                ..
+            } => coords.get(axis).copied(),
+            Value::Coset { coset, coords } => self
+                .resolve_coset(coset)?
+                .superlattice()
+                .to_ambient_coords(&RatVec::from_ints(&coords))?
+                .as_slice()
+                .get(axis)
+                .map(Rat::to_f64),
+            _ => return Err(mismatch("vector")),
+        };
+        coordinate
+            .map(Value::Float)
+            .ok_or_else(|| invalid("vector coordinate out of range"))
+    }
     fn ambient(&self, lattice: LatticeId, k: &[i64]) -> EvalResult<RatVec> {
         Ok(self
             .program
@@ -673,14 +693,8 @@ impl<'a> Evaluator<'a> {
                     .ok_or_else(|| invalid("tuple field"))?
             }
             VecCoord { vec, axis } => {
-                let Value::VecR { coords, .. } = self.eval(vec, params, env)? else {
-                    return Err(mismatch("vector"));
-                };
-                Value::Float(
-                    *coords
-                        .get(*axis)
-                        .ok_or_else(|| invalid("vector coordinate out of range"))?,
-                )
+                let value = self.eval(vec, params, env)?;
+                self.vector_coordinate(value, *axis)?
             }
             Call {
                 func,

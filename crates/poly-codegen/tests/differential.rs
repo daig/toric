@@ -76,13 +76,17 @@ fn complex(v: Value) -> Complex {
 }
 
 fn execute(ctx: &Context, p: &Program, driver: &str) {
+    let emitted = poly_codegen::emit_rust(ctx, p, poly_codegen::CodegenOptions::default()).unwrap();
+    execute_source(&emitted, driver);
+}
+
+fn execute_source(emitted: &str, driver: &str) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("poly-codegen-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("main.rs");
     let binary = dir.join("main");
-    let emitted = poly_codegen::emit_rust(ctx, p, poly_codegen::CodegenOptions::default()).unwrap();
     std::fs::write(&src, format!("{emitted}\nfn main() {{ {driver} }}")).unwrap();
     let output = std::process::Command::new("rustc")
         .args(["--edition", "2024", "-O", "-D", "warnings"])
@@ -2321,4 +2325,169 @@ fn field_algebra() {
         compare_scaled(&mut driver, &mut eval, "scaled_field", space, &x);
     }
     execute(&ctx, &p, &driver);
+}
+
+fn constant_field(space: SpaceId, lattice: LatticeId) -> Expr {
+    let window = PolyExpr::BoxClosed {
+        space,
+        bounds: vec![(Rat::from_int(-1), Rat::from_int(1))],
+    };
+    let samples = Expr::new(ExprKind::TableFor {
+        var: "k".into(),
+        dom: DomExpr::PolyAtLattice {
+            poly: window.clone(),
+            lattice,
+        },
+        layout: LayoutHint::Affine,
+        body: Box::new(Expr::complex(Complex::new(2.0, -1.0))),
+    });
+    Expr::new(ExprKind::BandlimitedMake {
+        poly: PolyExpr::BoxClosed {
+            space,
+            bounds: vec![(Rat::new(-1, 4), Rat::new(1, 4))],
+        },
+        lattice,
+        window,
+        samples: Box::new(samples),
+    })
+}
+
+#[test]
+fn squared_norms_and_coordinates() {
+    let ctx = Context::new();
+    let (mut p, line, z) = setup(1);
+    let fine = p.add_lattice(
+        "Fine",
+        line,
+        p.lattice(z).lattice.scale(&Rat::new(1, 2)).unwrap(),
+    );
+    let space = p.add_space("Hex2", AmbientSpace::hexagonal_a2());
+    let v = || Expr::var("x");
+    let component = Expr::new(ExprKind::VecCoord {
+        vec: Box::new(v()),
+        axis: 1,
+    });
+    let values = vec![
+        Expr::unary(UnaryOp::Norm, Expr::complex(Complex::new(-3.0, 4.0))),
+        Expr::unary(UnaryOp::Norm, v()),
+        Expr::unary(UnaryOp::Norm, constant_field(line, fine)),
+        component,
+    ];
+    function(
+        &mut p,
+        "metrics",
+        vec![],
+        vec![ArgDecl::new("x", Ty::VecR { space, dim: 2 })],
+        Ty::Tuple(vec![Ty::Float; values.len()]),
+        Expr::new(ExprKind::Tuple(values)),
+    );
+    let n = coord("n", 0);
+    function(
+        &mut p,
+        "moment",
+        vec![],
+        vec![],
+        Ty::Float,
+        Expr::new(ExprKind::ClosedSum {
+            var: "n".into(),
+            dom: box_dom(line, z, &[(-2, 3)]),
+            body: Box::new(Expr::unary(
+                UnaryOp::IntToFloat,
+                Expr::binary(BinaryOp::Mul, n.clone(), n),
+            )),
+        }),
+    );
+
+    // Until typeck accepts NormSq, obtain the same operand types and the
+    // exact closed-sum plan for norm_sq(n) = n[0]^2 on the unit lattice.
+    let mut checked =
+        poly_typeck::check_program(&ctx, &p, poly_typeck::TypeckOptions::default()).unwrap();
+    let functions = &mut checked.elaborated.functions;
+    let ExprKind::Tuple(items) = &mut functions[0].body.kind else {
+        panic!()
+    };
+    for item in &mut items[..3] {
+        let ExprKind::Unary(op, _) = &mut item.kind else {
+            panic!()
+        };
+        *op = UnaryOp::NormSq;
+    }
+    let ExprKind::ClosedSum { body, .. } = &mut functions[1].body.kind else {
+        panic!()
+    };
+    **body = Expr::unary(UnaryOp::NormSq, Expr::var("n"));
+    let program = &checked.elaborated;
+    let mut eval = Evaluator::new(&ctx, program).with_closed_sum_mode(ClosedSumMode::BruteForce);
+    let mut driver = String::new();
+    for x in [[2.0, 3.0], [-0.5, 1.25]] {
+        compare_at(&mut driver, &mut eval, "metrics", space, &x);
+    }
+    compare_value(
+        &mut driver,
+        "moment()",
+        &eval.call("moment", &[], &[]).unwrap(),
+    );
+    let source = poly_codegen::emit_rust_checked(&ctx, program, &checked, true).unwrap();
+    execute_source(&source, &driver);
+}
+
+#[test]
+fn ambient_index_and_coset_operands() {
+    let ctx = Context::new();
+    let (mut p, space, z) = setup(1);
+    let fine = p.add_lattice(
+        "Fine",
+        space,
+        p.lattice(z).lattice.scale(&Rat::new(1, 2)).unwrap(),
+    );
+    let coset = p.add_coset("C", fine, z);
+    let component = |v| {
+        Expr::new(ExprKind::VecCoord {
+            vec: Box::new(v),
+            axis: 0,
+        })
+    };
+    let sum = |body| {
+        Expr::new(ExprKind::Sum {
+            var: "n".into(),
+            dom: box_dom(space, fine, &[(0, 1)]),
+            body: Box::new(body),
+        })
+    };
+    let metrics = |index: Expr, representative: Expr, op| {
+        Expr::new(ExprKind::Tuple(vec![
+            sum(Expr::unary(op, index.clone())),
+            sum(Expr::unary(UnaryOp::Norm, index.clone())),
+            sum(component(index)),
+            component(representative),
+        ]))
+    };
+    let representative = Expr::new(ExprKind::CosetLit {
+        coset,
+        coords: vec![1],
+    });
+    function(
+        &mut p,
+        "ambient",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![Ty::Float; 4]),
+        metrics(
+            Expr::new(ExprKind::IndexToVecR("n".into())),
+            Expr::new(ExprKind::CosetToVecR(Box::new(representative.clone()))),
+            UnaryOp::Norm,
+        ),
+    );
+    let mut checked =
+        poly_typeck::check_program(&ctx, &p, poly_typeck::TypeckOptions::default()).unwrap();
+    // Exercise the backend with implicit ambient conversions on raw operands.
+    checked.elaborated.functions[0].body = metrics(Expr::var("n"), representative, UnaryOp::NormSq);
+    let program = &checked.elaborated;
+    let expected = Evaluator::new(&ctx, program)
+        .call("ambient", &[], &[])
+        .unwrap();
+    let mut driver = String::from("let result = ambient();");
+    compare_value(&mut driver, "result", &expected);
+    let source = poly_codegen::emit_rust_checked(&ctx, program, &checked, true).unwrap();
+    execute_source(&source, &driver);
 }

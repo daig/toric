@@ -1700,3 +1700,120 @@ fn square_bandlimited_hilbert_space() {
     assert!(cross.norm() < 0.017);
     assert!((cross - Complex::from_real((1.0 - odd * odd) / 4.0)).norm() < 1e-12);
 }
+
+#[test]
+fn squared_norms_and_ambient_coordinates() {
+    let ctx = Context::new();
+    let mut p = Program::new();
+    let hex = Lattice::hexagonal_a2();
+    let space = p.add_space("Hex2", hex.space().clone());
+    let fine = p.add_lattice("Fine", space, hex.scale(&Rat::new(1, 2)).unwrap());
+    let coarse = p.add_lattice("Coarse", space, hex);
+    let coset = p.add_coset("C", fine, coarse);
+    let vector = Expr::new(ExprKind::VecLit {
+        space,
+        elements: vec![Expr::float(2.0), Expr::float(3.0)],
+    });
+    let coordinate = |v, axis| {
+        Expr::new(ExprKind::VecCoord {
+            vec: Box::new(v),
+            axis,
+        })
+    };
+    let sum = |body| {
+        Expr::new(ExprKind::ClosedSum {
+            var: "n".into(),
+            dom: box_dom(space, fine, &[(0, 1), (0, 0)]),
+            body: Box::new(body),
+        })
+    };
+    let representative = Expr::new(ExprKind::CosetLit {
+        coset,
+        coords: vec![0, 1],
+    });
+    let cases = [
+        (
+            "complex",
+            Expr::unary(UnaryOp::NormSq, Expr::complex(Complex::new(3.0, -4.0))),
+            25.0,
+        ),
+        ("vector", Expr::unary(UnaryOp::NormSq, vector.clone()), 19.0),
+        ("component", coordinate(vector.clone(), 1), 3.0),
+        ("index_component", sum(coordinate(Expr::var("n"), 0)), 1.5),
+        (
+            "index_norm",
+            sum(Expr::unary(UnaryOp::Norm, Expr::var("n"))),
+            1.5,
+        ),
+        (
+            "index_squared",
+            sum(Expr::unary(UnaryOp::NormSq, Expr::var("n"))),
+            1.25,
+        ),
+        ("coset_component", coordinate(representative, 1), 0.5),
+    ];
+    for (name, body, _) in &cases {
+        function(&mut p, name, vec![], vec![], Ty::Float, body.clone());
+    }
+    function(
+        &mut p,
+        "bad_axis",
+        vec![],
+        vec![],
+        Ty::Float,
+        coordinate(vector, 2),
+    );
+    let mut eval = Evaluator::new(&ctx, &p);
+    for mode in [ClosedSumMode::DiscreteBrion, ClosedSumMode::BruteForce] {
+        eval.set_closed_sum_mode(mode);
+        for (name, _, expected) in &cases {
+            assert_float(&eval.call(name, &[], &[]).unwrap(), *expected);
+        }
+    }
+    assert!(
+        eval.call("bad_axis", &[], &[])
+            .unwrap_err()
+            .to_string()
+            .contains("vector coordinate out of range")
+    );
+}
+
+#[test]
+fn bandlimited_squared_norm_weights_samples_by_determinant() {
+    let ctx = Context::new();
+    let (mut p, space, z) = setup(1);
+    let lattice = p.add_lattice(
+        "Fine",
+        space,
+        p.lattice(z).lattice.scale(&Rat::new(1, 2)).unwrap(),
+    );
+    let window = PolyExpr::BoxClosed {
+        space,
+        bounds: vec![(Rat::from_int(-1), Rat::from_int(1))],
+    };
+    let field = Expr::new(ExprKind::BandlimitedMake {
+        poly: PolyExpr::BoxClosed {
+            space,
+            bounds: vec![(Rat::new(-1, 4), Rat::new(1, 4))],
+        },
+        lattice,
+        window,
+        samples: Box::new(Expr::new(ExprKind::TableFor {
+            var: "k".into(),
+            dom: box_dom(space, lattice, &[(-1, 1)]),
+            layout: LayoutHint::Affine,
+            body: Box::new(Expr::complex(Complex::new(2.0, -1.0))),
+        })),
+    });
+    function(
+        &mut p,
+        "energy",
+        vec![],
+        vec![],
+        Ty::Float,
+        Expr::unary(UnaryOp::NormSq, field),
+    );
+    let energy = Evaluator::new(&ctx, &p).call("energy", &[], &[]).unwrap();
+    // Five samples with squared magnitude five and lattice determinant 1/2.
+    assert_float(&energy, 12.5);
+}

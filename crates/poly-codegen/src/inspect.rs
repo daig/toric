@@ -130,6 +130,9 @@ fn report(
                     p.format_lattice(d.lattice)
                 )
                 .unwrap();
+                if let Some(layout) = default_layout(p, &d.default_layout) {
+                    writeln!(out, "  default_layout: {layout}").unwrap();
+                }
                 let scope = Scope::new(ctx, &d.params, &d.param_constraints)?;
                 let dom = scope.resolve(ctx, p, &d.expr)?;
                 let bounded = dom.is_bounded()?;
@@ -142,6 +145,18 @@ fn report(
         }
     }
     Ok(out)
+}
+fn default_layout(p: &Program, hint: &LayoutHint) -> Option<String> {
+    match hint {
+        LayoutHint::Affine => None,
+        LayoutHint::Packed => Some("packed".into()),
+        LayoutHint::Coset { sublattice } => {
+            Some(format!("coset({})", p.format_lattice(*sublattice)))
+        }
+        LayoutHint::Custom { matrix: m, offset } => {
+            Some(format!("custom({}, {})", matrix(m), vector(offset)))
+        }
+    }
 }
 fn join(xs: impl Iterator<Item = String>) -> String {
     xs.collect::<Vec<_>>().join(", ")

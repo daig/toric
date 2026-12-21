@@ -762,6 +762,26 @@ impl Compiler<'_> {
         }
     }
 
+    fn norm(&self, value: String, ty: Ty, squared: bool) -> CodegenResult<Binding> {
+        let (v, ty) = if matches!(ty, Ty::Index(_)) {
+            self.physical_vector(&value, &ty)?
+        } else {
+            (value, ty)
+        };
+        let code = match ty {
+            Ty::Bandlimited { .. } if squared => format!("({v}).norm_sqr_l2()"),
+            Ty::Bandlimited { .. } => format!("({v}).norm_l2()"),
+            Ty::VecR { space, .. } => {
+                let product = matrix_vector(self.program.space(space).space.gram(), "v");
+                let root = if squared { "" } else { ".sqrt()" };
+                format!("{{ let v = {v}; __poly_rt::dot(&v, &{product}).max(0.0){root} }}")
+            }
+            Ty::Complex if squared => format!("({v}).norm_sqr()"),
+            Ty::Complex => format!("({v}).norm()"),
+            _ => return Err(unsupported("norm operand")),
+        };
+        Ok((code, Ty::Float))
+    }
     fn physical_vector(&self, value: &str, ty: &Ty) -> CodegenResult<Binding> {
         let lattice = self.program.lattice(self.source_id(ty)?);
         let vector = matrix_vector(lattice.lattice.basis(), "__coords");
@@ -956,17 +976,8 @@ impl Compiler<'_> {
                     UnaryOp::Conj => (format!("({v}).conj()"), Ty::Complex),
                     UnaryOp::Re => (format!("({v}).re"), Ty::Float),
                     UnaryOp::Im => (format!("({v}).im"), Ty::Float),
-                    UnaryOp::Norm | UnaryOp::NormSq => match t {
-                        Ty::Bandlimited { .. } => (format!("({v}).norm_l2()"), Ty::Float),
-                        Ty::VecR { space, .. } => (
-                            format!(
-                                "{{ let v = {v}; __poly_rt::dot(&v, &{}).max(0.0).sqrt() }}",
-                                matrix_vector(self.program.space(space).space.gram(), "v")
-                            ),
-                            Ty::Float,
-                        ),
-                        _ => (format!("({v}).norm()"), Ty::Float),
-                    },
+                    UnaryOp::Norm => self.norm(v, t, false)?,
+                    UnaryOp::NormSq => self.norm(v, t, true)?,
                     UnaryOp::Exp => (format!("({v}).exp()"), t),
                     UnaryOp::ExpI => (format!("Complex::exp_i({v})"), Ty::Complex),
                     UnaryOp::Sin => (format!("({v}).sin()"), Ty::Float),
@@ -1130,7 +1141,12 @@ impl Compiler<'_> {
                 (format!("({v}).{i}"), types[*i].clone())
             }
             VecCoord { vec, axis } => {
-                let (v, _) = self.expr(vec, env)?;
+                let (v, ty) = self.expr(vec, env)?;
+                let v = if matches!(ty, Ty::Index(_) | Ty::Coset(_)) {
+                    self.physical_vector(&v, &ty)?.0
+                } else {
+                    v
+                };
                 (format!("({v})[{axis}]"), Ty::Float)
             }
             Call {

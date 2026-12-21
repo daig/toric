@@ -194,3 +194,40 @@ fn math_precedence() {
         "(i % 2 == 0 or p1 == 0) and i >= 0"
     );
 }
+
+#[test]
+fn domain_default_layouts() {
+    use poly_geom::{RatMat, RatVec};
+    use poly_ir::LayoutHint;
+
+    let ctx = Context::new();
+    let (mut p, _) = checked(&ctx, "dom Line = { [i]: R^1 | 0 <= i < 4 } @ Z^1;");
+    let lattice = p.doms[0].lattice;
+    let name = p.format_lattice(lattice);
+    for (hint, expected) in [
+        (LayoutHint::Affine, None),
+        (LayoutHint::Packed, Some("packed".to_owned())),
+        (
+            LayoutHint::Coset {
+                sublattice: lattice,
+            },
+            Some(format!("coset({name})")),
+        ),
+        (
+            LayoutHint::Custom {
+                matrix: RatMat::identity(1),
+                offset: RatVec::from_ints(&[2]),
+            },
+            Some("custom([[1]], [2])".to_owned()),
+        ),
+    ] {
+        p.doms[0].default_layout = hint;
+        let c = check_program(&ctx, &p, TypeckOptions::default()).unwrap();
+        let out = inspect_program(&ctx, &p, &c, Some("Line"), TypeckOptions::default()).unwrap();
+        assert_eq!(
+            out.lines()
+                .find_map(|line| line.trim().strip_prefix("default_layout: ")),
+            expected.as_deref()
+        );
+    }
+}
