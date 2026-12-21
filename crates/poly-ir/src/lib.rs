@@ -1640,16 +1640,8 @@ impl Substitution<'_> {
             | E::BandlimitedSamples(x) => {
                 self.expr(x);
             }
-            E::Assert(AssertKind::Eq(lhs, rhs)) => {
-                self.expr(lhs);
-                self.expr(rhs);
-            }
-            E::Assert(AssertKind::Near { lhs, rhs, tol }) => {
-                self.expr(lhs);
-                self.expr(rhs);
-                self.expr(tol);
-            }
-            E::CosetCharacter {
+            E::Assert(AssertKind::Eq(lhs, rhs))
+            | E::CosetCharacter {
                 primal: lhs,
                 dual: rhs,
                 ..
@@ -1693,7 +1685,12 @@ impl Substitution<'_> {
                     self.expr(body);
                 }
             }
-            E::If {
+            E::Assert(AssertKind::Near {
+                lhs: cond,
+                rhs: then_br,
+                tol: else_br,
+            })
+            | E::If {
                 cond,
                 then_br,
                 else_br,

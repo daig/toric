@@ -94,8 +94,6 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         | E::BandlimitedResample { field: x, .. }
         | E::BandlimitedModulate { field: x, .. }
         | E::BandlimitedSamples(x) => free(x),
-        E::Assert(crate::AssertKind::Eq(a, b)) => free(a) || free(b),
-        E::Assert(crate::AssertKind::Near { lhs, rhs, tol }) => free(lhs) || free(rhs) || free(tol),
         E::FourierEval { poly, arg, .. } | E::HausdorffFourierEval { poly, arg, .. } => {
             poly_uses(poly, target) || free(arg)
         }
@@ -106,7 +104,8 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
             ..
         } => poly_uses(poly, target) || poly_uses(window, target) || free(samples),
         E::CosetProject { index, .. } => index.var_terms.iter().any(|(v, _)| v == target),
-        E::CosetCharacter {
+        E::Assert(crate::AssertKind::Eq(a, b))
+        | E::CosetCharacter {
             primal: a, dual: b, ..
         }
         | E::CosetIndex { table: a, index: b }
@@ -119,7 +118,12 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         | E::BandlimitedInner { lhs: a, rhs: b }
         | E::BandlimitedEval { field: a, point: b }
         | E::BandlimitedMulResample { lhs: a, rhs: b, .. } => free(a) || free(b),
-        E::If {
+        E::Assert(crate::AssertKind::Near {
+            lhs: cond,
+            rhs: then_br,
+            tol: else_br,
+        })
+        | E::If {
             cond,
             then_br,
             else_br,
@@ -130,6 +134,35 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         E::Index { table, index } => {
             free(table) || index.var_terms.iter().any(|(v, _)| v == target)
         }
+        E::LetParam { .. }
+        | E::Let { .. }
+        | E::FacetSum { .. }
+        | E::CosetFor { .. }
+        | E::CosetRuntimeSum { .. }
+        | E::CosetStaticSum { .. }
+        | E::TableFor { .. }
+        | E::Sum { .. }
+        | E::ClosedSum { .. }
+        | E::RecTable { .. }
+        | E::TableMatch { .. } => binder_uses(&expr.kind, target),
+        E::Card(dom) => dom_uses(dom, target),
+        E::Vol(p) | E::PolyDim(p) | E::HausdorffVol(p) => poly_uses(p, target),
+        E::CosetLit { .. }
+        | E::CosetOrder(_)
+        | E::CosetZero(_)
+        | E::IntLit(_)
+        | E::FloatLit(_)
+        | E::ComplexLit(_)
+        | E::BoolLit(_)
+        | E::ParamRef(_)
+        | E::LatticeInvariant { .. }
+        | E::LatticeDet(_) => false,
+    }
+}
+
+fn binder_uses(kind: &E, target: &str) -> bool {
+    let free = |x: &Expr| contains_free_var(x, target);
+    match kind {
         E::LetParam { name, value, body } => free(value) || (name != target && free(body)),
         E::Let {
             name,
@@ -173,18 +206,7 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
                     .iter()
                     .any(|(d, x)| dom_uses(d, target) || (var != target && free(x)))
         }
-        E::Card(dom) => dom_uses(dom, target),
-        E::Vol(p) | E::PolyDim(p) | E::HausdorffVol(p) => poly_uses(p, target),
-        E::CosetLit { .. }
-        | E::CosetOrder(_)
-        | E::CosetZero(_)
-        | E::IntLit(_)
-        | E::FloatLit(_)
-        | E::ComplexLit(_)
-        | E::BoolLit(_)
-        | E::ParamRef(_)
-        | E::LatticeInvariant { .. }
-        | E::LatticeDet(_) => false,
+        _ => unreachable!(),
     }
 }
 
