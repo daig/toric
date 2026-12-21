@@ -15,7 +15,7 @@ use poly_ir::{
     ParamConstraint, ParamDecl, PolyExpr, Program, SpaceId, Ty, UnaryOp,
 };
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     rc::Rc,
@@ -192,6 +192,20 @@ fn lookup<'a>(env: &'a Env, name: &str) -> EvalResult<&'a Binding> {
     env.get(name)
         .ok_or_else(|| EvalError::UnknownVar(name.into()))
 }
+fn lattice_coord(env: &Env, var: &str, axis: usize) -> EvalResult<i64> {
+    let Binding::Value(value, _) = lookup(env, var)? else {
+        return Err(mismatch("index"));
+    };
+    let coords = match value.as_ref() {
+        Value::Index { lattice_coords, .. } => lattice_coords,
+        Value::Coset { coords, .. } => coords,
+        _ => return Err(mismatch("index")),
+    };
+    coords
+        .get(axis)
+        .copied()
+        .ok_or_else(|| invalid("coordinate axis"))
+}
 fn param(params: &Params, name: &str) -> EvalResult<i64> {
     params
         .get(name)
@@ -234,12 +248,27 @@ fn parameters(
     }
     Ok(params)
 }
+// A slice of a stencil graph often consists entirely of equalities fixing
+// each coordinate. Read that point without starting a polyhedral scan.
+fn singleton_point(set: &isl::Set) -> Option<Vec<i64>> {
+    if !set.plain_is_singleton() {
+        return None;
+    }
+    (0..set.set_space().n_set())
+        .map(|i| set.plain_val_if_fixed(isl::SetDim::Set, i).to_i64())
+        .collect()
+}
+
 fn points(dom: &Dom) -> EvalResult<Vec<Vec<i64>>> {
+    let set = dom.raw_coords();
+    if let Some(point) = singleton_point(set) {
+        dom.ctx().check()?;
+        return Ok(vec![point]);
+    }
     if !dom.is_bounded()? {
         return Err(GeomError::UnboundedPolytope.into());
     }
-    dom.raw_coords()
-        .points()?
+    set.points()?
         .map(|p| {
             let p = p?;
             (0..dom.dim())
@@ -301,11 +330,55 @@ pub fn eval_all_tests_with_max_ops(
         .collect()
 }
 
-pub(crate) struct CachedMorphism {
-    pub expr: AffExpr,
-    pub params: Params,
-    pub morphism: poly_geom::Morphism,
-    pub outputs: Vec<isl::PwAff>,
+struct CachedMorphism {
+    expr: AffExpr,
+    params: Params,
+    morphism: poly_geom::Morphism,
+    outputs: OnceCell<Vec<isl::PwAff>>,
+}
+
+impl CachedMorphism {
+    // Fibers, images and preimages use only the graph. Extract coordinate
+    // functions once, on the first pointwise application.
+    fn outputs(&self) -> EvalResult<&[isl::PwAff]> {
+        if let Some(outputs) = self.outputs.get() {
+            return Ok(outputs);
+        }
+        let pma = self.morphism.as_pw_multi_aff()?;
+        let outputs = (0..self.morphism.target().dim())
+            .map(|j| pma.pw_aff_at(j))
+            .collect::<Result<_, _>>()?;
+        Ok(self.outputs.get_or_init(|| outputs))
+    }
+
+    fn map_key(&self, source: &[i64]) -> EvalResult<Vec<i64>> {
+        let m = &self.morphism;
+        if source.len() != m.source().dim() {
+            return Err(invalid("morphism input dimension mismatch"));
+        }
+        let point = isl::Point::new(
+            m.source().raw_coords().set_space(),
+            1,
+            m.ctx().int_vec(source.iter().copied()),
+        );
+        if !m.source().raw_coords().contains_point(&point)? {
+            return Err(EvalError::OutOfBounds(source.to_vec()));
+        }
+        let mut out = Vec::with_capacity(m.target().dim());
+        for pw in self.outputs()? {
+            let Some(coord) = pw.eval(&point)?.to_i64() else {
+                return Ok(m.apply_lattice_point(&[], source)?);
+            };
+            out.push(coord);
+        }
+        // Morphism construction proves that every source point maps into the target.
+        Ok(out)
+    }
+}
+
+enum TableKey<'a> {
+    Index(&'a IndexExpr),
+    Mapped(LatticeId, Vec<i64>),
 }
 
 pub struct Evaluator<'a> {
@@ -315,7 +388,7 @@ pub struct Evaluator<'a> {
     pub closed_sum_mode: ClosedSumMode,
     fourier_cache: Vec<(PolyExpr, bool, Params, PolyFourier)>,
     brion_cache: Vec<(DomExpr, Params, DiscreteBrion)>,
-    morphism_cache: std::cell::RefCell<Vec<CachedMorphism>>,
+    morphism_cache: RefCell<Vec<Rc<CachedMorphism>>>,
 }
 impl<'a> Evaluator<'a> {
     pub fn new(ctx: &'a isl::Context, program: &'a Program) -> Self {
@@ -326,7 +399,7 @@ impl<'a> Evaluator<'a> {
             closed_sum_mode: ClosedSumMode::default(),
             fourier_cache: Vec::new(),
             brion_cache: Vec::new(),
-            morphism_cache: std::cell::RefCell::new(Vec::new()),
+            morphism_cache: RefCell::new(Vec::new()),
         }
     }
     pub fn with_max_operations(mut self, max_operations: u64) -> Self {
@@ -476,25 +549,9 @@ impl<'a> Evaluator<'a> {
         params: &Params,
         env: &Env,
     ) -> EvalResult<Vec<i64>> {
-        let (m, pw_affs) = self.cached_morphism(aff, params)?;
-        let source = self.index_key(m.source().lattice(), index, params, env)?;
-        if source.len() != m.source().dim() {
-            return Err(invalid("morphism input dimension mismatch"));
-        }
-        if pw_affs.is_empty() {
-            return Ok(m.apply_lattice_point(&[], &source)?);
-        }
-        let space = m.source().raw_coords().set_space();
-        let point = isl::Point::new(space, 1, self.ctx.int_vec(source.iter().copied()));
-        let mut out = Vec::with_capacity(pw_affs.len());
-        for pw in &pw_affs {
-            let val = pw.eval(&point)?;
-            let Some(coord) = val.to_i64() else {
-                return Ok(m.apply_lattice_point(&[], &source)?);
-            };
-            out.push(coord);
-        }
-        Ok(out)
+        let entry = self.cached_morphism(aff, params)?;
+        let source = self.index_key(entry.morphism.source().lattice(), index, params, env)?;
+        entry.map_key(&source)
     }
     fn choose_arm<'b>(
         &self,
@@ -658,15 +715,34 @@ impl<'a> Evaluator<'a> {
     // so computed tables are evaluated once and named tables stay borrowed.
     fn lookup_table_at(
         &mut self,
-        table: &Expr,
-        key: impl FnOnce(&Self, LatticeId) -> EvalResult<Vec<i64>>,
+        mut table: &Expr,
+        mut key: TableKey<'_>,
         params: &Params,
         env: &Env,
     ) -> EvalResult<Value> {
+        let resolve = |eval: &Self, key, lattice: LatticeId| {
+            let lat = &eval.program.lattice(lattice).lattice;
+            match key {
+                TableKey::Index(index) => eval.index_key(lat, index, params, env),
+                TableKey::Mapped(id, k) if eval.program.lattice(id).lattice == *lat => Ok(k),
+                TableKey::Mapped(..) => Err(mismatch("morphism target lattice")),
+            }
+        };
+        // Apply outer views first. A recurrence at the base must only be
+        // demanded at the final key, never evaluated as a whole table.
+        while let ExprKind::Pullback { table: inner, aff } = &table.kind {
+            let entry = self.cached_morphism(aff, params)?;
+            let (src, dst) = self.program.aff_lattices(aff);
+            let k = resolve(self, key, src)?;
+            key = TableKey::Mapped(dst, entry.map_key(&k)?);
+            table = inner;
+        }
         let computed;
         let value = if let ExprKind::Var(name) = &table.kind {
             match lookup(env, name)? {
-                Binding::Rec(rec) => return self.rec_lookup(rec, &key(self, rec.lattice)?),
+                Binding::Rec(rec) => {
+                    return self.rec_lookup(rec, &resolve(self, key, rec.lattice)?);
+                }
                 Binding::Value(value, _) => value.as_ref(),
             }
         } else {
@@ -676,7 +752,7 @@ impl<'a> Evaluator<'a> {
         let Value::Table(t) = value else {
             return Err(mismatch("table"));
         };
-        let k = key(self, t.lattice)?;
+        let k = resolve(self, key, t.lattice)?;
         t.get(&k).cloned().ok_or(EvalError::OutOfBounds(k))
     }
 
@@ -699,18 +775,7 @@ impl<'a> Evaluator<'a> {
                     .map(|e| self.eval(e, params, env)?.float())
                     .collect::<EvalResult<_>>()?,
             },
-            LatticeCoord { var, axis } => {
-                let coords = match self.eval(&Expr::var(var), params, env)? {
-                    Value::Index { lattice_coords, .. } => lattice_coords,
-                    Value::Coset { coords, .. } => coords,
-                    _ => return Err(mismatch("index")),
-                };
-                Value::Int(
-                    *coords
-                        .get(*axis)
-                        .ok_or_else(|| invalid("coordinate axis"))?,
-                )
-            }
+            LatticeCoord { var, axis } => Value::Int(lattice_coord(env, var, *axis)?),
             IndexToVecR(var) => {
                 let value = self.eval(&Expr::var(var), params, env)?;
                 match value {
@@ -920,7 +985,38 @@ impl<'a> Evaluator<'a> {
                 inner_env.remove(name);
                 self.eval(body, &inner_params, &inner_env)?
             }
-            WithIndexParams { .. } => return Err(invalid("Phase 3 eval stub")),
+            WithIndexParams {
+                index,
+                dom,
+                param_names,
+                body,
+            } => {
+                let Binding::Value(value, _) = lookup(env, index)? else {
+                    return Err(mismatch("index"));
+                };
+                let Value::Index {
+                    lattice,
+                    lattice_coords,
+                    ..
+                } = value.as_ref()
+                else {
+                    return Err(mismatch("index"));
+                };
+                if param_names.len() != lattice_coords.len() {
+                    return Err(invalid("WithIndexParams arity mismatch"));
+                }
+                if *lattice != poly_ir::analytic::domain_lattice(self.program, dom) {
+                    return Err(mismatch("index lattice"));
+                }
+                let mut inner_params = params.clone();
+                inner_params.extend(
+                    param_names
+                        .iter()
+                        .cloned()
+                        .zip(lattice_coords.iter().copied()),
+                );
+                self.eval(body, &inner_params, env)?
+            }
             _ => unreachable!("expected op expression"),
         })
     }
@@ -980,23 +1076,93 @@ impl<'a> Evaluator<'a> {
                     entries: rec.memo.take(),
                 })
             }
-            Pullback { .. } | PushAdd { .. } => return Err(invalid("Phase 3 eval stub")),
-            Index { table, index } => self.lookup_table_at(
-                table,
-                |eval, id| eval.index_key(&eval.program.lattice(id).lattice, index, params, env),
-                params,
-                env,
-            )?,
+            Pullback { table, aff } => self.pullback(table, aff, params, env)?,
+            PushAdd { table, aff, .. } => self.push_add(table, aff, params, env)?,
+            Index { table, index } => {
+                self.lookup_table_at(table, TableKey::Index(index), params, env)?
+            }
             AffApply { aff, arg } => {
                 let key = self.mapped_key(aff, arg, params, env)?;
                 self.index_value(self.program.aff_lattices(aff).1, &key)?
             }
             AffIndex { table, aff, index } => {
                 let key = self.mapped_key(aff, index, params, env)?;
-                self.lookup_table_at(table, |_, _| Ok(key), params, env)?
+                let target = self.program.aff_lattices(aff).1;
+                self.lookup_table_at(table, TableKey::Mapped(target, key), params, env)?
             }
             _ => unreachable!("expected table expression"),
         })
+    }
+
+    fn pullback(
+        &mut self,
+        table: &Expr,
+        aff: &AffExpr,
+        params: &Params,
+        env: &Env,
+    ) -> EvalResult<Value> {
+        let Value::Table(src) = self.eval(table, params, env)? else {
+            return Err(mismatch("table"));
+        };
+        let entry = self.cached_morphism(aff, params)?;
+        let m = &entry.morphism;
+        if m.target().lattice() != &self.program.lattice(src.lattice).lattice {
+            return Err(mismatch("morphism target lattice"));
+        }
+        let (lattice, _) = self.program.aff_lattices(aff);
+        let mut entries = BTreeMap::new();
+        for k in points(m.source())? {
+            let target = entry.map_key(&k)?;
+            let value = src
+                .get(&target)
+                .cloned()
+                .ok_or(EvalError::OutOfBounds(target))?;
+            entries.insert(k, value);
+        }
+        Ok(Value::Table(TableValue { lattice, entries }))
+    }
+
+    fn push_add(
+        &mut self,
+        table: &Expr,
+        aff: &AffExpr,
+        params: &Params,
+        env: &Env,
+    ) -> EvalResult<Value> {
+        let Value::Table(src) = self.eval(table, params, env)? else {
+            return Err(mismatch("table"));
+        };
+        let entry = self.cached_morphism(aff, params)?;
+        let m = &entry.morphism;
+        let (source, lattice) = self.program.aff_lattices(aff);
+        if src.lattice != source {
+            return Err(mismatch("morphism source lattice"));
+        }
+        if !m.target().is_bounded()? || !m.source().is_bounded()? {
+            return Err(invalid("push_add requires bounded source and target"));
+        }
+        let elem = match src.entries.values().next() {
+            Some(value) => reduction::value_ty(value),
+            None => match self.expr_ty(table, env) {
+                Some(Ty::Table { elem, .. }) => Some(*elem),
+                _ => None,
+            },
+        };
+        let Some(ty @ (Ty::Int | Ty::Float | Ty::Complex)) = elem else {
+            return Err(mismatch("push_add requires a numeric table"));
+        };
+        let zero = reduction::zero_ty(&ty)?;
+        let mut entries = BTreeMap::new();
+        for y in points(m.target())? {
+            entries.insert(y, zero.clone());
+        }
+        for x in points(m.source())? {
+            let y = entry.map_key(&x)?;
+            let value = src.get(&x).cloned().ok_or(EvalError::OutOfBounds(x))?;
+            let sum = entries.get_mut(&y).ok_or(EvalError::OutOfBounds(y))?;
+            *sum = scalar::binary(self.program, BinaryOp::Add, sum.clone(), value)?;
+        }
+        Ok(Value::Table(TableValue { lattice, entries }))
     }
 
     fn eval_geometry(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {

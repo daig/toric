@@ -1,10 +1,21 @@
 use super::{
-    AffExpr, DiscreteBrion, Dom, DomExpr, EvalResult, Evaluator, LatticeId, NncPoly, ParamAff,
-    ParamConstraint, ParamDecl, Params, PolyExpr, PolyFourier, Rat, RatVec, affine, invalid, param,
-    parameters,
+    AffExpr, CachedMorphism, DiscreteBrion, Dom, DomExpr, EvalError, EvalResult, Evaluator,
+    LatticeId, NncPoly, ParamAff, ParamConstraint, ParamDecl, Params, PolyExpr, PolyFourier, Rat,
+    RatVec, affine, invalid, param, parameters,
 };
 use poly_geom::{CosetGroup, HalfSpace, Morphism, PresburgerExpr, PresburgerPred};
 use poly_ir::{CosetId, Program};
+use std::{cell::OnceCell, rc::Rc};
+
+// A promoted fiber point usually changes on each iteration, independently
+// of the morphism whose graph is being sliced.
+fn relevant_params(expr: &AffExpr, params: &Params) -> Params {
+    params
+        .iter()
+        .filter(|(name, _)| expr.mentions_param(name))
+        .map(|(name, &value)| (name.clone(), value))
+        .collect()
+}
 
 pub(super) fn coset_group(program: &Program, id: CosetId) -> EvalResult<CosetGroup> {
     let def = program.coset(id);
@@ -157,31 +168,16 @@ impl Evaluator<'_> {
         &self,
         expr: &AffExpr,
         params: &Params,
-    ) -> EvalResult<(Morphism, Vec<isl::PwAff>)> {
-        if let Some(entry) = self
-            .morphism_cache
+    ) -> EvalResult<Rc<CachedMorphism>> {
+        Ok(self.resolve_geometry(Step::Aff(expr, 0), params)?.entry())
+    }
+
+    fn find_morphism(&self, expr: &AffExpr, key: &Params) -> Option<Rc<CachedMorphism>> {
+        self.morphism_cache
             .borrow()
             .iter()
-            .find(|c| &c.expr == expr && &c.params == params)
-        {
-            return Ok((entry.morphism.clone(), entry.outputs.clone()));
-        }
-        let morphism = self
-            .resolve_geometry(Step::Aff(expr, 0), params)?
-            .morphism();
-        let pma = morphism.as_pw_multi_aff()?;
-        let outputs = (0..morphism.target().dim())
-            .map(|j| Ok(pma.pw_aff_at(j)?))
-            .collect::<EvalResult<Vec<_>>>()?;
-        self.morphism_cache
-            .borrow_mut()
-            .push(super::CachedMorphism {
-                expr: expr.clone(),
-                params: params.clone(),
-                morphism: morphism.clone(),
-                outputs: outputs.clone(),
-            });
-        Ok((morphism, outputs))
+            .find(|c| &c.expr == expr && &c.params == key)
+            .cloned()
     }
 
     pub(super) fn resolve_dom(
@@ -210,9 +206,15 @@ impl Evaluator<'_> {
                     let d = self.build_domain(expr, args, &mut values)?;
                     values.domains.push(d);
                 }
-                FinishAff(expr) => {
-                    let m = values.build_morphism(expr, args)?;
-                    values.morphisms.push(m);
+                FinishAff(expr, key) => {
+                    let entry = Rc::new(CachedMorphism {
+                        expr: expr.clone(),
+                        params: key,
+                        morphism: values.build_morphism(expr, args)?,
+                        outputs: OnceCell::new(),
+                    });
+                    self.morphism_cache.borrow_mut().push(Rc::clone(&entry));
+                    values.morphisms.push(entry);
                 }
                 Dom(expr, depth) => {
                     let next = child_depth(depth)?;
@@ -230,25 +232,16 @@ impl Evaluator<'_> {
                         continue;
                     }
                     work.push(FinishDom(expr));
-                    match expr {
-                        D::Intersect(a, b) | D::Union(a, b) | D::Subtract(a, b) => {
-                            work.extend([Dom(b, next), Dom(a, next)]);
-                        }
-                        D::Sublattice { dom, .. } | D::Translate { dom, .. } => {
-                            work.push(Dom(dom, next));
-                        }
-                        D::Image { aff, dom } | D::Preimage { aff, dom } => {
-                            work.extend([Dom(dom, next), Aff(aff, next)]);
-                        }
-                        D::Fiber { aff, .. } => {
-                            work.push(Aff(aff, next));
-                        }
-                        _ => {}
-                    }
+                    domain_operands(expr, next, &mut work);
                 }
                 Aff(expr, depth) => {
+                    let key = relevant_params(expr, args);
+                    if let Some(entry) = self.find_morphism(expr, &key) {
+                        values.morphisms.push(entry);
+                        continue;
+                    }
                     let next = child_depth(depth)?;
-                    work.push(FinishAff(expr));
+                    work.push(FinishAff(expr, key));
                     match expr {
                         A::Ref { id, param_args } => {
                             let Some(def) = self.program.affs.get(id.0) else {
@@ -364,7 +357,11 @@ impl Evaluator<'_> {
                 let (source, _) = self.program.aff_lattices(aff);
                 (source, values.morphism().preimage(&values.domain().1)?)
             }
-            Fiber { .. } => return Err(invalid("fiber domain stub")),
+            Fiber { aff, point } => {
+                let m = values.morphism();
+                let (source_lattice, _) = self.program.aff_lattices(aff);
+                (source_lattice, fiber_domain(&m, point, params)?)
+            }
         })
     }
 
@@ -406,19 +403,69 @@ impl Evaluator<'_> {
     }
 }
 
+fn fiber_domain(m: &Morphism, point: &[ParamAff], params: &Params) -> EvalResult<Dom> {
+    if point.len() != m.target().dim() {
+        return Err(invalid("fiber point dimension mismatch"));
+    }
+    let coords: Vec<i64> = point
+        .iter()
+        .map(|p| affine(p, params))
+        .collect::<EvalResult<_>>()?;
+    let target = m.target().raw_coords();
+    let y = isl::Point::new(
+        target.set_space(),
+        1,
+        m.ctx().int_vec(coords.iter().copied()),
+    );
+    let singleton = isl::UnionSet::from_point(y)?.as_set()?;
+    let fiber = m.graph().clone().intersect_range(singleton)?.domain()?;
+    // A known preimage proves target membership by construction.
+    // Otherwise distinguish holes from out-of-bounds points.
+    if super::singleton_point(&fiber).is_none() {
+        let ambient_y = m
+            .target()
+            .lattice()
+            .to_ambient_coords(&RatVec::from_ints(&coords))?;
+        if !m.target().contains_point(&ambient_y)? {
+            return Err(EvalError::OutOfBounds(coords));
+        }
+    }
+    Ok(Dom::from_lattice_coords(
+        m.source().lattice().clone(),
+        Vec::new(),
+        fiber,
+    )?)
+}
+
 enum Step<'a> {
     Dom(&'a DomExpr, usize),
     Aff(&'a AffExpr, usize),
     FinishDom(&'a DomExpr),
-    FinishAff(&'a AffExpr),
+    FinishAff(&'a AffExpr, Params),
     LeaveScope,
+}
+
+fn domain_operands<'a>(expr: &'a DomExpr, depth: usize, work: &mut Vec<Step<'a>>) {
+    use DomExpr as D;
+    use Step::{Aff, Dom};
+    match expr {
+        D::Intersect(a, b) | D::Union(a, b) | D::Subtract(a, b) => {
+            work.extend([Dom(b, depth), Dom(a, depth)]);
+        }
+        D::Sublattice { dom, .. } | D::Translate { dom, .. } => work.push(Dom(dom, depth)),
+        D::Image { aff, dom } | D::Preimage { aff, dom } => {
+            work.extend([Dom(dom, depth), Aff(aff, depth)]);
+        }
+        D::Fiber { aff, .. } => work.push(Aff(aff, depth)),
+        _ => {}
+    }
 }
 
 // Each completed expression leaves exactly one value on its corresponding stack.
 #[derive(Default)]
 struct Operands {
     domains: Vec<(LatticeId, Dom)>,
-    morphisms: Vec<Morphism>,
+    morphisms: Vec<Rc<CachedMorphism>>,
 }
 
 impl Operands {
@@ -426,8 +473,12 @@ impl Operands {
         self.domains.pop().expect("resolved domain operand")
     }
 
-    fn morphism(&mut self) -> Morphism {
+    fn entry(&mut self) -> Rc<CachedMorphism> {
         self.morphisms.pop().expect("resolved morphism operand")
+    }
+
+    fn morphism(&mut self) -> Morphism {
+        self.entry().morphism.clone()
     }
 
     fn endpoints(&mut self) -> (Dom, Dom) {

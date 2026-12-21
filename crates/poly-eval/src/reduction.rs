@@ -258,6 +258,7 @@ impl Evaluator<'_> {
             LatticeCoord { var: n, axis } if n == var => {
                 (QPolynomial::var_on_domain(space, SetDim::Set, *axis), false)
             }
+            LatticeCoord { var: n, axis } => constant(super::lattice_coord(env, n, *axis)?),
             Unary(UnaryOp::NormSq, e) if matches!(&e.kind, Var(n) | IndexToVecR(n) if n == var) => {
                 // Lattice coordinates k have squared length k^T (B^T G B) k.
                 let gram = dom.lattice().gram()?;
@@ -411,10 +412,8 @@ impl Evaluator<'_> {
             } => {
                 let ty = ty.clone().or_else(|| self.expr_ty(value, env)).map(Rc::new);
                 let mut inner = env.clone();
-                inner.insert(
-                    name.clone(),
-                    Binding::Value(Rc::new(Value::Tuple(vec![])), ty),
-                );
+                let placeholder = Rc::new(Value::Tuple(vec![]));
+                inner.insert(name.clone(), Binding::Value(placeholder, ty));
                 self.expr_ty(body, &inner)?
             }
             Tuple(items) => Ty::Tuple(
@@ -719,7 +718,7 @@ fn facet_expr(facet: &NncPoly, space: SpaceId) -> EvalResult<PolyExpr> {
         .unwrap_or(PolyExpr::Empty(space)))
 }
 
-fn zero_ty(ty: &Ty) -> EvalResult<Value> {
+pub(super) fn zero_ty(ty: &Ty) -> EvalResult<Value> {
     match ty {
         Ty::VecR { space, dim } => Ok(Value::VecR {
             space: *space,
@@ -742,7 +741,7 @@ fn binding_ty(binding: &Binding) -> Option<Ty> {
     })
 }
 
-fn value_ty(v: &Value) -> Option<Ty> {
+pub(super) fn value_ty(v: &Value) -> Option<Ty> {
     Some(match v {
         Value::Int(_) => Ty::Int,
         Value::Float(_) => Ty::Float,
