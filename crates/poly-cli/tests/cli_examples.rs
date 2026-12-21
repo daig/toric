@@ -1011,3 +1011,90 @@ test "phase3 views fibers and adjoints" {
         String::from_utf8_lossy(&bin_out.stdout)
     );
 }
+
+#[test]
+fn phase4_custom_layouts_and_schedules_cli_and_build() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("morphisms_p4.poly");
+    let source = r#"
+dom RawGrid[N: Int | N >= 3] = [0..N]^2 @ Z^2;
+dom Interior[N: Int | N >= 3] = [1..N]^2 @ Z^2;
+dom Boundary[N: Int | N >= 3] = RawGrid[N] \ Interior[N];
+dom WaveSpace[N: Int | N >= 3] = [0..=2 * N - 2, 0..N] @ Z^2;
+
+aff swizzle[N: Int | N >= 3]: RawGrid[N] -> RawGrid[N] = [r, c] -> [c, N - 1 - r];
+aff wave2d[N: Int | N >= 3]: RawGrid[N] -> WaveSpace[N] = [i, j] -> [i + j, i];
+
+#[layout(custom(swizzle[N]))]
+dom SwizzledGrid[N: Int | N >= 3] = [0..N]^2 @ Z^2;
+
+dom Grid8 = [0..8, 0..8] @ Z^2;
+dom Tiled4x4 = [0..2, 0..2, 0..4, 0..4] @ Z^4;
+aff cute_tile4: Grid8 -> Tiled4x4 = [i, j] -> [i / 4, j / 4, i % 4, (j + i) % 4];
+
+#[explain]
+fn cute_wavefront[N: Int | N >= 3]() -> Int {
+    #[schedule(wave2d[N])]
+    rec untiled: SwizzledGrid[N] => Int = match [i, j] in SwizzledGrid[N] {
+        | Boundary[N] => 1,
+        | Interior[N] => untiled[i - 1, j] + untiled[i, j - 1],
+    };
+
+    #[schedule(wave2d[N])]
+    #[tile(2, 2)]
+    rec tiled: SwizzledGrid[N] => Int = match [i, j] in SwizzledGrid[N] {
+        | Boundary[N] => 1,
+        | Interior[N] => tiled[i - 1, j] + tiled[i, j - 1],
+    };
+
+    let block = #[layout(custom(cute_tile4))] for [i, j] in Grid8 => 10 * i + j;
+    untiled[N - 1, N - 1] + tiled[N - 1, N - 1] + block[7, 7] - 77
+}
+
+test "phase4 custom layouts and wavefront schedules" {
+    assert_eq!(cute_wavefront[5](), 140);
+}
+"#;
+    fs::write(&file, source).unwrap();
+    success(cli("fmt", &file, &[]));
+    success(cli("fmt", &file, &["--check"]));
+
+    let inspect_out = success(cli("inspect", &file, &[]));
+    assert!(
+        inspect_out.contains("default_layout: custom(swizzle[N])")
+            && inspect_out.contains("layout_morphism: swizzle[N]")
+            && inspect_out.contains("layout_morphism: cute_tile4")
+            && inspect_out.contains("coincident: [false, true], permutable: true")
+            && inspect_out
+                .contains("tile_coincident: [false, false], point_coincident: [false, true]")
+            && inspect_out.contains("schedule_hint: schedule(wave2d[N]), tile(2, 2)"),
+        "{inspect_out}"
+    );
+
+    let test_out = success(cli("test", &file, &[]));
+    assert!(test_out.contains("PASS"), "{test_out}");
+
+    let rs_path = scratch.0.join("morphisms_p4.rs");
+    let bin_path = scratch.0.join("morphisms_p4_bin");
+    success(cli(
+        "build",
+        &file,
+        &["--tests", "-o", rs_path.to_str().unwrap()],
+    ));
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    success(
+        Command::new(compiler)
+            .args(["--edition", "2024", "--test", "-O", "-D", "warnings"])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .unwrap(),
+    );
+    let bin_out = Command::new(&bin_path).output().unwrap();
+    assert!(
+        bin_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bin_out.stdout)
+    );
+}
