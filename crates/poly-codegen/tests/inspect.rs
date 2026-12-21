@@ -1,0 +1,196 @@
+use isl::Context;
+use poly_codegen::{IntegerExpr as I, Predicate as P, inspect_program, inspect_targets};
+use poly_ir::{ExplainTarget, Program};
+use poly_typeck::{CheckedProgram, TypeckOptions, check_program};
+
+fn checked(ctx: &Context, source: &str) -> (Program, CheckedProgram) {
+    let p = poly_syntax::parse_program(source).unwrap();
+    let checked = check_program(ctx, &p, TypeckOptions::default()).unwrap();
+    (p, checked)
+}
+fn inspect(source: &str) -> String {
+    let ctx = Context::new();
+    let (p, c) = checked(&ctx, source);
+    inspect_program(&ctx, &p, &c, None, TypeckOptions::default()).unwrap()
+}
+#[test]
+fn triangle() {
+    let out = inspect(
+        "
+    poly P = { [x,y]: R^2 | x >= 0 and y >= 0 and 2*x + 2*y <= 1 };
+    dom Tri[t: Int | t >= 1] = (t * P) @ Z^2;",
+    );
+    assert_eq!(out.matches("when ").count(), 2);
+    assert!(out.contains("t % 2 == 0 => (8 + 6*t + t^2) / 8"));
+    assert!(out.contains("t % 2 == 1 => (3 + 4*t + t^2) / 8"));
+    assert!(out.contains("vertices: 3, facets: 3"));
+}
+#[test]
+fn moments() {
+    let ctx = Context::new();
+    let (p, c) = checked(
+        &ctx,
+        "
+    dom Line[N: Int] = { [i]: R^1 | 0 <= i < N } @ Z^1;
+    fn moment[N: Int | N >= 1]() -> Int { closed_sum [i] in Line[N] => i*i }
+    poly BaseTri = { [x,y]: R^2 | x >= 0 and y >= 0 and x + y <= 1 };
+    dom SimpGrid[t: Int | t >= 1] = (t * BaseTri) @ Z^2;
+    fn total[t: Int | t >= 1]() -> Int { closed_sum [x,y] in SimpGrid[t] => x+y }",
+    );
+    let out = inspect_program(&ctx, &p, &c, None, TypeckOptions::default()).unwrap();
+    assert!(out.contains("(N - 3*N^2 + 2*N^3) / 6"));
+    assert!(out.contains("(2*t + 3*t^2 + t^3) / 3"));
+    for n in 1_i64..=6 {
+        assert_eq!(
+            (n - 3 * n.pow(2) + 2 * n.pow(3)) / 6,
+            (0..n).map(|i| i * i).sum::<i64>()
+        );
+        assert_eq!(
+            (2 * n + 3 * n.pow(2) + n.pow(3)) / 3,
+            (0..=n).map(|i| i * (i + 1)).sum::<i64>()
+        );
+        for (name, value) in [
+            ("moment", (0..n).map(|i| i * i).sum()),
+            ("total", (0..=n).map(|i| i * (i + 1)).sum()),
+        ] {
+            assert_eq!(
+                poly_eval::eval_function(&ctx, &p, name, &[n], &[]).unwrap(),
+                poly_eval::Value::Int(value)
+            );
+        }
+    }
+}
+#[test]
+fn layouts() {
+    let out = inspect(
+        "
+    dom LowerTri[N: Int] = { [i,j]: R^2 | 0 <= j <= i < N } @ Z^2;
+    fn packed[N: Int | N >= 1]() -> #[layout(packed)] LowerTri[N] => Int {
+        #[layout(packed)] for [i,j] in LowerTri[N] => i+j
+    }
+    lattice BCC = Lattice::bcc_3d();
+    dom Cube[N: Int] = { [x,y,z]: R^3 | 0 <= x < N and 0 <= y < N and 0 <= z < N } @ BCC;
+    fn cube[N: Int | N >= 1]() -> Cube[N] => Int { for n in Cube[N] => 1 }",
+    );
+    assert!(out.contains("PackedEhrhart, 1 buffer") && out.contains("100% dense"));
+    assert!(
+        out.lines()
+            .any(|l| l.contains("index(i, j)") && l.contains("i^2") && l.contains('j'))
+    );
+    assert!(out.contains("CosetSplit, 2 buffers"));
+}
+#[test]
+fn schedules_and_transforms() {
+    let ctx = Context::new();
+    let (p, c) = checked(
+        &ctx,
+        r"
+    dom Grid[N: Int] = { [i,j]: R^2 | 0 <= i < N and 0 <= j < N } @ Z^2;
+    dom Interior[N: Int] = { [i,j]: R^2 | 1 <= i < N and 1 <= j < N } @ Z^2;
+    dom Boundary[N: Int] = Grid[N] \ Interior[N];
+    fn wavefront[N: Int | N >= 3]() -> Grid[N] => f64 {
+        #[tile(4,4)] rec dp: Grid[N] => f64 = match [i,j] in Grid[N] {
+        | Boundary[N] => 1.0,
+        | Interior[N] => dp[i-1,j] + dp[i,j-1],
+        };
+        dp
+    }
+    fn skip[N: Int | N >= 1]() -> Int { closed_sum n in Grid[N] => 1 }
+    fn transform[N: Int | N >= 1](xi: R^2) -> Complex {
+        closed_sum n in Grid[N] => exp(2.0 * pi * i * dot(n, xi))
+    }
+    poly P = { [x,y]: R^2 | x >= 0 and y >= 0 and x+y <= 1 };
+    fn kernel(xi: R^2) -> Complex { fourier(P)(xi) }",
+    );
+    let options = TypeckOptions::default();
+    let targets = ["kernel", "wavefront", "transform"].map(|n| ExplainTarget::Func(n.into()));
+    let out = inspect_targets(&ctx, &p, &c, &targets, options).unwrap();
+    assert!(
+        out.starts_with("fn kernel")
+            && out.contains("fourier kernel")
+            && out.contains("base_volume: 0.5")
+    );
+    assert!(out.contains("schedule:") && out.contains("tile(4, 4)"));
+    assert!(out.contains("oscillatory Brion") && out.contains("cones:"));
+    assert!(!out.contains("fn skip") && !out.contains("dom Grid"));
+    assert_eq!(
+        inspect_program(&ctx, &p, &c, Some("missing"), options)
+            .unwrap_err()
+            .to_string(),
+        "unknown item `missing`"
+    );
+}
+#[test]
+fn math() {
+    let names = ["t".into()];
+    let t = I::Parameter(0);
+    let e = I::Add(vec![
+        I::Pow(Box::new(t.clone()), 2),
+        I::Mul(vec![I::Constant(-3), t.clone()]),
+        I::Constant(2),
+    ]);
+    assert_eq!(e.display_math(&names, &[]), "t^2 - 3*t + 2");
+    assert_eq!(
+        P::Nonnegative(I::Add(vec![I::Constant(-2), t])).display_math(&names, &[]),
+        "t >= 2"
+    );
+}
+
+#[test]
+fn declarations_and_filters() {
+    let ctx = Context::new();
+    let (p, c) = checked(
+        &ctx,
+        "
+        space Hex = Space<2>::with_gram([[1,1/2],[1/2,1]]);
+        lattice L = Lattice::from_cols([[3,0],[0,3]]);
+        coset C = Z^2 / L;
+        poly Segment = { [x,y]: R^2 | 0 <= x <= 2 and y == 0 };
+    ",
+    );
+    let options = TypeckOptions::default();
+    let out = inspect_program(&ctx, &p, &c, None, options).unwrap();
+    assert!(out.contains("metric: [[1, 1/2], [1/2, 1]]"));
+    assert!(out.contains("det: 9 (9)") && out.contains("dual basis columns: [[1/3, 0], [0, 1/3]]"));
+    assert!(out.contains("HNF diagonal: [3, 3]") && out.contains("… +1 more"));
+    assert!(out.contains("hausdorff_vol: 2"));
+    assert!(!out.contains("space R^2"));
+    let explicit = inspect_program(&ctx, &p, &c, Some("R^2"), options).unwrap();
+    assert_eq!(explicit, "space R^2\n  dim: 2\n  metric: Euclidean\n");
+}
+
+#[test]
+fn scoped_parameter_and_runtime_coefficient() {
+    let out = inspect(
+        "
+        dom Line[N: Int] = { [i]: R^1 | 0 <= i < N } @ Z^1;
+        fn weighted(x: Int, a: Int) -> Int {
+            let #[param] n = x;
+            if n >= 2 { closed_sum [i] in Line[n] => a * i } else { 0 }
+        }",
+    );
+    assert!(out.contains("when n >= 2") && out.contains("*a"), "{out}");
+}
+
+#[test]
+fn math_precedence() {
+    let coords = ["i".into()];
+    let i = I::Coordinate(0);
+    let next = I::Add(vec![i.clone(), I::Constant(1)]);
+    let product = I::Mul(vec![i.clone(), next.clone()]);
+    assert_eq!(product.display_math(&[], &coords), "i*(i + 1)");
+    let floor = I::FloorDiv(Box::new(next), 2);
+    assert_eq!(floor.display_math(&[], &coords), "floor((i + 1) / 2)");
+    let even = P::EqualZero(I::Add(vec![
+        i.clone(),
+        I::Mul(vec![I::Constant(-2), I::FloorDiv(Box::new(i.clone()), 2)]),
+    ]));
+    let guard = P::And(vec![
+        P::Or(vec![even, P::EqualZero(I::Parameter(1))]),
+        P::Nonnegative(i),
+    ]);
+    assert_eq!(
+        guard.display_math(&[], &coords),
+        "(i % 2 == 0 or p1 == 0) and i >= 0"
+    );
+}

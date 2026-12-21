@@ -1,0 +1,671 @@
+//! Human-readable geometry and checked computation plans.
+use crate::{CodegenError, CodegenResult, layout, math};
+use poly_geom::{CosetGroup, DiscreteBrion, Dom, RatMat, RatVec, ehrhart_card};
+use poly_ir::{
+    DomExpr, ExplainTarget as Target, Expr, ExprKind, LayoutHint, ParamConstraint, ParamDecl,
+    Program, ScheduleHint,
+};
+use poly_typeck::{
+    AnalyticKind, CheckedProgram, TypeckOptions, build_param_context, resolve_dom_expr,
+    resolve_poly_expr,
+};
+use std::{collections::HashMap, fmt::Write};
+
+/// Inspect user declarations, optionally selecting a name across all namespaces.
+pub fn inspect_program(
+    ctx: &isl::Context,
+    program: &Program,
+    checked: &CheckedProgram,
+    item_filter: Option<&str>,
+    options: TypeckOptions,
+) -> CodegenResult<String> {
+    ctx.with_max_operations(options.max_operations, |ctx| {
+        let mut targets = Vec::new();
+        macro_rules! collect {
+            ($field:ident, $variant:ident, $id:ident $(, $prefix:literal)*) => {
+                for (i, d) in program.$field.iter().enumerate() {
+                    let synthetic = false $(|| d.name.starts_with($prefix))*;
+                    if item_filter.map_or(!synthetic, |name| name == d.name) {
+                        targets.push(Target::$variant(poly_ir::$id(i)));
+                    }
+                }
+            }
+        }
+        collect!(spaces, Space, SpaceId, "R^", "__space_");
+        collect!(lattices, Lattice, LatticeId, "Z^", "__lattice_");
+        collect!(cosets, Coset, CosetId, "__coset_");
+        collect!(polys, Poly, PolyId, "__facet_");
+        collect!(doms, Dom, DomId);
+        for f in &program.functions {
+            if item_filter.is_none_or(|n| n == f.name) {
+                targets.push(Target::Func(f.name.clone()));
+            }
+        }
+        if let Some(name) = item_filter
+            && targets.is_empty()
+        {
+            return Err(unknown(name));
+        }
+        report(ctx, program, checked, &targets)
+    })
+}
+
+/// Inspect explicit explain targets in source order.
+pub fn inspect_targets(
+    ctx: &isl::Context,
+    program: &Program,
+    checked: &CheckedProgram,
+    targets: &[Target],
+    options: TypeckOptions,
+) -> CodegenResult<String> {
+    ctx.with_max_operations(options.max_operations, |ctx| {
+        report(ctx, program, checked, targets)
+    })
+}
+fn unknown(name: &str) -> CodegenError {
+    CodegenError::Unsupported(format!("unknown item `{name}`"))
+}
+fn report(
+    ctx: &isl::Context,
+    p: &Program,
+    checked: &CheckedProgram,
+    targets: &[Target],
+) -> CodegenResult<String> {
+    let functions = function_reports(ctx, p, checked, targets)?;
+    let mut out = String::new();
+    for t in targets {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        macro_rules! def {
+            ($field:ident,$id:expr) => {
+                p.$field
+                    .get($id.0)
+                    .ok_or_else(|| unknown(&format!("{t:?}")))?
+            };
+        }
+        match t {
+            Target::Space(id) => {
+                let d = def!(spaces, id);
+                let metric = if d.space.is_euclidean() {
+                    "Euclidean".into()
+                } else {
+                    matrix(&d.space.gram().transpose())
+                };
+                writeln!(
+                    out,
+                    "space {}\n  dim: {}\n  metric: {metric}",
+                    d.name,
+                    d.space.dim()
+                )
+                .unwrap();
+            }
+            Target::Lattice(id) => {
+                let d = def!(lattices, id);
+                let l = &d.lattice;
+                let det = l.coord_det()?;
+                writeln!(out, "lattice {} (in {})", d.name, p.format_space(d.space)).unwrap();
+                writeln!(out, "  basis columns: {}", matrix(l.basis())).unwrap();
+                writeln!(out, "  det: {det} ({})", det.to_f64()).unwrap();
+                writeln!(out, "  dual basis columns: {}", matrix(l.dual()?.basis())).unwrap();
+                if !l.space().is_euclidean() {
+                    writeln!(
+                        out,
+                        "  metric determinant: sqrt({}) ({})",
+                        l.det_squared()?,
+                        l.det_f64()?
+                    )
+                    .unwrap();
+                }
+            }
+            Target::Coset(id) => coset(&mut out, p, def!(cosets, id))?,
+            Target::Poly(id) => poly(&mut out, ctx, p, def!(polys, id))?,
+            Target::Dom(id) => {
+                let d = def!(doms, id);
+                writeln!(
+                    out,
+                    "dom {}{} (on {})",
+                    d.name,
+                    params(p, &d.params, &d.param_constraints),
+                    p.format_lattice(d.lattice)
+                )
+                .unwrap();
+                let scope = Scope::new(ctx, &d.params, &d.param_constraints)?;
+                let dom = scope.resolve(ctx, p, &d.expr)?;
+                let bounded = dom.is_bounded()?;
+                writeln!(out, "  bounded: {bounded}").unwrap();
+                if bounded {
+                    pieces(&mut out, "  card", &ehrhart_card(&dom)?, &scope.names)?;
+                }
+            }
+            Target::Func(n) => out.push_str(functions.get(n.as_str()).ok_or_else(|| unknown(n))?),
+        }
+    }
+    Ok(out)
+}
+fn join(xs: impl Iterator<Item = String>) -> String {
+    xs.collect::<Vec<_>>().join(", ")
+}
+fn vector(v: &RatVec) -> String {
+    format!("[{}]", join(v.as_slice().iter().map(ToString::to_string)))
+}
+fn matrix(m: &RatMat) -> String {
+    format!("[{}]", join((0..m.cols()).map(|i| vector(&m.col(i)))))
+}
+fn params(p: &Program, ps: &[ParamDecl], cs: &[ParamConstraint]) -> String {
+    if ps.is_empty() {
+        return String::new();
+    }
+    let mut s = join(ps.iter().map(|x| x.name.clone()));
+    if !cs.is_empty() {
+        s.push_str(" | ");
+        s.push_str(&join(cs.iter().map(|c| p.format_param_constraint(c))));
+    }
+    format!("[{s}]")
+}
+fn coset(out: &mut String, p: &Program, d: &poly_ir::CosetDef) -> CodegenResult<()> {
+    let g = CosetGroup::new(
+        p.lattice(d.superlattice).lattice.clone(),
+        p.lattice(d.sublattice).lattice.clone(),
+    )?;
+    writeln!(
+        out,
+        "coset {} = {} / {}\n  order: {}\n  HNF diagonal: {:?}",
+        d.name,
+        p.format_lattice(d.superlattice),
+        p.format_lattice(d.sublattice),
+        g.order(),
+        g.radices()?
+    )
+    .unwrap();
+    let mut reps = Vec::new();
+    for i in 0..g.len_usize().unwrap_or(8).min(8) {
+        let k = RatVec::from_ints(&g.coords_of_rank(i)?);
+        reps.push(vector(&g.superlattice().to_ambient_coords(&k)?));
+    }
+    if g.len_usize().is_none_or(|n| n > 8) {
+        reps.push(format!("… +{} more", g.order() - 8));
+    }
+    writeln!(out, "  canonical representatives: [{}]", reps.join(", ")).unwrap();
+    Ok(())
+}
+fn poly(
+    out: &mut String,
+    ctx: &isl::Context,
+    p: &Program,
+    d: &poly_ir::PolyDef,
+) -> CodegenResult<()> {
+    writeln!(
+        out,
+        "poly {}{} (in {})",
+        d.name,
+        params(p, &d.params, &d.param_constraints),
+        p.format_space(d.space)
+    )
+    .unwrap();
+    if !d.params.is_empty() {
+        writeln!(out, "  parametric template: {}", p.format_poly(&d.expr)).unwrap();
+        return Ok(());
+    }
+    let nnc = resolve_poly_expr(ctx, p, &d.expr, &[], &build_param_context(ctx, &[], &[])?)?;
+    let k = nnc.intrinsic_dim()?;
+    let bounded = nnc.is_bounded()?;
+    writeln!(out, "  intrinsic dim: {k}\n  bounded: {bounded}").unwrap();
+    if bounded {
+        writeln!(out, "  vol: {}", nnc.volume_squared()?.to_f64().sqrt()).unwrap();
+        if usize::try_from(k).is_ok_and(|n| n < nnc.dim()) {
+            writeln!(out, "  hausdorff_vol: {}", nnc.hausdorff_volume()?).unwrap();
+        }
+        if nnc.dim() <= 6 {
+            let (vertices, facets) = face_counts(&nnc, k)?;
+            writeln!(out, "  vertices: {vertices}, facets: {facets}").unwrap();
+        }
+    }
+    Ok(())
+}
+fn pieces(
+    out: &mut String,
+    label: &str,
+    q: &isl::PwQPolynomial,
+    names: &[String],
+) -> CodegenResult<()> {
+    let rows = math::qpolynomial_pieces_math(q, names, &[])?;
+    match rows.as_slice() {
+        [] => writeln!(out, "{label}: 0").unwrap(),
+        [(None, v)] => writeln!(out, "{label}: {v}").unwrap(),
+        _ => {
+            writeln!(out, "{label}:").unwrap();
+            let indent = label.len() - label.trim_start().len() + 2;
+            for (guard, v) in rows {
+                writeln!(
+                    out,
+                    "{:indent$}when {} => {v}",
+                    "",
+                    guard.as_deref().unwrap_or("true")
+                )
+                .unwrap();
+            }
+        }
+    }
+    Ok(())
+}
+struct Scope {
+    names: Vec<String>,
+    context: isl::Set,
+}
+impl Scope {
+    fn new(ctx: &isl::Context, ps: &[ParamDecl], cs: &[ParamConstraint]) -> CodegenResult<Self> {
+        let names = ps.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let context = build_param_context(ctx, &names, cs)?;
+        Ok(Self { names, context })
+    }
+    fn resolve(&self, ctx: &isl::Context, p: &Program, d: &DomExpr) -> CodegenResult<Dom> {
+        Ok(resolve_dom_expr(ctx, p, d, &self.names, &self.context)?)
+    }
+}
+
+// Analyses are global to the elaborated program. A missing scope consumes
+// analysis slots without resolving geometry for an unselected function.
+struct Walker<'a> {
+    ctx: &'a isl::Context,
+    checked: &'a CheckedProgram,
+    out: String,
+    fourier: usize,
+    analytic: usize,
+    rec: usize,
+}
+fn missing() -> CodegenError {
+    CodegenError::Internal("checked analyses do not match elaborated program".into())
+}
+impl Walker<'_> {
+    fn walk(&mut self, e: &Expr, s: Option<&Scope>) -> CodegenResult<()> {
+        use ExprKind as E;
+        match &e.kind {
+            E::LetParam { name, value, body } => {
+                self.walk(value, s)?;
+                if let Some(s) = s {
+                    let mut names = s.names.clone();
+                    names.push(name.clone());
+                    let context = poly_typeck::extend_param_context(&s.context, name)?;
+                    self.walk(body, Some(&Scope { names, context }))?;
+                } else {
+                    self.walk(body, None)?;
+                }
+            }
+            E::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                self.walk(cond, s)?;
+                if let Some(s) = s {
+                    let (yes, no) =
+                        poly_typeck::refine_param_condition(self.ctx, &s.names, &s.context, cond)?;
+                    self.walk(
+                        then_br,
+                        Some(&Scope {
+                            names: s.names.clone(),
+                            context: yes,
+                        }),
+                    )?;
+                    self.walk(
+                        else_br,
+                        Some(&Scope {
+                            names: s.names.clone(),
+                            context: no,
+                        }),
+                    )?;
+                } else {
+                    self.walk(then_br, None)?;
+                    self.walk(else_br, None)?;
+                }
+            }
+            E::TableFor {
+                dom, layout, body, ..
+            } => {
+                self.table(s, dom, layout)?;
+                self.walk(body, s)?;
+            }
+            E::TableMatch {
+                dom, layout, arms, ..
+            } => {
+                self.table(s, dom, layout)?;
+                for (_, arm) in arms {
+                    self.walk(arm, s)?;
+                }
+            }
+            E::RecTable {
+                dom,
+                layout,
+                arms,
+                name,
+                schedule_hint,
+                ..
+            } => {
+                self.table(s, dom, layout)?;
+                for (_, arm) in arms {
+                    self.walk(arm, s)?;
+                }
+                if s.is_some() {
+                    self.schedule(name, schedule_hint.as_ref())?;
+                }
+                self.rec += 1;
+            }
+            E::ClosedSum { dom, .. } => self.closed(s, dom)?,
+            E::FourierEval { arg, inverse, poly }
+            | E::HausdorffFourierEval { arg, inverse, poly } => {
+                self.walk(arg, s)?;
+                if s.is_some() {
+                    let k = self
+                        .checked
+                        .compiled_fourier
+                        .get(self.fourier)
+                        .ok_or_else(missing)?;
+                    let hausdorff = matches!(e.kind, E::HausdorffFourierEval { .. });
+                    let poly = self.checked.elaborated.format_poly(poly);
+                    writeln!(
+                        self.out,
+                        "  - fourier kernel (inverse: {inverse}, hausdorff: {hausdorff})"
+                    )
+                    .unwrap();
+                    writeln!(self.out, "    poly: {poly}").unwrap();
+                    writeln!(self.out, "    simplices: {}", k.simplices().len()).unwrap();
+                    writeln!(self.out, "    base_volume: {}", k.volume()).unwrap();
+                }
+                self.fourier += 1;
+            }
+            _ => self.children(e, s)?,
+        }
+        Ok(())
+    }
+    fn children(&mut self, e: &Expr, s: Option<&Scope>) -> CodegenResult<()> {
+        use ExprKind as E;
+        match &e.kind {
+            E::VecLit { elements: xs, .. } | E::Tuple(xs) | E::Call { args: xs, .. } => {
+                for x in xs {
+                    self.walk(x, s)?;
+                }
+            }
+            E::Binary(_, a, b)
+            | E::Let {
+                value: a, body: b, ..
+            }
+            | E::CosetCharacter {
+                primal: a, dual: b, ..
+            }
+            | E::CosetIndex { table: a, index: b }
+            | E::BandlimitedEval { field: a, point: b }
+            | E::BandlimitedScale {
+                scalar: a,
+                field: b,
+            }
+            | E::BandlimitedAdd { lhs: a, rhs: b, .. }
+            | E::BandlimitedInner { lhs: a, rhs: b }
+            | E::BandlimitedMulResample { lhs: a, rhs: b, .. } => {
+                self.walk(a, s)?;
+                self.walk(b, s)?;
+            }
+            E::Unary(_, a)
+            | E::TupleField(a, _)
+            | E::CosetToVecR(a)
+            | E::Index { table: a, .. }
+            | E::CosetFor { body: a, .. }
+            | E::CosetRuntimeSum { body: a, .. }
+            | E::Sum { body: a, .. }
+            | E::BandlimitedSamples(a)
+            | E::BandlimitedMake { samples: a, .. }
+            | E::BandlimitedResample { field: a, .. }
+            | E::BandlimitedModulate { field: a, .. } => self.walk(a, s)?,
+            _ => (),
+        }
+        Ok(())
+    }
+    fn schedule(&mut self, name: &str, hint: Option<&ScheduleHint>) -> CodegenResult<()> {
+        let (expected, schedule) = self
+            .checked
+            .rec_schedules
+            .get(self.rec)
+            .ok_or_else(missing)?;
+        if expected != name {
+            return Err(missing());
+        }
+        writeln!(
+            self.out,
+            "  - recurrence {name}\n    schedule: {}",
+            schedule.map()?.to_str()?
+        )
+        .unwrap();
+        if let Some(h) = hint {
+            let text = match h {
+                ScheduleHint::Tile(sizes) => {
+                    format!("tile({})", join(sizes.iter().map(ToString::to_string)))
+                }
+                ScheduleHint::Affine(m) => format!("affine({})", matrix(&m.transpose())),
+            };
+            writeln!(self.out, "    schedule_hint: {text}").unwrap();
+        }
+        Ok(())
+    }
+    fn table(&mut self, s: Option<&Scope>, expr: &DomExpr, hint: &LayoutHint) -> CodegenResult<()> {
+        let Some(s) = s else { return Ok(()) };
+        let p = &self.checked.elaborated;
+        let dom = s.resolve(self.ctx, p, expr)?;
+        let sub = if let LayoutHint::Coset { sublattice } = hint {
+            Some(&p.lattice(*sublattice).lattice)
+        } else {
+            None
+        };
+        let storage = layout::plan_layout_with_sublattice(&dom, hint, sub)?;
+        let n = storage.num_buffers();
+        let suffix = if n == 1 { "" } else { "s" };
+        let out = &mut self.out;
+        writeln!(
+            out,
+            "  - table {}: {:?}, {n} buffer{suffix}",
+            p.format_dom(expr),
+            storage.strategy
+        )
+        .unwrap();
+        let card = ehrhart_card(&dom)?;
+        pieces(out, "    card", &card, &s.names)?;
+        let count = math::integer_polynomial(&card, s.names.len(), 0, None)?;
+        let alloc = crate::IntegerExpr::Add(
+            storage
+                .buffers
+                .iter()
+                .map(|(size, _)| size.clone())
+                .collect(),
+        )
+        .simplify();
+        if count == alloc || storage.strategy == layout::LayoutStrategy::PackedEhrhart {
+            writeln!(out, "    density: 100% dense").unwrap();
+        } else if s.names.is_empty()
+            && let size = storage.alloc_size(&[])?
+            && size > 0
+        {
+            let percent = 100.0 * count.evaluate(&[], &[])? as f64 / size as f64;
+            writeln!(out, "    density: {percent:.2}% dense").unwrap();
+        } else {
+            writeln!(out, "    density: card / total allocation").unwrap();
+        }
+        let coords = if dom.dim() <= 3
+            && !s
+                .names
+                .iter()
+                .any(|x| matches!(x.as_str(), "i" | "j" | "k"))
+        {
+            ["i", "j", "k"][..dom.dim()]
+                .iter()
+                .map(|x| (*x).into())
+                .collect()
+        } else {
+            layout::fresh_names("k", dom.dim(), &s.names)
+        };
+        if storage.split.is_some() {
+            writeln!(out, "    indices use sublattice coordinates").unwrap();
+        }
+        for (b, (size, index)) in storage.buffers.into_iter().enumerate() {
+            writeln!(
+                out,
+                "    buffer {b} alloc: {}\n      index({}): {}",
+                size.simplify().display_math(&s.names, &[]),
+                coords.join(", "),
+                index.simplify().display_math(&s.names, &coords)
+            )
+            .unwrap();
+        }
+        Ok(())
+    }
+    fn closed(&mut self, s: Option<&Scope>, expr: &DomExpr) -> CodegenResult<()> {
+        let info = self
+            .checked
+            .closed_sums
+            .get(self.analytic)
+            .ok_or_else(missing)?;
+        self.analytic += 1;
+        let p = &self.checked.elaborated;
+        if s.is_some() {
+            writeln!(self.out, "  - closed_sum {}", p.format_dom(expr)).unwrap();
+        }
+        match &info.kind {
+            AnalyticKind::Polynomial(weight) => {
+                let Some(s) = s else { return Ok(()) };
+                let dom = s.resolve(self.ctx, p, expr)?;
+                let mut names = s.names.clone();
+                let mut display = names.clone();
+                for (runtime, formal) in &info.scalar_parameters {
+                    names.push(formal.clone());
+                    display.push(runtime.clone());
+                }
+                writeln!(self.out, "    mode: polynomial").unwrap();
+                let mut sums = Vec::new();
+                for (set, q) in weight.pieces() {
+                    let symbolic =
+                        Dom::from_lattice_coords(dom.lattice().clone(), names.clone(), set)?;
+                    sums.push(DiscreteBrion::compile(&symbolic)?.polynomial_sum(&q)?);
+                }
+                if sums.is_empty() {
+                    writeln!(self.out, "    sum: 0").unwrap();
+                }
+                for (i, sum) in sums.iter().enumerate() {
+                    pieces(
+                        &mut self.out,
+                        if i == 0 { "    sum" } else { "    plus" },
+                        sum,
+                        &display,
+                    )?;
+                }
+            }
+            AnalyticKind::Oscillatory(plan) => {
+                if let Some(s) = s {
+                    let dom = s.resolve(self.ctx, p, expr)?;
+                    let brion = DiscreteBrion::compile(&dom)?;
+                    let cones: usize = brion.chambers().iter().map(|c| c.cones.len()).sum();
+                    let degree = plan
+                        .terms
+                        .iter()
+                        .map(|t| t.powers.iter().sum::<usize>())
+                        .max()
+                        .unwrap_or(0);
+                    writeln!(self.out, "    mode: oscillatory Brion").unwrap();
+                    writeln!(self.out, "    terms: {}", plan.terms.len()).unwrap();
+                    writeln!(self.out, "    max_degree: {degree}").unwrap();
+                    writeln!(self.out, "    hoisted_invariants: {}", plan.hoisted.len()).unwrap();
+                    writeln!(self.out, "    chambers: {}", brion.chambers().len()).unwrap();
+                    writeln!(self.out, "    cones: {cones}").unwrap();
+                }
+                for (_, value, _) in &plan.hoisted {
+                    self.walk(value, s)?;
+                }
+                for term in &plan.terms {
+                    self.walk(&term.coeff, s)?;
+                    if let Some(phase) = &term.phase {
+                        self.walk(phase, s)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn function_reports<'a>(
+    ctx: &isl::Context,
+    p: &Program,
+    checked: &'a CheckedProgram,
+    targets: &[Target],
+) -> CodegenResult<HashMap<&'a str, String>> {
+    let mut functions = HashMap::new();
+    if targets.iter().any(|t| matches!(t, Target::Func(_))) {
+        let mut walker = Walker {
+            ctx,
+            checked,
+            out: String::new(),
+            fourier: 0,
+            analytic: 0,
+            rec: 0,
+        };
+        for f in &checked.elaborated.functions {
+            let active = targets
+                .iter()
+                .any(|t| matches!(t, Target::Func(n) if *n == f.name));
+            let scope = if active {
+                let def = p.function(&f.name).ok_or_else(|| unknown(&f.name))?;
+                let args = join(
+                    def.args
+                        .iter()
+                        .map(|a| format!("{}: {}", a.name, p.format_ty(&a.ty))),
+                );
+                writeln!(
+                    walker.out,
+                    "fn {}{}({args}) -> {}",
+                    f.name,
+                    params(p, &def.params, &def.param_constraints),
+                    p.format_ty(&def.ret_ty)
+                )
+                .unwrap();
+                Some(Scope::new(ctx, &f.params, &f.param_constraints)?)
+            } else {
+                None
+            };
+            walker.walk(&f.body, scope.as_ref())?;
+            if active {
+                functions.insert(f.name.as_str(), std::mem::take(&mut walker.out));
+            }
+        }
+    }
+    Ok(functions)
+}
+
+fn face_counts(poly: &poly_geom::NncPoly, k: isize) -> CodegenResult<(usize, usize)> {
+    use poly_geom::Rat;
+    let mut points = std::collections::HashSet::new();
+    for basic in poly.closure_rational_set()?.basic_sets() {
+        basic.compute_vertices()?.foreach_vertex(|v| {
+            let expr = v.expr()?;
+            let point = (0..poly.dim())
+                .map(|i| {
+                    let a = expr.at(i);
+                    Rat::from_isl_val(&a.coefficients().unwrap().element(0)).unwrap()
+                        / Rat::from_isl_val(&a.denominator().unwrap()).unwrap()
+                })
+                .collect::<Vec<_>>();
+            points.insert(point);
+            Ok(())
+        })?;
+    }
+    let n = points.len();
+    if k < 1 {
+        return Ok((n, 0));
+    }
+    // oriented_facets rebuilds hulls from points. Clear denominators to
+    // avoid integer hull wrapping on fractional faces. Incidence is unchanged.
+    let (_, scale) = RatVec::new(points.into_iter().flatten().collect()).clear_denominators();
+    let factor = Rat::from_int(scale);
+    let facets = if factor.is_one() {
+        poly.oriented_facets()?
+    } else {
+        poly.scale(&factor)?.oriented_facets()?
+    };
+    Ok((n, facets.len()))
+}

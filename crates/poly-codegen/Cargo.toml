@@ -13,6 +13,7 @@ poly-ir = { workspace = true }
 poly-typeck = { workspace = true }
 
 [dev-dependencies]
+poly-syntax = { workspace = true }
 poly-eval = { workspace = true }
 proptest = { workspace = true }
 

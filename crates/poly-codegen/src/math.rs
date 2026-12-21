@@ -248,3 +248,60 @@ pub(crate) fn polynomial(
     out.push_str("{ 0.0f64 }");
     Ok(format!("({out})"))
 }
+
+pub(crate) fn qpolynomial_pieces_math(
+    poly: &PwQPolynomial,
+    param_names: &[String],
+    coord_names: &[String],
+) -> CodegenResult<Vec<(Option<String>, String)>> {
+    let (p, k) = (param_names.len(), coord_names.len());
+    let mut pieces = Vec::new();
+    for (set, q) in poly.pieces() {
+        let pred = predicate(&set, p, k)?.simplify();
+        let guard = (!matches!(&pred, P::And(xs) if xs.is_empty()) && !set.is_universe()?)
+            .then(|| pred.display_math(param_names, coord_names));
+        // A single floor can encode several residue classes in one isl
+        // piece. Expose small periods without expanding large quasi-polynomials.
+        if q.n_div() == 1
+            && let Some(div) = q
+                .terms()?
+                .find_map(|term| (term.exponent(LocalSpaceDim::Div, 0) > 0).then(|| term.div(0)))
+        {
+            let (num, d) = numerator(&div, p, k)?;
+            if (2..=8).contains(&d)
+                && let I::Parameter(i) = num.simplify()
+            {
+                let name = param_names
+                    .get(i)
+                    .ok_or_else(|| CodegenError::Internal("missing parameter".into()))?;
+                let modulo = div.scale_val(d as i64).mod_val(d as i64);
+                for r in 0..d as i64 {
+                    let residue =
+                        Set::from_basic_set(modulo.clone().add_constant(-r).zero_basic_set()?);
+                    if set.clone().intersect(residue.clone())?.is_empty()? {
+                        continue;
+                    }
+                    let reduced = q.clone().gist(residue)?;
+                    let parity = format!("{name} % {d} == {r}");
+                    let condition = match &guard {
+                        Some(g) if g.contains(" or ") => format!("({g}) and {parity}"),
+                        Some(g) => format!("{g} and {parity}"),
+                        None => parity,
+                    };
+                    pieces.push((
+                        Some(condition),
+                        integer_piece(&reduced, p, k)?.display_math(param_names, coord_names),
+                    ));
+                }
+                continue;
+            }
+        }
+        pieces.push((
+            guard,
+            integer_piece(&q, p, k)?
+                .simplify()
+                .display_math(param_names, coord_names),
+        ));
+    }
+    Ok(pieces)
+}

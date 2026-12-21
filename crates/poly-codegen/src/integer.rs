@@ -302,3 +302,181 @@ impl Predicate {
         }
     }
 }
+
+impl IntegerExpr {
+    /// Render symbolic math with caller-provided parameter and coordinate names.
+    pub fn display_math(&self, params: &[String], coords: &[String]) -> String {
+        use IntegerExpr::{
+            Add, Constant, Coordinate, ExactDiv, FloorDiv, Max, Mul, Parameter, Pow, Select, Sub,
+        };
+        let show = |e: &Self| e.display_math(params, coords);
+        match self {
+            Constant(n) => n.to_string(),
+            Parameter(i) => params.get(*i).cloned().unwrap_or_else(|| format!("p{i}")),
+            Coordinate(i) => coords.get(*i).cloned().unwrap_or_else(|| format!("k{i}")),
+            Pow(base, exp) => format!("{}^{exp}", base.display_math_atom(params, coords)),
+            Mul(items) => Self::display_product(items, params, coords),
+            Add(items) => {
+                let mut sum = String::new();
+                for item in items {
+                    let term = match item {
+                        Select(..) | Add(_) | Sub(..) => item.display_math_factor(params, coords),
+                        _ => show(item),
+                    };
+                    if sum.is_empty() {
+                        sum = term;
+                    } else if let Some(t) = term.strip_prefix('-') {
+                        sum.push_str(" - ");
+                        sum.push_str(t);
+                    } else {
+                        sum.push_str(" + ");
+                        sum.push_str(&term);
+                    }
+                }
+                if sum.is_empty() { "0".into() } else { sum }
+            }
+            Sub(a, b) => format!(
+                "{} - {}",
+                if matches!(**a, Select(..)) {
+                    a.display_math_factor(params, coords)
+                } else {
+                    show(a)
+                },
+                b.display_math_factor(params, coords)
+            ),
+            ExactDiv(n, 1) | FloorDiv(n, 1) => show(n),
+            ExactDiv(n, d) | FloorDiv(n, d) => {
+                let numerator = if matches!(**n, Pow(..)) {
+                    show(n)
+                } else {
+                    n.display_math_atom(params, coords)
+                };
+                let quotient = format!("{numerator} / {d}");
+                if matches!(self, FloorDiv(..)) {
+                    format!("floor({quotient})")
+                } else {
+                    quotient
+                }
+            }
+            Max(a, b) => format!("max({}, {})", show(a), show(b)),
+            Select(p, a, b) => format!(
+                "if {} then {} else {}",
+                p.display_math(params, coords),
+                show(a),
+                show(b)
+            ),
+        }
+    }
+
+    // Fold coefficients without reordering the sums inside factors.
+    fn display_product(items: &[Self], params: &[String], coords: &[String]) -> String {
+        let mut coefficient = 1_i128;
+        let mut factors = Vec::new();
+        let mut pending = items.iter().rev().collect::<Vec<_>>();
+        while let Some(item) = pending.pop() {
+            match item {
+                Self::Mul(xs) => pending.extend(xs.iter().rev()),
+                Self::Constant(0) => return "0".into(),
+                Self::Constant(n) => {
+                    if let Some(product) = coefficient.checked_mul(*n) {
+                        coefficient = product;
+                    } else {
+                        factors.push(item);
+                    }
+                }
+                _ => factors.push(item),
+            }
+        }
+        match factors.as_slice() {
+            [] => return coefficient.to_string(),
+            [only] if coefficient == 1 => return only.display_math(params, coords),
+            _ => (),
+        }
+        let product = factors
+            .iter()
+            .map(|item| item.display_math_factor(params, coords))
+            .collect::<Vec<_>>()
+            .join("*");
+        match coefficient {
+            -1 => format!("-{product}"),
+            1 => product,
+            _ => format!("{coefficient}*{product}"),
+        }
+    }
+
+    fn display_math_atom(&self, p: &[String], k: &[String]) -> String {
+        let s = self.display_math(p, k);
+        match self {
+            Self::Constant(0..)
+            | Self::Parameter(_)
+            | Self::Coordinate(_)
+            | Self::Max(..)
+            | Self::FloorDiv(_, 2..) => s,
+            _ => format!("({s})"),
+        }
+    }
+    fn display_math_factor(&self, p: &[String], k: &[String]) -> String {
+        if let Self::FloorDiv(inner, 1) | Self::ExactDiv(inner, 1) = self {
+            return inner.display_math_factor(p, k);
+        }
+        let s = self.display_math(p, k);
+        if matches!(self, Self::Add(_) | Self::Sub(..) | Self::Select(..)) {
+            format!("({s})")
+        } else {
+            s
+        }
+    }
+}
+impl Predicate {
+    /// Render symbolic math with caller-provided parameter and coordinate names.
+    pub fn display_math(&self, params: &[String], coords: &[String]) -> String {
+        use IntegerExpr::{Add, Constant, FloorDiv, Mul};
+        match self {
+            Self::And(xs) | Self::Or(xs) => {
+                let and = matches!(self, Self::And(_));
+                if xs.is_empty() {
+                    return and.to_string();
+                }
+                xs.iter()
+                    .map(|x| {
+                        let s = x.display_math(params, coords);
+                        if and && matches!(x, Self::Or(_)) {
+                            format!("({s})")
+                        } else {
+                            s
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(if and { " and " } else { " or " })
+            }
+            Self::EqualZero(e) | Self::Nonnegative(e) => {
+                let equal = matches!(self, Self::EqualZero(_));
+                let op = if equal { "==" } else { ">=" };
+                let mut rhs = 0;
+                let mut lhs = e.clone().simplify();
+                if let Add(xs) = &lhs {
+                    let rest = match xs.as_slice() {
+                        [Constant(c), rest @ ..] if *c != i128::MIN => {
+                            rhs = -c;
+                            rest
+                        }
+                        rest => rest,
+                    };
+                    if equal
+                        && let [x, Mul(fs)] = rest
+                        && let [Constant(c), FloorDiv(n, d)] = fs.as_slice()
+                        && *d > 0
+                        && *c == -d
+                        && x == n.as_ref()
+                        && rhs >= 0
+                        && rhs < *d
+                    {
+                        return format!("{} % {d} == {rhs}", x.display_math_factor(params, coords));
+                    }
+                    lhs = Add(rest.to_vec()).simplify();
+                }
+                format!("{} {op} {rhs}", lhs.display_math(params, coords))
+            }
+        }
+    }
+}

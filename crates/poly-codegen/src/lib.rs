@@ -5,6 +5,8 @@ use poly_typeck::{CheckedProgram, TypeError, TypeckOptions};
 use std::fmt;
 
 mod ast;
+pub mod inspect;
+pub use inspect::{inspect_program, inspect_targets};
 mod integer;
 pub use integer::{IntegerExpr, Predicate};
 pub mod layout;
