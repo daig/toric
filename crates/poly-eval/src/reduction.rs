@@ -392,6 +392,7 @@ impl Evaluator<'_> {
                 | UnaryOp::Re
                 | UnaryOp::Im
                 | UnaryOp::Norm
+                | UnaryOp::NormSq
                 | UnaryOp::Sin
                 | UnaryOp::Cos
                 | UnaryOp::Sqrt => Ty::Float,
@@ -462,6 +463,7 @@ impl Evaluator<'_> {
                 };
                 items.get(*i)?.clone()
             }
+            VecCoord { .. } => Ty::Float,
             TableFor {
                 dom, body, layout, ..
             } => Ty::Table {

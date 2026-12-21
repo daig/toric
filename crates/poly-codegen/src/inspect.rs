@@ -407,6 +407,7 @@ impl Walker<'_> {
             }
             E::Unary(_, a)
             | E::TupleField(a, _)
+            | E::VecCoord { vec: a, .. }
             | E::CosetToVecR(a)
             | E::Index { table: a, .. }
             | E::CosetFor { body: a, .. }

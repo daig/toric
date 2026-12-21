@@ -88,6 +88,7 @@ pub fn contains_free_var(expr: &Expr, target: &str) -> bool {
         E::Var(v) | E::IndexToVecR(v) | E::LatticeCoord { var: v, .. } => v == target,
         E::Unary(_, x)
         | E::TupleField(x, _)
+        | E::VecCoord { vec: x, .. }
         | E::CosetToVecR(x)
         | E::BandlimitedResample { field: x, .. }
         | E::BandlimitedModulate { field: x, .. }
@@ -360,6 +361,7 @@ impl Normalizer<'_> {
             | E::Vol(_)
             | E::HausdorffVol(_)
             | E::LatticeDet(_)
+            | E::VecCoord { .. }
             | E::Binary(B::Dot, ..) => Ty::Float,
             E::ComplexLit(_)
             | E::CosetCharacter { .. }

@@ -109,6 +109,28 @@ impl ParamAff {
     pub fn new(terms: Vec<(String, i64)>, constant: i64) -> Self {
         Self { terms, constant }
     }
+
+    /// Substitute formal Stage-1 parameters `params` with `args`.
+    pub fn substitute_params(&self, params: &[ParamDecl], args: &[Self]) -> Self {
+        let mut constant = self.constant;
+        let mut combined = std::collections::BTreeMap::<String, i64>::new();
+        for (name, coeff) in &self.terms {
+            if let Some(idx) = params.iter().position(|p| p.name == *name)
+                && let Some(arg) = args.get(idx)
+            {
+                constant += coeff * arg.constant;
+                for (arg_name, arg_c) in &arg.terms {
+                    *combined.entry(arg_name.clone()).or_insert(0) += coeff * arg_c;
+                }
+            } else {
+                *combined.entry(name.clone()).or_insert(0) += *coeff;
+            }
+        }
+        Self {
+            terms: combined.into_iter().filter(|(_, c)| *c != 0).collect(),
+            constant,
+        }
+    }
 }
 
 /// Linear constraint over Stage-1 symbolic parameters: `lhs <rel> 0`.
@@ -281,6 +303,7 @@ pub struct DomDef {
     pub params: Vec<ParamDecl>,
     pub param_constraints: Vec<ParamConstraint>,
     pub expr: DomExpr,
+    pub default_layout: LayoutHint,
     pub span: Span,
 }
 
@@ -495,6 +518,8 @@ pub enum UnaryOp {
     Re,
     Im,
     Norm,
+    /// Exact squared norm (`|z|^2`, `<v, v>_G`, or `||f||_{L^2}^2`) without square-root roundoff.
+    NormSq,
     Exp,
     /// `exp(i * theta)` mapping `Float -> Complex`.
     ExpI,
@@ -700,6 +725,11 @@ pub enum ExprKind {
     },
     Tuple(Vec<Expr>),
     TupleField(Box<Expr>, usize),
+    /// Coordinate `axis` of a continuous `VecR` vector (`-> Float`).
+    VecCoord {
+        vec: Box<Expr>,
+        axis: usize,
+    },
     Call {
         func: String,
         param_args: Vec<ParamAff>,
@@ -908,6 +938,208 @@ impl PolyExpr {
         .poly(&mut result);
         result
     }
+
+    /// Substitute formal Stage-1 parameters `params` with `args`.
+    pub fn substitute_params(&self, params: &[ParamDecl], args: &[ParamAff]) -> Self {
+        if params.is_empty() {
+            return self.clone();
+        }
+        let sub = |p: &Self| Box::new(p.substitute_params(params, args));
+        match self {
+            Self::Ref { id, param_args } => Self::Ref {
+                id: *id,
+                param_args: param_args
+                    .iter()
+                    .map(|a| a.substitute_params(params, args))
+                    .collect(),
+            },
+            Self::ParamBox {
+                space,
+                bounds,
+                half_open,
+            } => Self::ParamBox {
+                space: *space,
+                bounds: bounds
+                    .iter()
+                    .map(|(lo, hi)| {
+                        (
+                            lo.substitute_params(params, args),
+                            hi.substitute_params(params, args),
+                        )
+                    })
+                    .collect(),
+                half_open: *half_open,
+            },
+            Self::DilateParam { poly, param } => {
+                let inner = sub(poly);
+                if let Some(idx) = params.iter().position(|p| p.name == *param)
+                    && let Some(arg) = args.get(idx)
+                {
+                    if arg.terms.is_empty() {
+                        return Self::Scale {
+                            poly: inner,
+                            factor: Rat::from(arg.constant),
+                        };
+                    }
+                    if arg.constant == 0 && arg.terms.len() == 1 && arg.terms[0].1 == 1 {
+                        return Self::DilateParam {
+                            poly: inner,
+                            param: arg.terms[0].0.clone(),
+                        };
+                    }
+                }
+                Self::DilateParam {
+                    poly: inner,
+                    param: param.clone(),
+                }
+            }
+            Self::HalfSpaces {
+                space,
+                param_names,
+                halfspaces,
+            } => subst_halfspaces(*space, param_names, halfspaces, params, args),
+            Self::Interior(x) => Self::Interior(sub(x)),
+            Self::RelInt(x) => Self::RelInt(sub(x)),
+            Self::Closure(x) => Self::Closure(sub(x)),
+            Self::Boundary(x) => Self::Boundary(sub(x)),
+            Self::ConvexHull(x) => Self::ConvexHull(sub(x)),
+            Self::Polar(x) => Self::Polar(sub(x)),
+            Self::Complement(x) => Self::Complement(sub(x)),
+            Self::ShiftCoset { poly, var, sign } => Self::ShiftCoset {
+                poly: sub(poly),
+                var: var.clone(),
+                sign: *sign,
+            },
+            Self::Translate { poly, shift } => Self::Translate {
+                poly: sub(poly),
+                shift: shift.clone(),
+            },
+            Self::Scale { poly, factor } => Self::Scale {
+                poly: sub(poly),
+                factor: factor.clone(),
+            },
+            Self::Intersect(a, b) => Self::Intersect(sub(a), sub(b)),
+            Self::Union(a, b) => Self::Union(sub(a), sub(b)),
+            Self::Subtract(a, b) => Self::Subtract(sub(a), sub(b)),
+            Self::MinkowskiSum(a, b) => Self::MinkowskiSum(sub(a), sub(b)),
+            Self::MinkowskiDiff(a, b) => Self::MinkowskiDiff(sub(a), sub(b)),
+            Self::Universe(_)
+            | Self::Empty(_)
+            | Self::Vertices { .. }
+            | Self::BoxClosed { .. }
+            | Self::BoxHalfOpen { .. }
+            | Self::Voronoi(_) => self.clone(),
+        }
+    }
+}
+
+fn subst_halfspaces(
+    space: SpaceId,
+    param_names: &[String],
+    halfspaces: &[ParamHalfSpace],
+    params: &[ParamDecl],
+    args: &[ParamAff],
+) -> PolyExpr {
+    let mut new_names = Vec::<String>::new();
+    for name in param_names {
+        if let Some(idx) = params.iter().position(|p| p.name == *name)
+            && let Some(arg) = args.get(idx)
+        {
+            for (n, _) in &arg.terms {
+                if !new_names.contains(n) {
+                    new_names.push(n.clone());
+                }
+            }
+        } else if !new_names.contains(name) {
+            new_names.push(name.clone());
+        }
+    }
+    let mapped = halfspaces
+        .iter()
+        .map(|h| {
+            let mut coeffs = vec![Rat::zero(); new_names.len()];
+            let mut rhs = h.rhs.clone();
+            for (name, c) in param_names.iter().zip(h.param_coeffs.as_slice()) {
+                if c.is_zero() {
+                    continue;
+                }
+                if let Some(idx) = params.iter().position(|p| p.name == *name)
+                    && let Some(arg) = args.get(idx)
+                {
+                    rhs = &rhs - &(c * &Rat::from(arg.constant));
+                    for (arg_name, arg_c) in &arg.terms {
+                        let pos = new_names.iter().position(|n| n == arg_name).unwrap();
+                        coeffs[pos] = &coeffs[pos] + &(c * &Rat::from(*arg_c));
+                    }
+                } else {
+                    let pos = new_names.iter().position(|n| n == name).unwrap();
+                    coeffs[pos] = &coeffs[pos] + c;
+                }
+            }
+            ParamHalfSpace::new(h.var_coeffs.clone(), RatVec::new(coeffs), h.rel, rhs)
+        })
+        .collect();
+    PolyExpr::HalfSpaces {
+        space,
+        param_names: new_names,
+        halfspaces: mapped,
+    }
+}
+
+fn subst_presburger_expr(
+    expr: &PresburgerExpr,
+    params: &[ParamDecl],
+    args: &[ParamAff],
+) -> PresburgerExpr {
+    use PresburgerExpr as E;
+    let sub = |x: &E| Box::new(subst_presburger_expr(x, params, args));
+    match expr {
+        E::Const(_) | E::Coord(_) => expr.clone(),
+        E::Param(name) => {
+            if let Some(idx) = params.iter().position(|p| p.name == *name)
+                && let Some(arg) = args.get(idx)
+            {
+                let mut sum = E::Const(Rat::from(arg.constant));
+                for (n, c) in &arg.terms {
+                    let term = E::Scale(Rat::from(*c), Box::new(E::Param(n.clone())));
+                    sum = E::Add(Box::new(sum), Box::new(term));
+                }
+                sum
+            } else {
+                expr.clone()
+            }
+        }
+        E::Neg(x) => E::Neg(sub(x)),
+        E::Add(a, b) => E::Add(sub(a), sub(b)),
+        E::Sub(a, b) => E::Sub(sub(a), sub(b)),
+        E::Scale(k, x) => E::Scale(k.clone(), sub(x)),
+        E::Div(x, k) => E::Div(sub(x), *k),
+        E::Mod(x, k) => E::Mod(sub(x), *k),
+    }
+}
+
+fn subst_presburger_pred(
+    pred: &PresburgerPred,
+    params: &[ParamDecl],
+    args: &[ParamAff],
+) -> PresburgerPred {
+    use PresburgerPred as P;
+    let sub = |p: &P| Box::new(subst_presburger_pred(p, params, args));
+    match pred {
+        P::True | P::False => pred.clone(),
+        P::Compare { lhs, rel, rhs } => P::Compare {
+            lhs: subst_presburger_expr(lhs, params, args),
+            rel: *rel,
+            rhs: subst_presburger_expr(rhs, params, args),
+        },
+        P::NotEqual(a, b) => P::NotEqual(
+            subst_presburger_expr(a, params, args),
+            subst_presburger_expr(b, params, args),
+        ),
+        P::And(a, b) => P::And(sub(a), sub(b)),
+        P::Or(a, b) => P::Or(sub(a), sub(b)),
+        P::Not(x) => P::Not(sub(x)),
+    }
 }
 
 fn expr_mentions_param(expr: &PresburgerExpr, param: &str) -> bool {
@@ -983,6 +1215,69 @@ impl DomExpr {
         .dom(&mut result);
         result
     }
+
+    /// Substitute formal Stage-1 parameters `params` with `args`.
+    pub fn substitute_params(&self, params: &[ParamDecl], args: &[ParamAff]) -> Self {
+        if params.is_empty() {
+            return self.clone();
+        }
+        let sub = |d: &Self| Box::new(d.substitute_params(params, args));
+        match self {
+            Self::Ref { id, param_args } => Self::Ref {
+                id: *id,
+                param_args: param_args
+                    .iter()
+                    .map(|a| a.substitute_params(params, args))
+                    .collect(),
+            },
+            Self::PolyAtLattice { poly, lattice } => Self::PolyAtLattice {
+                poly: poly.substitute_params(params, args),
+                lattice: *lattice,
+            },
+            Self::Presburger {
+                lattice,
+                param_names,
+                pred,
+            } => {
+                let mut names = Vec::<String>::new();
+                for name in param_names {
+                    if let Some(idx) = params.iter().position(|p| p.name == *name)
+                        && let Some(arg) = args.get(idx)
+                    {
+                        for (n, _) in &arg.terms {
+                            if !names.contains(n) {
+                                names.push(n.clone());
+                            }
+                        }
+                    } else if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+                Self::Presburger {
+                    lattice: *lattice,
+                    param_names: names,
+                    pred: subst_presburger_pred(pred, params, args),
+                }
+            }
+            Self::Sublattice { dom, sublattice } => Self::Sublattice {
+                dom: sub(dom),
+                sublattice: *sublattice,
+            },
+            Self::ShiftCoset { dom, var, sign } => Self::ShiftCoset {
+                dom: sub(dom),
+                var: var.clone(),
+                sign: *sign,
+            },
+            Self::Translate { dom, shift } => Self::Translate {
+                dom: sub(dom),
+                shift: shift.clone(),
+            },
+            Self::Intersect(a, b) => Self::Intersect(sub(a), sub(b)),
+            Self::Union(a, b) => Self::Union(sub(a), sub(b)),
+            Self::Subtract(a, b) => Self::Subtract(sub(a), sub(b)),
+            Self::Empty(_) | Self::Universe(_) => self.clone(),
+        }
+    }
 }
 
 impl Ty {
@@ -1035,6 +1330,46 @@ impl Ty {
         }
         .ty(&mut result);
         result
+    }
+
+    /// Substitute formal Stage-1 parameters `params` with `args`.
+    pub fn substitute_params(&self, params: &[ParamDecl], args: &[ParamAff]) -> Self {
+        if params.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::Index(d) => Self::Index(d.substitute_params(params, args)),
+            Self::Table { dom, elem, layout } => Self::Table {
+                dom: dom.substitute_params(params, args),
+                elem: Box::new(elem.substitute_params(params, args)),
+                layout: layout.clone(),
+            },
+            Self::CosetTable { coset, elem } => Self::CosetTable {
+                coset: *coset,
+                elem: Box::new(elem.substitute_params(params, args)),
+            },
+            Self::Bandlimited {
+                poly,
+                lattice,
+                window,
+            } => Self::Bandlimited {
+                poly: poly.substitute_params(params, args),
+                lattice: *lattice,
+                window: window.substitute_params(params, args),
+            },
+            Self::Tuple(items) => Self::Tuple(
+                items
+                    .iter()
+                    .map(|t| t.substitute_params(params, args))
+                    .collect(),
+            ),
+            Self::Int
+            | Self::Float
+            | Self::Complex
+            | Self::Bool
+            | Self::VecR { .. }
+            | Self::Coset(_) => self.clone(),
+        }
     }
 }
 
@@ -1272,6 +1607,7 @@ impl Substitution<'_> {
             }
             E::Unary(_, x)
             | E::TupleField(x, _)
+            | E::VecCoord { vec: x, .. }
             | E::CosetToVecR(x)
             | E::BandlimitedResample { field: x, .. }
             | E::BandlimitedModulate { field: x, .. }
@@ -1527,6 +1863,25 @@ impl Program {
         param_constraints: Vec<ParamConstraint>,
         expr: DomExpr,
     ) -> DomId {
+        self.add_dom_with_layout(
+            name,
+            lattice,
+            params,
+            param_constraints,
+            expr,
+            LayoutHint::Affine,
+        )
+    }
+
+    pub fn add_dom_with_layout(
+        &mut self,
+        name: impl Into<String>,
+        lattice: LatticeId,
+        params: Vec<ParamDecl>,
+        param_constraints: Vec<ParamConstraint>,
+        expr: DomExpr,
+        default_layout: LayoutHint,
+    ) -> DomId {
         let id = DomId(self.doms.len());
         self.doms.push(DomDef {
             name: name.into(),
@@ -1534,6 +1889,7 @@ impl Program {
             params,
             param_constraints,
             expr,
+            default_layout,
             span: Span::default(),
         });
         id

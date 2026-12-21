@@ -672,6 +672,16 @@ impl<'a> Evaluator<'a> {
                     .cloned()
                     .ok_or_else(|| invalid("tuple field"))?
             }
+            VecCoord { vec, axis } => {
+                let Value::VecR { coords, .. } = self.eval(vec, params, env)? else {
+                    return Err(mismatch("vector"));
+                };
+                Value::Float(
+                    *coords
+                        .get(*axis)
+                        .ok_or_else(|| invalid("vector coordinate out of range"))?,
+                )
+            }
             Call {
                 func,
                 param_args,

@@ -956,7 +956,7 @@ impl Compiler<'_> {
                     UnaryOp::Conj => (format!("({v}).conj()"), Ty::Complex),
                     UnaryOp::Re => (format!("({v}).re"), Ty::Float),
                     UnaryOp::Im => (format!("({v}).im"), Ty::Float),
-                    UnaryOp::Norm => match t {
+                    UnaryOp::Norm | UnaryOp::NormSq => match t {
                         Ty::Bandlimited { .. } => (format!("({v}).norm_l2()"), Ty::Float),
                         Ty::VecR { space, .. } => (
                             format!(
@@ -1128,6 +1128,10 @@ impl Compiler<'_> {
                     return Err(unsupported("tuple field"));
                 };
                 (format!("({v}).{i}"), types[*i].clone())
+            }
+            VecCoord { vec, axis } => {
+                let (v, _) = self.expr(vec, env)?;
+                (format!("({v})[{axis}]"), Ty::Float)
             }
             Call {
                 func,

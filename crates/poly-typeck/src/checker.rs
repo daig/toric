@@ -1314,6 +1314,15 @@ impl Checker<'_, '_> {
                     .cloned()
                     .ok_or_else(|| invalid("tuple field out of range"))?
             }
+            ExprKind::VecCoord { vec, axis } => {
+                let Ty::VecR { dim, .. } = self.expr(vec)? else {
+                    return Err(invalid("expected vector"));
+                };
+                if *axis >= dim {
+                    return Err(invalid("vector coordinate out of range"));
+                }
+                Ty::Float
+            }
             ExprKind::Call {
                 func,
                 param_args,

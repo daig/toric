@@ -1187,6 +1187,7 @@ impl Lower {
                     params: self.params.clone(),
                     param_constraints: constraints,
                     expr,
+                    default_layout: LayoutHint::Affine,
                     span,
                 });
                 ExplainTarget::Dom(DomId(self.program.doms.len() - 1))
@@ -1831,7 +1832,11 @@ impl Lower {
                 dim: elements.len(),
             }),
             ExprKind::Unary(op, a) => match op {
-                UnaryOp::IntToFloat | UnaryOp::Re | UnaryOp::Im | UnaryOp::Norm => Some(Ty::Float),
+                UnaryOp::IntToFloat
+                | UnaryOp::Re
+                | UnaryOp::Im
+                | UnaryOp::Norm
+                | UnaryOp::NormSq => Some(Ty::Float),
                 UnaryOp::FloatToComplex | UnaryOp::ExpI => Some(Ty::Complex),
                 _ => self.expr_ty(a),
             },
@@ -1850,6 +1855,7 @@ impl Lower {
                 Ty::Tuple(items) => items.get(*axis).cloned(),
                 _ => None,
             },
+            ExprKind::VecCoord { .. } => Some(Ty::Float),
             ExprKind::Call { func, .. } => self.program.function(func).map(|f| f.ret_ty.clone()),
             ExprKind::RecTable { .. }
             | ExprKind::TableMatch { .. }
