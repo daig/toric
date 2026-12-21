@@ -7,10 +7,12 @@ mod reduction;
 mod scalar;
 
 use poly_geom::ConstraintRel::{Eq, Ge, Gt, Le, Lt};
-use poly_geom::{Complex, DiscreteBrion, Dom, GeomError, NncPoly, PolyFourier, Rat, RatVec};
+use poly_geom::{
+    Complex, DiscreteBrion, Dom, GeomError, Lattice, NncPoly, PolyFourier, Rat, RatVec,
+};
 use poly_ir::{
-    BinaryOp, CosetId, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, ParamAff, ParamDecl,
-    PolyExpr, Program, SpaceId, Ty, UnaryOp,
+    AffExpr, BinaryOp, CosetId, DomExpr, Expr, ExprKind, IndexExpr, LatticeId, ParamAff,
+    ParamConstraint, ParamDecl, PolyExpr, Program, SpaceId, Ty, UnaryOp,
 };
 use std::{
     cell::RefCell,
@@ -205,15 +207,32 @@ fn affine(p: &ParamAff, params: &Params) -> EvalResult<i64> {
     }
     i64::try_from(result).map_err(|_| invalid("parameter overflow"))
 }
-fn parameters(decls: &[ParamDecl], values: &[i64]) -> EvalResult<Params> {
+fn parameters(
+    decls: &[ParamDecl],
+    constraints: &[ParamConstraint],
+    values: &[i64],
+) -> EvalResult<Params> {
     if decls.len() != values.len() {
         return Err(invalid("parameter count"));
     }
-    Ok(decls
+    let params = decls
         .iter()
         .zip(values)
         .map(|(d, v)| (d.name.clone(), *v))
-        .collect())
+        .collect();
+    for c in constraints {
+        let v = affine(&c.lhs, &params)?;
+        if !match c.rel {
+            Le => v <= 0,
+            Lt => v < 0,
+            Ge => v >= 0,
+            Gt => v > 0,
+            Eq => v == 0,
+        } {
+            return Err(EvalError::ParamConstraintViolated(format!("{:?}", c.lhs)));
+        }
+    }
+    Ok(params)
 }
 fn points(dom: &Dom) -> EvalResult<Vec<Vec<i64>>> {
     if !dom.is_bounded()? {
@@ -352,19 +371,7 @@ impl<'a> Evaluator<'a> {
             .program
             .function(func_name)
             .ok_or_else(|| EvalError::UnknownFunction(func_name.into()))?;
-        let params = parameters(&func.params, param_values)?;
-        for c in &func.param_constraints {
-            let v = affine(&c.lhs, &params)?;
-            if !match c.rel {
-                Le => v <= 0,
-                Lt => v < 0,
-                Ge => v >= 0,
-                Gt => v > 0,
-                Eq => v == 0,
-            } {
-                return Err(EvalError::ParamConstraintViolated(format!("{:?}", c.lhs)));
-            }
-        }
+        let params = parameters(&func.params, &func.param_constraints, param_values)?;
         if args.len() != func.args.len() {
             return Err(invalid("argument count"));
         }
@@ -424,7 +431,7 @@ impl<'a> Evaluator<'a> {
     }
     fn index_key(
         &self,
-        lattice: LatticeId,
+        lattice: &Lattice,
         index: &IndexExpr,
         params: &Params,
         env: &Env,
@@ -450,12 +457,19 @@ impl<'a> Evaluator<'a> {
         for (name, vec) in &index.param_terms {
             x = x.add(&vec.scale(&Rat::from_int(param(params, name)?)))?;
         }
-        let k = self
-            .program
-            .lattice(lattice)
-            .lattice
-            .to_lattice_coords(&x)?;
-        integer_coords(&k)
+        integer_coords(&lattice.to_lattice_coords(&x)?)
+    }
+
+    fn mapped_key(
+        &self,
+        aff: &AffExpr,
+        index: &IndexExpr,
+        params: &Params,
+        env: &Env,
+    ) -> EvalResult<Vec<i64>> {
+        let m = self.resolve_morphism(aff, params)?;
+        let source = self.index_key(m.source().lattice(), index, params, env)?;
+        Ok(m.apply_lattice_point(&[], &source)?)
     }
     fn choose_arm<'b>(
         &self,
@@ -522,7 +536,6 @@ impl<'a> Evaluator<'a> {
             .collect()
     }
 
-    #[allow(clippy::too_many_lines)]
     fn eval(&mut self, mut expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
         use ExprKind::*;
         let mut owned_env: Option<Env> = None;
@@ -555,6 +568,103 @@ impl<'a> Evaluator<'a> {
             }
         }
         let env = owned_env.as_ref().unwrap_or(env);
+        match &expr.kind {
+            IntLit(_)
+            | FloatLit(_)
+            | ComplexLit(_)
+            | BoolLit(_)
+            | ParamRef(_)
+            | Var(_)
+            | VecLit { .. }
+            | LatticeCoord { .. }
+            | IndexToVecR(_) => self.eval_value(expr, params, env),
+            CosetToVecR(_)
+            | CosetLit { .. }
+            | CosetZero(_)
+            | CosetOrder(_)
+            | CosetProject { .. }
+            | CosetCharacter { .. } => self.eval_coset(expr, params, env),
+            CosetIndex { .. }
+            | CosetFor { .. }
+            | CosetRuntimeSum { .. }
+            | CosetStaticSum { .. } => self.eval_coset_table(expr, params, env),
+            Let { .. } | If { .. } => unreachable!("handled by iterative tail loop"),
+            Unary(..)
+            | Binary(..)
+            | Tuple(_)
+            | TupleField(..)
+            | VecCoord { .. }
+            | Assert(_)
+            | Call { .. }
+            | LetParam { .. } => self.eval_op(expr, params, env),
+            TableFor { .. } | TableMatch { .. } | RecTable { .. } => {
+                self.eval_table(expr, params, env)
+            }
+            Index { table, index } => self.lookup_table_at(
+                table,
+                |eval, id| eval.index_key(&eval.program.lattice(id).lattice, index, params, env),
+                params,
+                env,
+            ),
+            AffApply { aff, arg } => {
+                let key = self.mapped_key(aff, arg, params, env)?;
+                self.index_value(self.program.aff_lattices(aff).1, &key)
+            }
+            AffIndex { table, aff, index } => {
+                let key = self.mapped_key(aff, index, params, env)?;
+                self.lookup_table_at(table, |_, _| Ok(key), params, env)
+            }
+            Sum { .. }
+            | ClosedSum { .. }
+            | Card(_)
+            | PolyDim(_)
+            | HausdorffVol(_)
+            | FacetSum { .. }
+            | Vol(_)
+            | LatticeInvariant { .. }
+            | LatticeDet(_)
+            | FourierEval { .. }
+            | HausdorffFourierEval { .. } => self.eval_geometry(expr, params, env),
+            BandlimitedScale { .. }
+            | BandlimitedAdd { .. }
+            | BandlimitedInner { .. }
+            | BandlimitedResample { .. }
+            | BandlimitedModulate { .. }
+            | BandlimitedMake { .. }
+            | BandlimitedEval { .. }
+            | BandlimitedSamples(_)
+            | BandlimitedMulResample { .. } => self.eval_bandlimited_op(&expr.kind, params, env),
+        }
+    }
+
+    // A plain index needs the evaluated table's lattice. Defer its conversion
+    // so computed tables are evaluated once and named tables stay borrowed.
+    fn lookup_table_at(
+        &mut self,
+        table: &Expr,
+        key: impl FnOnce(&Self, LatticeId) -> EvalResult<Vec<i64>>,
+        params: &Params,
+        env: &Env,
+    ) -> EvalResult<Value> {
+        let computed;
+        let value = if let ExprKind::Var(name) = &table.kind {
+            match lookup(env, name)? {
+                Binding::Rec(rec) => return self.rec_lookup(rec, &key(self, rec.lattice)?),
+                Binding::Value(value, _) => value.as_ref(),
+            }
+        } else {
+            computed = self.eval(table, params, env)?;
+            &computed
+        };
+        let Value::Table(t) = value else {
+            return Err(mismatch("table"));
+        };
+        let k = key(self, t.lattice)?;
+        t.get(&k).cloned().ok_or(EvalError::OutOfBounds(k))
+    }
+
+    fn eval_value(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
+        use ExprKind::*;
         Ok(match &expr.kind {
             IntLit(v) => Value::Int(*v),
             FloatLit(v) => Value::Float(*v),
@@ -598,6 +708,13 @@ impl<'a> Evaluator<'a> {
                     _ => self.coset_vector(value)?,
                 }
             }
+            _ => unreachable!("expected value expression"),
+        })
+    }
+
+    fn eval_coset(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
+        use ExprKind::*;
+        Ok(match &expr.kind {
             CosetToVecR(inner) => {
                 let value = self.eval(inner, params, env)?;
                 self.coset_vector(value)?
@@ -615,8 +732,9 @@ impl<'a> Evaluator<'a> {
                     .map_err(|_| invalid("coset order overflow"))?,
             ),
             CosetProject { coset, index } => {
+                let lattice = self.program.coset(*coset).superlattice;
                 let key =
-                    self.index_key(self.program.coset(*coset).superlattice, index, params, env)?;
+                    self.index_key(&self.program.lattice(lattice).lattice, index, params, env)?;
                 Value::Coset {
                     coset: *coset,
                     coords: self.resolve_coset(*coset)?.reduce_coords(&key)?,
@@ -648,6 +766,13 @@ impl<'a> Evaluator<'a> {
                     *inverse,
                 )?)
             }
+            _ => unreachable!("expected coset expression"),
+        })
+    }
+
+    fn eval_coset_table(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
+        use ExprKind::*;
+        Ok(match &expr.kind {
             CosetIndex { table, index } => {
                 // Borrow named tables to avoid cloning every entry for each lookup.
                 let computed;
@@ -719,6 +844,13 @@ impl<'a> Evaluator<'a> {
                     acc
                 }
             }
+            _ => unreachable!("expected coset_table expression"),
+        })
+    }
+
+    fn eval_op(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
+        use ExprKind::*;
+        Ok(match &expr.kind {
             Unary(op, e) => scalar::unary(self.program, *op, self.eval(e, params, env)?)?,
             Binary(op, a, b) => scalar::binary(
                 self.program,
@@ -726,7 +858,6 @@ impl<'a> Evaluator<'a> {
                 self.eval(a, params, env)?,
                 self.eval(b, params, env)?,
             )?,
-            Let { .. } | If { .. } => unreachable!("handled by iterative tail loop"),
             Tuple(items) => Value::Tuple(
                 items
                     .iter()
@@ -762,6 +893,23 @@ impl<'a> Evaluator<'a> {
                     .collect::<EvalResult<Vec<_>>>()?;
                 self.call_inner(func, &values, &args)?
             }
+            LetParam { name, value, body } => {
+                let Value::Int(n) = self.eval(value, params, env)? else {
+                    return Err(mismatch("Int"));
+                };
+                let mut inner_params = params.clone();
+                inner_params.insert(name.clone(), n);
+                let mut inner_env = env.clone();
+                inner_env.remove(name);
+                self.eval(body, &inner_params, &inner_env)?
+            }
+            _ => unreachable!("expected op expression"),
+        })
+    }
+
+    fn eval_table(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
+        use ExprKind::*;
+        Ok(match &expr.kind {
             TableFor { var, dom, body, .. } => {
                 let (lattice, d) = self.resolve_dom(dom, params)?;
                 let mut entries = BTreeMap::new();
@@ -814,28 +962,13 @@ impl<'a> Evaluator<'a> {
                     entries: rec.memo.take(),
                 })
             }
-            Index { table, index } => {
-                if let Var(name) = &table.kind {
-                    match lookup(env, name)? {
-                        Binding::Rec(rec) => {
-                            let k = self.index_key(rec.lattice, index, params, env)?;
-                            return self.rec_lookup(rec, &k);
-                        }
-                        Binding::Value(v, _) => {
-                            let Value::Table(t) = v.as_ref() else {
-                                return Err(mismatch("table"));
-                            };
-                            let k = self.index_key(t.lattice, index, params, env)?;
-                            return t.get(&k).cloned().ok_or(EvalError::OutOfBounds(k));
-                        }
-                    }
-                }
-                let Value::Table(t) = self.eval(table, params, env)? else {
-                    return Err(mismatch("table"));
-                };
-                let k = self.index_key(t.lattice, index, params, env)?;
-                t.get(&k).cloned().ok_or(EvalError::OutOfBounds(k))?
-            }
+            _ => unreachable!("expected table expression"),
+        })
+    }
+
+    fn eval_geometry(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<Value> {
+        use ExprKind::*;
+        Ok(match &expr.kind {
             Sum { var, dom, body } | ClosedSum { var, dom, body } => self.sum(
                 var,
                 dom,
@@ -877,16 +1010,6 @@ impl<'a> Evaluator<'a> {
                     .to_f64()
                     .sqrt(),
             ),
-            LetParam { name, value, body } => {
-                let Value::Int(n) = self.eval(value, params, env)? else {
-                    return Err(mismatch("Int"));
-                };
-                let mut inner_params = params.clone();
-                inner_params.insert(name.clone(), n);
-                let mut inner_env = env.clone();
-                inner_env.remove(name);
-                self.eval(body, &inner_params, &inner_env)?
-            }
             LatticeInvariant { op, lattice } => {
                 use poly_ir::LatticeInvariantOp::*;
                 let lat = &self.program.lattice(*lattice).lattice;
@@ -914,23 +1037,11 @@ impl<'a> Evaluator<'a> {
                     fourier.eval(&coords)?
                 })
             }
-            BandlimitedScale { .. }
-            | BandlimitedAdd { .. }
-            | BandlimitedInner { .. }
-            | BandlimitedResample { .. }
-            | BandlimitedModulate { .. }
-            | BandlimitedMake { .. }
-            | BandlimitedEval { .. }
-            | BandlimitedSamples(_)
-            | BandlimitedMulResample { .. } => self.eval_bandlimited_op(&expr.kind, params, env)?,
-            AffApply { .. } | AffIndex { .. } => {
-                return Err(invalid("morphism evaluation not yet implemented"));
-            }
+            _ => unreachable!("expected geometry expression"),
         })
     }
 
     // Keep field temporaries off the recursive evaluator's stack for scalar programs.
-    #[allow(clippy::too_many_lines)]
     fn eval_bandlimited_op(
         &mut self,
         kind: &ExprKind,
@@ -1022,31 +1133,37 @@ impl<'a> Evaluator<'a> {
             } => {
                 let lhs = self.field(lhs, params, env)?;
                 let rhs = self.field(rhs, params, env)?;
-                let poly = lhs.poly.minkowski_sum(&rhs.poly)?;
-                let window = lhs.window.intersect(&rhs.window)?;
-                let d = window.at(&self.program.lattice(*out_lattice).lattice)?;
-                let mut entries = BTreeMap::new();
-                for k in points(&d)? {
-                    let x = self.ambient(*out_lattice, &k)?.to_f64_vec();
-                    entries.insert(
-                        k,
-                        Value::Complex(self.reconstruct(&lhs, &x)? * self.reconstruct(&rhs, &x)?),
-                    );
-                }
-                let fourier = PolyFourier::compile(&poly)?;
-                Value::Bandlimited(BandlimitedValue {
-                    poly,
-                    window,
-                    fourier,
-                    lattice: *out_lattice,
-                    samples: TableValue {
-                        lattice: *out_lattice,
-                        entries,
-                    },
-                })
+                self.multiply_fields(&lhs, &rhs, *out_lattice)?
             }
             _ => return Err(mismatch("bandlimited operation")),
         })
+    }
+
+    fn multiply_fields(
+        &self,
+        lhs: &BandlimitedValue,
+        rhs: &BandlimitedValue,
+        lattice: LatticeId,
+    ) -> EvalResult<Value> {
+        let poly = lhs.poly.minkowski_sum(&rhs.poly)?;
+        let window = lhs.window.intersect(&rhs.window)?;
+        let d = window.at(&self.program.lattice(lattice).lattice)?;
+        let mut entries = BTreeMap::new();
+        for k in points(&d)? {
+            let x = self.ambient(lattice, &k)?.to_f64_vec();
+            entries.insert(
+                k,
+                Value::Complex(self.reconstruct(lhs, &x)? * self.reconstruct(rhs, &x)?),
+            );
+        }
+        let fourier = PolyFourier::compile(&poly)?;
+        Ok(Value::Bandlimited(BandlimitedValue {
+            poly,
+            window,
+            fourier,
+            lattice,
+            samples: TableValue { lattice, entries },
+        }))
     }
 
     fn field(&mut self, expr: &Expr, params: &Params, env: &Env) -> EvalResult<BandlimitedValue> {
@@ -1076,10 +1193,7 @@ fn integer_coords(k: &RatVec) -> EvalResult<Vec<i64>> {
             if !r.is_integer() {
                 return Err(EvalError::OutOfBounds(Vec::new()));
             }
-            r.num()
-                .to_string()
-                .parse()
-                .map_err(|_| invalid("lattice coordinate overflow"))
+            i64::try_from(r.num()).map_err(|_| invalid("lattice coordinate overflow"))
         })
         .collect()
 }

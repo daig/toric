@@ -86,7 +86,6 @@ pub(super) fn unary(program: &Program, op: UnaryOp, value: Value) -> EvalResult<
     })
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn binary(program: &Program, op: BinaryOp, lhs: Value, rhs: Value) -> EvalResult<Value> {
     use BinaryOp::*;
     use Value::*;
@@ -123,34 +122,8 @@ pub(super) fn binary(program: &Program, op: BinaryOp, lhs: Value, rhs: Value) ->
         }
         (Eq, a, b) => Bool(a == b),
         (Ne, a, b) => Bool(a != b),
-        (op, Int(a), Int(b)) => {
-            let result = match op {
-                Add => a.checked_add(b),
-                Sub => a.checked_sub(b),
-                Mul => a.checked_mul(b),
-                Div | Mod if b == 0 => return Err(EvalError::DivisionByZero),
-                Div => a.checked_div_euclid(b),
-                Mod => a.checked_rem_euclid(b),
-                Lt => return Ok(Bool(a < b)),
-                Le => return Ok(Bool(a <= b)),
-                Gt => return Ok(Bool(a > b)),
-                Ge => return Ok(Bool(a >= b)),
-                _ => return Err(mismatch("integer operator")),
-            };
-            Int(result.ok_or_else(|| invalid("integer overflow"))?)
-        }
-        (op, Float(a), Float(b)) => match op {
-            Add => Float(a + b),
-            Sub => Float(a - b),
-            Mul => Float(a * b),
-            Div if b == 0.0 => return Err(EvalError::DivisionByZero),
-            Div => Float(a / b),
-            Lt => Bool(a < b),
-            Le => Bool(a <= b),
-            Gt => Bool(a > b),
-            Ge => Bool(a >= b),
-            _ => return Err(mismatch("float operator")),
-        },
+        (op, Int(a), Int(b)) => return integer_binary(op, a, b),
+        (op, Float(a), Float(b)) => return float_binary(op, a, b),
         (op, Complex(a), Complex(b)) => match op {
             Add => Complex(a + b),
             Sub => Complex(a - b),
@@ -203,6 +176,42 @@ pub(super) fn binary(program: &Program, op: BinaryOp, lhs: Value, rhs: Value) ->
             _ => return Err(mismatch("vector operator")),
         },
         _ => return Err(mismatch("binary operands")),
+    })
+}
+
+fn integer_binary(op: BinaryOp, a: i64, b: i64) -> EvalResult<Value> {
+    use BinaryOp::*;
+    use Value::{Bool, Int};
+    let result = match op {
+        Add => a.checked_add(b),
+        Sub => a.checked_sub(b),
+        Mul => a.checked_mul(b),
+        Div | Mod if b == 0 => return Err(EvalError::DivisionByZero),
+        Div => a.checked_div_euclid(b),
+        Mod => a.checked_rem_euclid(b),
+        Lt => return Ok(Bool(a < b)),
+        Le => return Ok(Bool(a <= b)),
+        Gt => return Ok(Bool(a > b)),
+        Ge => return Ok(Bool(a >= b)),
+        _ => return Err(mismatch("integer operator")),
+    };
+    Ok(Int(result.ok_or_else(|| invalid("integer overflow"))?))
+}
+
+fn float_binary(op: BinaryOp, a: f64, b: f64) -> EvalResult<Value> {
+    use BinaryOp::*;
+    use Value::{Bool, Float};
+    Ok(match op {
+        Add => Float(a + b),
+        Sub => Float(a - b),
+        Mul => Float(a * b),
+        Div if b == 0.0 => return Err(EvalError::DivisionByZero),
+        Div => Float(a / b),
+        Lt => Bool(a < b),
+        Le => Bool(a <= b),
+        Gt => Bool(a > b),
+        Ge => Bool(a >= b),
+        _ => return Err(mismatch("float operator")),
     })
 }
 

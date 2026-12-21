@@ -1,12 +1,9 @@
-#![allow(
-    clippy::many_single_char_names,
-    clippy::too_many_lines,
-    clippy::needless_pass_by_value
-)]
+#![allow(clippy::many_single_char_names, clippy::needless_pass_by_value)]
 use isl::Context;
 use poly_eval::*;
 use poly_geom::{AmbientSpace, Complex, Lattice, Rat, RatVec};
 use poly_ir::*;
+use std::collections::BTreeMap;
 
 fn function(
     p: &mut Program,
@@ -203,6 +200,11 @@ fn triangle_and_polynomial_sums() {
             }
         }
     }
+}
+
+#[test]
+fn polynomial_sums() {
+    let ctx = Context::new();
     let (mut p, s, l) = setup(1);
     let dom = DomExpr::PolyAtLattice {
         lattice: l,
@@ -321,9 +323,24 @@ fn coset_split() {
     assert_eq!(seen.len(), input.len());
 }
 
-#[test]
-fn hexagonal_sampling() {
-    let ctx = Context::new();
+fn add_field_evaluator(p: &mut Program, name: &str, ty: Ty, s: SpaceId) {
+    function(
+        p,
+        name,
+        vec![],
+        vec![
+            ArgDecl::new("f", ty),
+            ArgDecl::new("x", Ty::VecR { space: s, dim: 2 }),
+        ],
+        Ty::Complex,
+        Expr::new(ExprKind::BandlimitedEval {
+            field: Box::new(Expr::var("f")),
+            point: Box::new(Expr::var("x")),
+        }),
+    );
+}
+
+fn hexagonal_program() -> (Program, SpaceId, LatticeId, Vec<f64>) {
     let mut p = Program::new();
     let a2 = Lattice::hexagonal_a2();
     let dual = a2.dual().unwrap();
@@ -349,13 +366,6 @@ fn hexagonal_sampling() {
         .to_ambient_coords(&RatVec::from_ints(&[1, 0]))
         .unwrap()
         .to_f64_vec();
-    let shifted = |coords: &[f64]| {
-        coords
-            .iter()
-            .zip(&x0)
-            .map(|(x, y)| x - y)
-            .collect::<Vec<_>>()
-    };
     let x0_expr = Expr::new(ExprKind::VecLit {
         space: s,
         elements: x0.iter().copied().map(Expr::float).collect(),
@@ -404,22 +414,23 @@ fn hexagonal_sampling() {
             out_lattice: fine,
         }),
     );
-    for (name, ty) in [("eval", field_ty), ("eval_product", product_ty)] {
-        function(
-            &mut p,
-            name,
-            vec![],
-            vec![
-                ArgDecl::new("f", ty),
-                ArgDecl::new("x", Ty::VecR { space: s, dim: 2 }),
-            ],
-            Ty::Complex,
-            Expr::new(ExprKind::BandlimitedEval {
-                field: Box::new(Expr::var("f")),
-                point: Box::new(Expr::var("x")),
-            }),
-        );
-    }
+    add_field_evaluator(&mut p, "eval", field_ty, s);
+    add_field_evaluator(&mut p, "eval_product", product_ty, s);
+    (p, s, fine, x0)
+}
+
+#[test]
+fn hexagonal_sampling() {
+    let ctx = Context::new();
+    let a2 = Lattice::hexagonal_a2();
+    let (p, s, fine, x0) = hexagonal_program();
+    let shifted = |coords: &[f64]| {
+        coords
+            .iter()
+            .zip(&x0)
+            .map(|(x, y)| x - y)
+            .collect::<Vec<_>>()
+    };
     let mut eval = Evaluator::new(&ctx, &p);
     let field = eval.call("make", &[], &[]).unwrap();
     let kernel = poly_geom::PolyFourier::compile(&a2.voronoi_cell(&ctx).unwrap()).unwrap();
@@ -544,32 +555,36 @@ fn recurrence_demands_later_points() {
     let domain = box_dom(space, lattice, &[(0, 199)]);
     let terminal = box_dom(space, lattice, &[(199, 199)]);
     let earlier = DomExpr::Subtract(Box::new(domain.clone()), Box::new(terminal.clone()));
-    function(
-        &mut program,
-        "reverse",
-        vec![],
-        vec![],
-        table_ty(domain.clone(), Ty::Int),
-        Expr::new(ExprKind::RecTable {
-            name: "r".into(),
-            var: "i".into(),
-            elem_ty: Box::new(Ty::Int),
-            dom: Box::new(domain),
-            arms: vec![
-                (terminal, Expr::int(1)),
-                (
-                    earlier,
-                    Expr::binary(BinaryOp::Add, Expr::int(1), index("r", "i", &[1])),
-                ),
-            ],
-            layout: LayoutHint::Affine,
-            schedule_hint: None,
-        }),
-    );
+    let next = offset_map(&earlier, &domain, &[1]);
+    let mapped = aff_index(Expr::var("r"), &next, IndexExpr::var("i", 1));
     let ctx = Context::new();
-    let result = table(eval_function(&ctx, &program, "reverse", &[], &[]).unwrap());
-    for i in 0..200 {
-        assert_eq!(result.get(&[i]), Some(&Value::Int(200 - i)));
+    for (name, read) in [("reverse", index("r", "i", &[1])), ("mapped", mapped)] {
+        function(
+            &mut program,
+            name,
+            vec![],
+            vec![],
+            table_ty(domain.clone(), Ty::Int),
+            Expr::new(ExprKind::RecTable {
+                name: "r".into(),
+                var: "i".into(),
+                elem_ty: Box::new(Ty::Int),
+                dom: Box::new(domain.clone()),
+                arms: vec![
+                    (terminal.clone(), Expr::int(1)),
+                    (
+                        earlier.clone(),
+                        Expr::binary(BinaryOp::Add, Expr::int(1), read),
+                    ),
+                ],
+                layout: LayoutHint::Affine,
+                schedule_hint: None,
+            }),
+        );
+        let result = table(eval_function(&ctx, &program, name, &[], &[]).unwrap());
+        for i in 0..200 {
+            assert_eq!(result.get(&[i]), Some(&Value::Int(200 - i)));
+        }
     }
 }
 
@@ -1429,9 +1444,105 @@ fn lattice_invariants() {
     }
 }
 
-#[test]
-fn square_bandlimited_hilbert_space() {
-    use std::f64::consts::{PI, TAU};
+fn add_square_kernel(
+    p: &mut Program,
+    coarse: &Ty,
+    lattice: LatticeId,
+    poly: &PolyExpr,
+    window: &PolyExpr,
+) {
+    let samples = Expr::new(ExprKind::TableFor {
+        var: "k".into(),
+        dom: DomExpr::PolyAtLattice {
+            poly: window.clone(),
+            lattice,
+        },
+        layout: LayoutHint::Affine,
+        body: Box::new(Expr::new(ExprKind::FourierEval {
+            poly: poly.clone(),
+            inverse: true,
+            arg: Box::new(Expr::new(ExprKind::IndexToVecR("k".into()))),
+        })),
+    });
+    function(
+        p,
+        "make",
+        vec![],
+        vec![],
+        coarse.clone(),
+        Expr::new(ExprKind::BandlimitedMake {
+            poly: poly.clone(),
+            lattice,
+            window: window.clone(),
+            samples: Box::new(samples),
+        }),
+    );
+}
+
+fn field_inner(rhs: Expr) -> Expr {
+    Expr::new(ExprKind::BandlimitedInner {
+        lhs: Box::new(Expr::var("f")),
+        rhs: Box::new(rhs),
+    })
+}
+
+fn add_square_scalars(p: &mut Program, coarse: &Ty) {
+    let f = || Expr::var("f");
+    let scale = |c| {
+        Expr::new(ExprKind::BandlimitedScale {
+            scalar: Box::new(Expr::float(c)),
+            field: Box::new(f()),
+        })
+    };
+    for (name, ret, body) in [
+        ("norm", Ty::Float, Expr::unary(UnaryOp::Norm, f())),
+        ("energy", Ty::Complex, field_inner(f())),
+        (
+            "phase",
+            Ty::Complex,
+            field_inner(Expr::binary(BinaryOp::Mul, f(), Expr::complex(Complex::I))),
+        ),
+        (
+            "raw",
+            coarse.clone(),
+            Expr::binary(
+                BinaryOp::Sub,
+                Expr::binary(BinaryOp::Mul, Expr::int(2), f()),
+                Expr::binary(BinaryOp::Div, f(), Expr::int(2)),
+            ),
+        ),
+        (
+            "scaled",
+            coarse.clone(),
+            Expr::new(ExprKind::BandlimitedAdd {
+                lhs: Box::new(scale(2.0)),
+                rhs: Box::new(scale(0.5)),
+                subtract: true,
+            }),
+        ),
+        (
+            "zero",
+            coarse.clone(),
+            Expr::binary(BinaryOp::Add, f(), Expr::unary(UnaryOp::Neg, f())),
+        ),
+        (
+            "bad",
+            coarse.clone(),
+            Expr::binary(BinaryOp::Div, f(), Expr::int(0)),
+        ),
+    ] {
+        function(
+            p,
+            name,
+            vec![],
+            vec![ArgDecl::new("f", coarse.clone())],
+            ret,
+            body,
+        );
+    }
+}
+
+fn square_program() -> (Program, SpaceId) {
     let (mut p, space, lattice) = setup(2);
     let fine = p.add_lattice(
         "fine",
@@ -1466,39 +1577,9 @@ fn square_bandlimited_hilbert_space() {
         fine,
         &PolyExpr::Union(Box::new(poly.clone()), Box::new(shifted)),
     );
-    let samples = Expr::new(ExprKind::TableFor {
-        var: "k".into(),
-        dom: DomExpr::PolyAtLattice {
-            poly: window.clone(),
-            lattice,
-        },
-        layout: LayoutHint::Affine,
-        body: Box::new(Expr::new(ExprKind::FourierEval {
-            poly: poly.clone(),
-            inverse: true,
-            arg: Box::new(Expr::new(ExprKind::IndexToVecR("k".into()))),
-        })),
-    });
-    function(
-        &mut p,
-        "make",
-        vec![],
-        vec![],
-        coarse.clone(),
-        Expr::new(ExprKind::BandlimitedMake {
-            poly: poly.clone(),
-            lattice,
-            window: window.clone(),
-            samples: Box::new(samples),
-        }),
-    );
+    add_square_kernel(&mut p, &coarse, lattice, &poly, &window);
+    add_square_scalars(&mut p, &coarse);
     let f = || Expr::var("f");
-    let scale = |c| {
-        Expr::new(ExprKind::BandlimitedScale {
-            scalar: Box::new(Expr::float(c)),
-            field: Box::new(f()),
-        })
-    };
     let resample = |field, out_lattice| {
         Expr::new(ExprKind::BandlimitedResample {
             field: Box::new(field),
@@ -1511,48 +1592,7 @@ fn square_bandlimited_hilbert_space() {
             shift: shift.clone(),
         })
     };
-    let inner = |rhs| {
-        Expr::new(ExprKind::BandlimitedInner {
-            lhs: Box::new(f()),
-            rhs: Box::new(rhs),
-        })
-    };
     for (name, ret, body) in [
-        ("norm", Ty::Float, Expr::unary(UnaryOp::Norm, f())),
-        ("energy", Ty::Complex, inner(f())),
-        (
-            "phase",
-            Ty::Complex,
-            inner(Expr::binary(BinaryOp::Mul, f(), Expr::complex(Complex::I))),
-        ),
-        (
-            "raw",
-            coarse.clone(),
-            Expr::binary(
-                BinaryOp::Sub,
-                Expr::binary(BinaryOp::Mul, Expr::int(2), f()),
-                Expr::binary(BinaryOp::Div, f(), Expr::int(2)),
-            ),
-        ),
-        (
-            "scaled",
-            coarse.clone(),
-            Expr::new(ExprKind::BandlimitedAdd {
-                lhs: Box::new(scale(2.0)),
-                rhs: Box::new(scale(0.5)),
-                subtract: true,
-            }),
-        ),
-        (
-            "zero",
-            coarse.clone(),
-            Expr::binary(BinaryOp::Add, f(), Expr::unary(UnaryOp::Neg, f())),
-        ),
-        (
-            "bad",
-            coarse.clone(),
-            Expr::binary(BinaryOp::Div, f(), Expr::int(0)),
-        ),
         ("fine", fine_ty.clone(), resample(f(), fine)),
         ("shift", alias_ty.clone(), resample(modulate(f()), alias)),
     ] {
@@ -1566,7 +1606,7 @@ fn square_bandlimited_hilbert_space() {
         );
     }
     for (name, ret, body) in [
-        ("cross", Ty::Complex, inner(Expr::var("g"))),
+        ("cross", Ty::Complex, field_inner(Expr::var("g"))),
         (
             "combined",
             combined.clone(),
@@ -1597,22 +1637,15 @@ fn square_bandlimited_hilbert_space() {
         mod_ty,
         modulate(f()),
     );
-    for (name, ty) in [("eval", coarse), ("eval_both", combined)] {
-        function(
-            &mut p,
-            name,
-            vec![],
-            vec![
-                ArgDecl::new("f", ty),
-                ArgDecl::new("x", Ty::VecR { space, dim: 2 }),
-            ],
-            Ty::Complex,
-            Expr::new(ExprKind::BandlimitedEval {
-                field: Box::new(f()),
-                point: Box::new(Expr::var("x")),
-            }),
-        );
-    }
+    add_field_evaluator(&mut p, "eval", coarse, space);
+    add_field_evaluator(&mut p, "eval_both", combined, space);
+    (p, space)
+}
+
+#[test]
+fn square_bandlimited_hilbert_space() {
+    use std::f64::consts::{PI, TAU};
+    let (p, space) = square_program();
     let ctx = Context::new();
     let mut eval = Evaluator::new(&ctx, &p);
     let args = [eval.call("make", &[], &[]).unwrap()];
@@ -1907,4 +1940,638 @@ fn assertions_report_spans_and_continue_after_failures() {
     }
     eval_test_with_max_ops(&ctx, &p, 7, 0).unwrap();
     assert!(Evaluator::new(&ctx, &p).eval_test(p.tests.len()).is_err());
+}
+
+// Build these programs directly in the IR so the reference interpreter is
+// tested independently of syntax lowering and code generation.
+fn quasi(source: &DomExpr, target: &DomExpr, outputs: Vec<PresburgerExpr>) -> AffExpr {
+    AffExpr::QuasiAffine {
+        source: source.clone().into(),
+        target: target.clone().into(),
+        param_names: vec![],
+        outputs,
+        mode: AffCoordMode::Component,
+    }
+}
+
+fn offset_map(source: &DomExpr, target: &DomExpr, delta: &[i64]) -> AffExpr {
+    use PresburgerExpr::{Add, Const, Coord};
+    let outputs = delta
+        .iter()
+        .enumerate()
+        .map(|(axis, &d)| Add(Coord(axis).into(), Const(Rat::from_int(d)).into()))
+        .collect();
+    quasi(source, target, outputs)
+}
+
+fn aff_apply(aff: &AffExpr, arg: IndexExpr) -> Expr {
+    Expr::new(ExprKind::AffApply {
+        aff: aff.clone().into(),
+        arg,
+    })
+}
+
+fn aff_index(table: Expr, aff: &AffExpr, index: IndexExpr) -> Expr {
+    Expr::new(ExprKind::AffIndex {
+        table: table.into(),
+        aff: aff.clone().into(),
+        index,
+    })
+}
+
+fn tabulate(var: &str, dom: &DomExpr, body: Expr) -> Expr {
+    Expr::new(ExprKind::TableFor {
+        var: var.into(),
+        dom: dom.clone(),
+        body: body.into(),
+        layout: LayoutHint::Affine,
+    })
+}
+
+// Check both directions at every source point. Give each destination its own
+// tag so the lookup is checked independently of the returned Index value.
+fn assert_bijection(
+    program: &Program,
+    aff: &AffExpr,
+    lattices: (LatticeId, LatticeId),
+    pairs: &[(Vec<i64>, Vec<i64>)],
+) {
+    let ctx = Context::new();
+    for inverse in [false, true] {
+        let mut p = program.clone();
+        let (map, src, dst) = if inverse {
+            (AffExpr::Inverse(aff.clone().into()), lattices.1, lattices.0)
+        } else {
+            (aff.clone(), lattices.0, lattices.1)
+        };
+        let (source, target) = p.aff_endpoints(&map);
+        let arg = IndexExpr::var("x", p.lattice(src).lattice.dim());
+        let body = Expr::new(ExprKind::Tuple(vec![
+            aff_apply(&map, arg.clone()),
+            aff_index(Expr::var("tags"), &map, arg),
+        ]));
+        function(
+            &mut p,
+            "map",
+            vec![],
+            vec![ArgDecl::new("tags", table_ty(target.clone(), Ty::Int))],
+            table_ty(source.clone(), Ty::Tuple(vec![Ty::Index(target), Ty::Int])),
+            tabulate("x", &source, body),
+        );
+        let mut tags = TableValue {
+            lattice: dst,
+            entries: BTreeMap::new(),
+        };
+        let mut expected = TableValue {
+            lattice: src,
+            entries: BTreeMap::new(),
+        };
+        for (i, (a, b)) in pairs.iter().enumerate() {
+            let (x, y) = if inverse { (b, a) } else { (a, b) };
+            let ambient = p
+                .lattice(dst)
+                .lattice
+                .to_ambient_coords(&RatVec::from_ints(y))
+                .unwrap();
+            let point = Value::Index {
+                lattice: dst,
+                lattice_coords: y.clone(),
+                ambient_coords: ambient.to_f64_vec(),
+            };
+            let tag = Value::Int(10 + i as i64);
+            tags.entries.insert(y.clone(), tag.clone());
+            expected
+                .entries
+                .insert(x.clone(), Value::Tuple(vec![point, tag]));
+        }
+        let result = eval_function(&ctx, &p, "map", &[], &[Value::Table(tags)]).unwrap();
+        assert_eq!(table(result), expected, "inverse = {inverse}");
+    }
+}
+
+fn tiling(p: &mut Program, s: SpaceId, line: LatticeId) -> (SpaceId, LatticeId, AffExpr) {
+    use PresburgerExpr::{Coord, Div, Mod};
+    let plane = p.add_space("R2", AmbientSpace::euclidean(2));
+    let grid = p.add_lattice("Z2", plane, Lattice::standard(p.space(plane).space.clone()));
+    let map = quasi(
+        &box_dom(s, line, &[(0, 11)]),
+        &box_dom(plane, grid, &[(0, 2), (0, 3)]),
+        vec![Div(Coord(0).into(), 4), Mod(Coord(0).into(), 4)],
+    );
+    (plane, grid, map)
+}
+
+#[test]
+fn cute_tiling_and_inverse() {
+    let (mut p, s, line) = setup(1);
+    let (_, grid, map) = tiling(&mut p, s, line);
+    let pairs = (0..12)
+        .map(|i| (vec![i], vec![i / 4, i % 4]))
+        .collect::<Vec<_>>();
+    assert_bijection(&p, &map, (line, grid), &pairs);
+}
+
+#[test]
+fn piecewise_toroidal_wrap_east_and_inverse() {
+    let (mut p, s, l) = setup(2);
+    let grid = box_dom(s, l, &[(0, 3), (0, 2)]);
+    let left = box_dom(s, l, &[(0, 2), (0, 2)]);
+    let edge = box_dom(s, l, &[(3, 3), (0, 2)]);
+    let wrap = AffExpr::Piecewise {
+        source: grid.clone().into(),
+        target: grid.clone().into(),
+        arms: vec![
+            (left.clone(), offset_map(&left, &grid, &[1, 0])),
+            (edge.clone(), offset_map(&edge, &grid, &[-3, 0])),
+        ],
+    };
+    let id = p.add_aff("wrap_east", vec![], grid.clone(), grid, wrap);
+    let east = AffExpr::Ref {
+        id,
+        param_args: vec![],
+    };
+    let pairs = (0..4)
+        .flat_map(|i| (0..3).map(move |j| (vec![i, j], vec![(i + 1) % 4, j])))
+        .collect::<Vec<_>>();
+    assert_bijection(&p, &east, (l, l), &pairs);
+}
+
+fn components(p: &Program, lattice: LatticeId, ambient: &RatVec) -> Vec<i64> {
+    p.lattice(lattice)
+        .lattice
+        .to_lattice_coords(ambient)
+        .unwrap()
+        .as_slice()
+        .iter()
+        .map(|x| {
+            assert!(x.is_integer());
+            i64::try_from(x.num()).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn nonstandard_lattice_components_and_ambient_half_shifts() {
+    use PresburgerExpr::{Add, Const, Coord};
+    let (mut p, s, z) = setup(2);
+    let l2 = p.add_lattice(
+        "L2",
+        s,
+        Lattice::from_int_cols(p.space(s).space.clone(), &[&[1, 1], &[1, 4]]).unwrap(),
+    );
+    let src = box_dom(s, z, &[(0, 1), (0, 1)]);
+    // Component identity changes the physical point on this index-three lattice.
+    let map =
+        AffExpr::OntoImage(quasi(&src, &DomExpr::Universe(l2), vec![Coord(0), Coord(1)]).into());
+    let pairs = [[0, 0], [0, 1], [1, 0], [1, 1]].map(|k| (k.to_vec(), k.to_vec()));
+    assert_bijection(&p, &map, (z, l2), &pairs);
+
+    let (mut p, s, z) = setup(3);
+    let bcc = p.add_lattice("BCC", s, Lattice::bcc_3d());
+    let src = box_dom(s, z, &[(0, 1); 3]);
+    let half = Rat::new(1, 2);
+    let map = AffExpr::OntoImage(
+        AffExpr::QuasiAffine {
+            source: src.into(),
+            target: DomExpr::Universe(bcc).into(),
+            param_names: vec![],
+            outputs: (0..3)
+                .map(|axis| Add(Coord(axis).into(), Const(half.clone()).into()))
+                .collect(),
+            mode: AffCoordMode::Ambient,
+        }
+        .into(),
+    );
+    let shift = RatVec::new(vec![half; 3]);
+    let pairs = (0..8)
+        .map(|i| {
+            let x = vec![i & 1, (i >> 1) & 1, i >> 2];
+            let y = RatVec::from_ints(&x).add(&shift).unwrap();
+            (x, components(&p, bcc, &y))
+        })
+        .collect::<Vec<_>>();
+    assert_bijection(&p, &map, (z, bcc), &pairs);
+}
+
+// Compare the exact keys, the first moment and the cardinality across consumers.
+fn check_domain(program: &Program, dom: &DomExpr, lattice: LatticeId, points: Vec<Vec<i64>>) {
+    let mut p = program.clone();
+    let moment = coord("p", 0);
+    let body = Expr::new(ExprKind::Tuple(vec![
+        tabulate("p", dom, moment.clone()),
+        Expr::new(ExprKind::Sum {
+            var: "p".into(),
+            dom: dom.clone(),
+            body: moment.clone().into(),
+        }),
+        Expr::new(ExprKind::ClosedSum {
+            var: "p".into(),
+            dom: dom.clone(),
+            body: moment.into(),
+        }),
+        Expr::new(ExprKind::Card(dom.clone())),
+    ]));
+    function(
+        &mut p,
+        "measure",
+        vec![],
+        vec![],
+        Ty::Tuple(vec![
+            table_ty(dom.clone(), Ty::Int),
+            Ty::Int,
+            Ty::Int,
+            Ty::Int,
+        ]),
+        body,
+    );
+    let sum = Value::Int(points.iter().map(|k| k[0]).sum());
+    let count = Value::Int(points.len() as i64);
+    let entries = points
+        .into_iter()
+        .map(|k| {
+            let value = Value::Int(k[0]);
+            (k, value)
+        })
+        .collect();
+    let expected = Value::Table(TableValue { lattice, entries });
+    assert_eq!(
+        eval_function(&Context::new(), &p, "measure", &[], &[]).unwrap(),
+        Value::Tuple(vec![expected, sum.clone(), sum, count])
+    );
+}
+
+#[test]
+fn tiling_image_and_preimage_choose_the_result_lattice() {
+    let (mut p, s, line) = setup(1);
+    let (plane, grid, aff) = tiling(&mut p, s, line);
+    let image = DomExpr::Image {
+        aff: aff.clone().into(),
+        dom: box_dom(s, line, &[(3, 8)]).into(),
+    };
+    check_domain(
+        &p,
+        &image,
+        grid,
+        (3..=8).map(|i| vec![i / 4, i % 4]).collect(),
+    );
+    let preimage = DomExpr::Preimage {
+        aff: aff.into(),
+        dom: box_dom(plane, grid, &[(0, 2), (1, 2)]).into(),
+    };
+    check_domain(
+        &p,
+        &preimage,
+        line,
+        [1, 2, 5, 6, 9, 10].map(|i| vec![i]).into(),
+    );
+}
+
+#[test]
+fn stencil_halo_from_neighbor_images() {
+    let (p, s, l) = setup(2);
+    let tile = box_dom(s, l, &[(0, 4), (0, 2)]);
+    let images = [[0, 1], [0, -1], [1, 0], [-1, 0]].map(|delta| DomExpr::Image {
+        aff: offset_map(&tile, &DomExpr::Universe(l), &delta).into(),
+        dom: tile.clone().into(),
+    });
+    let neighbors = images
+        .into_iter()
+        .reduce(|a, b| DomExpr::Union(a.into(), b.into()))
+        .unwrap();
+    let halo = DomExpr::Subtract(neighbors.into(), tile.into());
+    let horizontal = (0..5).flat_map(|i| [vec![i, -1], vec![i, 3]]);
+    let vertical = (0..3).flat_map(|j| [vec![-1, j], vec![5, j]]);
+    check_domain(&p, &halo, l, horizontal.chain(vertical).collect());
+}
+
+#[test]
+fn recurrence_through_mapped_neighbors() {
+    let (mut p, s, l) = setup(2);
+    let grid = box_dom(s, l, &[(0, 5); 2]);
+    let interior = box_dom(s, l, &[(1, 5); 2]);
+    let boundary = DomExpr::Subtract(grid.clone().into(), interior.clone().into());
+    let mut neighbor = |name: &str, delta: &[i64]| {
+        let shift = offset_map(&interior, &grid, delta);
+        let id = p.add_aff(name, vec![], interior.clone(), grid.clone(), shift);
+        let aff = AffExpr::Ref {
+            id,
+            param_args: vec![],
+        };
+        aff_index(Expr::var("dp"), &aff, IndexExpr::var("p", 2))
+    };
+    let mapped = Expr::binary(
+        BinaryOp::Add,
+        neighbor("west", &[-1, 0]),
+        neighbor("south", &[0, -1]),
+    );
+    let direct = Expr::binary(
+        BinaryOp::Add,
+        index("dp", "p", &[-1, 0]),
+        index("dp", "p", &[0, -1]),
+    );
+    let cycle = aff_index(
+        Expr::var("dp"),
+        &AffExpr::Identity(interior.clone().into()),
+        IndexExpr::var("p", 2),
+    );
+    for (name, body) in [("direct", direct), ("mapped", mapped), ("cycle", cycle)] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            table_ty(grid.clone(), Ty::Int),
+            Expr::new(ExprKind::RecTable {
+                name: "dp".into(),
+                var: "p".into(),
+                elem_ty: Ty::Int.into(),
+                dom: grid.clone().into(),
+                arms: vec![(boundary.clone(), Expr::int(1)), (interior.clone(), body)],
+                layout: LayoutHint::Affine,
+                schedule_hint: None,
+            }),
+        );
+    }
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    let actual = table(eval.call("mapped", &[], &[]).unwrap());
+    assert_eq!(actual, table(eval.call("direct", &[], &[]).unwrap()));
+    assert_eq!(actual.get(&[5, 5]), Some(&Value::Int(252)));
+    assert!(
+        matches!(eval.call("cycle", &[], &[]), Err(EvalError::CyclicRecurrence(name)) if name == "dp")
+    );
+}
+
+#[test]
+fn oscillatory_closed_sum_hoists_aff_index() {
+    let (mut p, s, l) = setup(1);
+    let dom = DomExpr::PolyAtLattice {
+        lattice: l,
+        poly: PolyExpr::ParamBox {
+            space: s,
+            bounds: vec![(ParamAff::constant(0), ParamAff::var("N"))],
+            half_open: true,
+        },
+    };
+    let keys = box_dom(s, l, &[(1, 3)]);
+    let shift = offset_map(&box_dom(s, l, &[(0, 2)]), &keys, &[1]);
+    let coefficient = aff_index(
+        Expr::var("weights"),
+        &shift,
+        IndexExpr::constant(RatVec::from_ints(&[1])),
+    );
+    let phase = Expr::binary(
+        BinaryOp::Mul,
+        Expr::float(std::f64::consts::FRAC_PI_2),
+        Expr::unary(UnaryOp::IntToFloat, coord("i", 0)),
+    );
+    let body = Expr::binary(
+        BinaryOp::Mul,
+        coefficient.clone(),
+        Expr::unary(UnaryOp::ExpI, phase),
+    );
+    let arg = ArgDecl::new("weights", table_ty(keys, Ty::Float));
+    function(
+        &mut p,
+        "wave",
+        vec![ParamDecl::new("N")],
+        vec![arg.clone()],
+        Ty::Complex,
+        Expr::new(ExprKind::ClosedSum {
+            var: "i".into(),
+            dom,
+            body: body.into(),
+        }),
+    );
+    // With no iterations, the result type must come from both fields of
+    // the (mapped index, weight) pair without evaluating either expression.
+    let point = aff_apply(&shift, IndexExpr::var("i", 1));
+    let pair = Expr::new(ExprKind::Tuple(vec![point, coefficient]));
+    function(
+        &mut p,
+        "empty",
+        vec![],
+        vec![arg],
+        Ty::Float,
+        Expr::new(ExprKind::Sum {
+            var: "i".into(),
+            dom: DomExpr::Empty(l),
+            body: Expr::new(ExprKind::TupleField(pair.into(), 1)).into(),
+        }),
+    );
+    let ctx = Context::new();
+    let args = [Value::Table(TableValue {
+        lattice: l,
+        entries: [
+            (vec![1], Value::Float(1.)),
+            (vec![2], Value::Float(3.25)),
+            (vec![3], Value::Float(7.)),
+        ]
+        .into(),
+    })];
+    assert_eq!(
+        eval_function(&ctx, &p, "empty", &[], &args).unwrap(),
+        Value::Float(0.)
+    );
+    oscillatory::reference(&ctx, &p, "wave", &[10], &args);
+    // Full periods cancel, leaving only the first sample. The operation
+    // quota rules out falling back to a fresh table lookup at each point.
+    let result = eval_function_with_max_ops(&ctx, &p, "wave", &[100_001], &args, 100_000).unwrap();
+    assert!((complex(result) - Complex::from_real(3.25)).norm() < 1e-9);
+}
+
+#[test]
+fn named_morphism_specializes_callee_arguments_and_declared_target() {
+    use PresburgerExpr::{Add, Coord, Param};
+    let (mut p, s, l) = setup(1);
+    let source = box_dom(s, l, &[(0, 3)]);
+    let target_id = p.add_dom_constrained(
+        "range",
+        l,
+        vec![ParamDecl::new("start")],
+        vec![ParamConstraint::le("start", 9)],
+        DomExpr::PolyAtLattice {
+            lattice: l,
+            poly: PolyExpr::ParamBox {
+                space: s,
+                bounds: vec![(
+                    ParamAff::var("start"),
+                    ParamAff::new(vec![("start".into(), 1)], 3),
+                )],
+                half_open: false,
+            },
+        },
+    );
+    let target = DomExpr::Ref {
+        id: target_id,
+        param_args: vec![ParamAff::var("k")],
+    };
+    let id = p.add_aff_constrained(
+        "shift",
+        vec![ParamDecl::new("k")],
+        vec![ParamConstraint::ge("k", 1)],
+        source.clone(),
+        target,
+        AffExpr::QuasiAffine {
+            source: source.clone().into(),
+            target: DomExpr::Universe(l).into(),
+            param_names: vec!["k".into()],
+            outputs: vec![Add(Coord(0).into(), Param("k".into()).into())],
+            mode: AffCoordMode::Component,
+        },
+    );
+    let shift = AffExpr::Ref {
+        id,
+        param_args: vec![ParamAff::new(vec![("n".into(), 2)], 1)],
+    };
+    let forward = aff_apply(&shift, IndexExpr::constant(RatVec::from_ints(&[2])));
+    // Inverting is valid only after narrowing the literal's target to the
+    // declaration. The table expression is computed directly at the lookup.
+    let mut arg = IndexExpr::constant(RatVec::from_ints(&[3]));
+    arg.param_terms.push(("n".into(), RatVec::from_ints(&[2])));
+    let read = aff_index(
+        tabulate("i", &source, coord("i", 0)),
+        &AffExpr::Inverse(shift.clone().into()),
+        arg,
+    );
+    let ty = Ty::Tuple(vec![Ty::Index(p.aff_endpoints(&shift).1), Ty::Int]);
+    function(
+        &mut p,
+        "map",
+        vec![ParamDecl::new("n")],
+        vec![],
+        ty,
+        Expr::new(ExprKind::Tuple(vec![forward, read])),
+    );
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    for n in [0, 4, 1] {
+        let k = 2 * n + 3;
+        let point = Value::Index {
+            lattice: l,
+            lattice_coords: vec![k],
+            ambient_coords: vec![k as f64],
+        };
+        assert_eq!(
+            eval.call("map", &[n], &[]).unwrap(),
+            Value::Tuple(vec![point, Value::Int(2)])
+        );
+    }
+    for n in [-1, 5] {
+        assert!(matches!(
+            eval.call("map", &[n], &[]),
+            Err(EvalError::ParamConstraintViolated(_))
+        ));
+    }
+}
+
+#[test]
+fn composed_restricted_morphism_checks_endpoints() {
+    use PresburgerExpr::{Coord, Scale};
+    let (mut p, s, l) = setup(1);
+    let src = box_dom(s, l, &[(0, 2)]);
+    let dst = box_dom(s, l, &[(2, 6)]);
+    let all = DomExpr::Universe(l);
+    let first = AffExpr::Restrict {
+        aff: offset_map(&all, &all, &[1]).into(),
+        subdomain: src.clone().into(),
+    };
+    let second = quasi(&all, &all, vec![Scale(Rat::from_int(2), Coord(0).into())]);
+    let composed = AffExpr::Then(first.into(), second.into());
+    let map = AffExpr::WithTarget {
+        aff: composed.clone().into(),
+        target: dst.clone().into(),
+    };
+    let pair = (0..=2)
+        .map(|i| (vec![i], vec![2 * (i + 1)]))
+        .collect::<Vec<_>>();
+    assert_bijection(&p, &AffExpr::OntoImage(map.into()), (l, l), &pair);
+
+    let wrong_source = p.add_aff("wrong_source", vec![], all.clone(), dst, composed.clone());
+    let wrong_target = p.add_aff("wrong_target", vec![], src.clone(), src, composed);
+    for (name, id) in [
+        ("bad_source", wrong_source),
+        ("bad_target", wrong_target),
+        ("unknown", AffId(99)),
+    ] {
+        let aff = AffExpr::Ref {
+            id,
+            param_args: vec![],
+        };
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            Ty::Index(all.clone()),
+            aff_apply(&aff, IndexExpr::constant(RatVec::zeros(1))),
+        );
+    }
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    assert!(
+        matches!(eval.call("bad_source", &[], &[]), Err(EvalError::InvalidArgs(msg)) if msg.contains("source"))
+    );
+    assert!(matches!(
+        eval.call("bad_target", &[], &[]),
+        Err(EvalError::Geom(_))
+    ));
+    assert!(
+        matches!(eval.call("unknown", &[], &[]), Err(EvalError::InvalidArgs(msg)) if msg == "unknown morphism")
+    );
+}
+
+#[test]
+fn domain_and_morphism_share_the_recursion_limit() {
+    let (mut p, s, l) = setup(1);
+    let singleton = box_dom(s, l, &[(0, 0)]);
+    let mut deep = singleton.clone();
+    for _ in 0..256 {
+        let id = p.add_dom("alias", l, vec![], deep);
+        deep = DomExpr::Ref {
+            id,
+            param_args: vec![],
+        };
+    }
+    // Adding one more edge takes the leaf from depth 256 to depth 257.
+    let too_deep = DomExpr::Image {
+        aff: AffExpr::Identity(singleton.clone().into()).into(),
+        dom: deep.clone().into(),
+    };
+    let id = p.add_aff(
+        "cycle",
+        vec![],
+        singleton.clone(),
+        singleton.clone(),
+        AffExpr::Identity(singleton.clone().into()),
+    );
+    let cycle = DomExpr::Preimage {
+        aff: AffExpr::Ref {
+            id,
+            param_args: vec![],
+        }
+        .into(),
+        dom: singleton.into(),
+    };
+    // The recursive edge is in the declared source, before the body is resolved.
+    p.affs[id.0].source = cycle.clone();
+    for (name, dom) in [("allowed", deep), ("deep", too_deep), ("cycle", cycle)] {
+        function(
+            &mut p,
+            name,
+            vec![],
+            vec![],
+            Ty::Int,
+            Expr::new(ExprKind::Card(dom)),
+        );
+    }
+    let ctx = Context::new();
+    let mut eval = Evaluator::new(&ctx, &p);
+    assert_eq!(eval.call("allowed", &[], &[]).unwrap(), Value::Int(1));
+    for name in ["deep", "cycle"] {
+        assert!(
+            matches!(eval.call(name, &[], &[]), Err(EvalError::InvalidArgs(msg))
+            if msg == "recursive domain or morphism definition")
+        );
+    }
 }

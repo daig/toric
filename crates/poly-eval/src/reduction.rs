@@ -163,9 +163,21 @@ impl Evaluator<'_> {
                 });
             }
         }
+        self.enumerate_sum(var, lattice, &dom, body, params, env)
+    }
+
+    fn enumerate_sum(
+        &mut self,
+        var: &str,
+        lattice: poly_ir::LatticeId,
+        dom: &Dom,
+        body: &Expr,
+        params: &Params,
+        env: &Env,
+    ) -> EvalResult<Value> {
         let mut inner = env.clone();
         let mut total = None;
-        for k in points(&dom)? {
+        for k in points(dom)? {
             bind(&mut inner, var, self.index_value(lattice, &k)?);
             let v = self.eval(body, params, &inner)?;
             total = Some(match total {
@@ -339,46 +351,18 @@ impl Evaluator<'_> {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(super) fn expr_ty(&self, expr: &Expr, env: &Env) -> Option<Ty> {
         use ExprKind::*;
         Some(match &expr.kind {
-            CosetLit { coset, .. } | CosetZero(coset) | CosetProject { coset, .. } => {
-                Ty::Coset(*coset)
-            }
-            CosetToVecR(e) => {
-                let Ty::Coset(id) = self.expr_ty(e, env)? else {
-                    return None;
-                };
-                self.coset_vec_ty(id)
-            }
-            CosetFor { var, coset, body }
-            | CosetRuntimeSum { var, coset, body }
-            | CosetStaticSum { var, coset, body } => {
-                let mut inner = env.clone();
-                inner.insert(
-                    var.clone(),
-                    Binding::Value(
-                        Rc::new(Value::Tuple(vec![])),
-                        Some(Rc::new(Ty::Coset(*coset))),
-                    ),
-                );
-                let ty = self.expr_ty(body, &inner)?;
-                if matches!(expr.kind, CosetFor { .. }) {
-                    Ty::CosetTable {
-                        coset: *coset,
-                        elem: Box::new(ty),
-                    }
-                } else {
-                    ty
-                }
-            }
-            CosetIndex { table, .. } => {
-                let Ty::CosetTable { elem, .. } = self.expr_ty(table, env)? else {
-                    return None;
-                };
-                *elem
-            }
+            CosetLit { .. }
+            | CosetZero(_)
+            | CosetProject { .. }
+            | CosetToVecR(_)
+            | CosetFor { .. }
+            | CosetRuntimeSum { .. }
+            | CosetStaticSum { .. }
+            | CosetIndex { .. }
+            | IndexToVecR(_) => self.coordinate_ty(expr, env)?,
             CosetOrder(_)
             | IntLit(_)
             | ParamRef(_)
@@ -406,45 +390,7 @@ impl Evaluator<'_> {
                 space: *space,
                 dim: elements.len(),
             },
-            Unary(op, e) => match op {
-                UnaryOp::ExpI | UnaryOp::FloatToComplex | UnaryOp::Conj => Ty::Complex,
-                UnaryOp::IntToFloat
-                | UnaryOp::Re
-                | UnaryOp::Im
-                | UnaryOp::Norm
-                | UnaryOp::NormSq
-                | UnaryOp::Sin
-                | UnaryOp::Cos
-                | UnaryOp::Sqrt => Ty::Float,
-                UnaryOp::Not => Ty::Bool,
-                _ => self.expr_ty(e, env)?,
-            },
-            BoolLit(_)
-            | Binary(
-                BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::And
-                | BinaryOp::Or,
-                _,
-                _,
-            ) => Ty::Bool,
-            Binary(
-                BinaryOp::VecScale | BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
-                a,
-                b,
-            ) => match (self.expr_ty(a, env)?, self.expr_ty(b, env)?) {
-                (a @ Ty::Bandlimited { .. }, b @ Ty::Bandlimited { .. }) => field_sum_ty(a, b)?,
-                (v @ (Ty::Bandlimited { .. } | Ty::VecR { .. }), _)
-                | (_, v @ (Ty::Bandlimited { .. } | Ty::VecR { .. })) => v,
-                (Ty::Complex, _) | (_, Ty::Complex) => Ty::Complex,
-                (Ty::Float, _) | (_, Ty::Float) => Ty::Float,
-                (t, _) => t,
-            },
-            Binary(_, a, _) => self.expr_ty(a, env)?,
+            Unary(..) | BoolLit(_) | Binary(..) => self.operator_ty(expr, env)?,
             If { then_br, .. } => self.expr_ty(then_br, env)?,
             Sum { body, .. } | ClosedSum { body, .. } => self.expr_ty(body, env)?,
             FacetSum {
@@ -484,6 +430,139 @@ impl Evaluator<'_> {
                 };
                 items.get(*i)?.clone()
             }
+            TableFor { .. }
+            | TableMatch { .. }
+            | RecTable { .. }
+            | Index { .. }
+            | AffIndex { .. } => self.table_ty(expr, env)?,
+            LetParam { name, body, .. } => {
+                let mut inner = env.clone();
+                inner.remove(name);
+                self.expr_ty(body, &inner)?
+            }
+            BandlimitedScale { .. }
+            | BandlimitedAdd { .. }
+            | BandlimitedResample { .. }
+            | BandlimitedModulate { .. }
+            | BandlimitedMake { .. }
+            | BandlimitedSamples(_) => self.field_ty(expr, env)?,
+            AffApply { aff, .. } => Ty::Index(self.program.aff_endpoints(aff).1),
+            BandlimitedMulResample { .. } => return None,
+        })
+    }
+
+    fn coordinate_ty(&self, expr: &Expr, env: &Env) -> Option<Ty> {
+        use ExprKind::*;
+        Some(match &expr.kind {
+            CosetLit { coset, .. } | CosetZero(coset) | CosetProject { coset, .. } => {
+                Ty::Coset(*coset)
+            }
+            CosetToVecR(e) => {
+                let Ty::Coset(id) = self.expr_ty(e, env)? else {
+                    return None;
+                };
+                self.coset_vec_ty(id)
+            }
+            CosetFor { var, coset, body }
+            | CosetRuntimeSum { var, coset, body }
+            | CosetStaticSum { var, coset, body } => {
+                let mut inner = env.clone();
+                inner.insert(
+                    var.clone(),
+                    Binding::Value(
+                        Rc::new(Value::Tuple(vec![])),
+                        Some(Rc::new(Ty::Coset(*coset))),
+                    ),
+                );
+                let ty = self.expr_ty(body, &inner)?;
+                if matches!(expr.kind, CosetFor { .. }) {
+                    Ty::CosetTable {
+                        coset: *coset,
+                        elem: Box::new(ty),
+                    }
+                } else {
+                    ty
+                }
+            }
+            CosetIndex { table, .. } => {
+                let Ty::CosetTable { elem, .. } = self.expr_ty(table, env)? else {
+                    return None;
+                };
+                *elem
+            }
+            IndexToVecR(n) => {
+                if let Ty::Coset(id) = binding_ty(env.get(n)?)? {
+                    return Some(self.coset_vec_ty(id));
+                }
+                let Binding::Value(v, _) = env.get(n)? else {
+                    return None;
+                };
+                let Value::Index {
+                    lattice,
+                    ambient_coords,
+                    ..
+                } = v.as_ref()
+                else {
+                    return None;
+                };
+                Ty::VecR {
+                    space: self.program.lattice(*lattice).space,
+                    dim: ambient_coords.len(),
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    fn operator_ty(&self, expr: &Expr, env: &Env) -> Option<Ty> {
+        use ExprKind::*;
+        Some(match &expr.kind {
+            Unary(op, e) => match op {
+                UnaryOp::ExpI | UnaryOp::FloatToComplex | UnaryOp::Conj => Ty::Complex,
+                UnaryOp::IntToFloat
+                | UnaryOp::Re
+                | UnaryOp::Im
+                | UnaryOp::Norm
+                | UnaryOp::NormSq
+                | UnaryOp::Sin
+                | UnaryOp::Cos
+                | UnaryOp::Sqrt => Ty::Float,
+                UnaryOp::Not => Ty::Bool,
+                _ => self.expr_ty(e, env)?,
+            },
+            BoolLit(_)
+            | Binary(
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or,
+                _,
+                _,
+            ) => Ty::Bool,
+            Binary(
+                BinaryOp::VecScale | BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
+                a,
+                b,
+            ) => match (self.expr_ty(a, env)?, self.expr_ty(b, env)?) {
+                (a @ Ty::Bandlimited { .. }, b @ Ty::Bandlimited { .. }) => field_sum_ty(a, b)?,
+                (v @ (Ty::Bandlimited { .. } | Ty::VecR { .. }), _)
+                | (_, v @ (Ty::Bandlimited { .. } | Ty::VecR { .. })) => v,
+                (Ty::Complex, _) | (_, Ty::Complex) => Ty::Complex,
+                (Ty::Float, _) | (_, Ty::Float) => Ty::Float,
+                (t, _) => t,
+            },
+            Binary(_, a, _) => self.expr_ty(a, env)?,
+            _ => return None,
+        })
+    }
+
+    fn table_ty(&self, expr: &Expr, env: &Env) -> Option<Ty> {
+        use ExprKind::*;
+        Some(match &expr.kind {
             TableFor {
                 dom, body, layout, ..
             } => Ty::Table {
@@ -508,17 +587,19 @@ impl Evaluator<'_> {
                 elem: elem_ty.clone(),
                 layout: layout.clone(),
             },
-            Index { table, .. } => {
+            Index { table, .. } | AffIndex { table, .. } => {
                 let Ty::Table { elem, .. } = self.expr_ty(table, env)? else {
                     return None;
                 };
                 *elem
             }
-            LetParam { name, body, .. } => {
-                let mut inner = env.clone();
-                inner.remove(name);
-                self.expr_ty(body, &inner)?
-            }
+            _ => return None,
+        })
+    }
+
+    fn field_ty(&self, expr: &Expr, env: &Env) -> Option<Ty> {
+        use ExprKind::*;
+        Some(match &expr.kind {
             BandlimitedScale { field, .. } => self.expr_ty(field, env)?,
             BandlimitedAdd { lhs, rhs, .. } => {
                 field_sum_ty(self.expr_ty(lhs, env)?, self.expr_ty(rhs, env)?)?
@@ -577,27 +658,7 @@ impl Evaluator<'_> {
                     layout: poly_ir::LayoutHint::Affine,
                 }
             }
-            IndexToVecR(n) => {
-                if let Ty::Coset(id) = binding_ty(env.get(n)?)? {
-                    return Some(self.coset_vec_ty(id));
-                }
-                let Binding::Value(v, _) = env.get(n)? else {
-                    return None;
-                };
-                let Value::Index {
-                    lattice,
-                    ambient_coords,
-                    ..
-                } = v.as_ref()
-                else {
-                    return None;
-                };
-                Ty::VecR {
-                    space: self.program.lattice(*lattice).space,
-                    dim: ambient_coords.len(),
-                }
-            }
-            BandlimitedMulResample { .. } | AffApply { .. } | AffIndex { .. } => return None,
+            _ => return None,
         })
     }
 }

@@ -1,8 +1,9 @@
 use super::{
-    DiscreteBrion, Dom, DomExpr, EvalResult, Evaluator, LatticeId, NncPoly, Params, PolyExpr,
-    PolyFourier, Rat, RatVec, affine, param, parameters,
+    AffExpr, DiscreteBrion, Dom, DomExpr, EvalResult, Evaluator, LatticeId, NncPoly, ParamAff,
+    ParamConstraint, ParamDecl, Params, PolyExpr, PolyFourier, Rat, RatVec, affine, invalid, param,
+    parameters,
 };
-use poly_geom::{CosetGroup, HalfSpace, PresburgerExpr, PresburgerPred};
+use poly_geom::{CosetGroup, HalfSpace, Morphism, PresburgerExpr, PresburgerPred};
 use poly_ir::{CosetId, Program};
 
 pub(super) fn coset_group(program: &Program, id: CosetId) -> EvalResult<CosetGroup> {
@@ -11,6 +12,26 @@ pub(super) fn coset_group(program: &Program, id: CosetId) -> EvalResult<CosetGro
         program.lattice(def.superlattice).lattice.clone(),
         program.lattice(def.sublattice).lattice.clone(),
     )?)
+}
+
+fn callee_params(
+    decls: &[ParamDecl],
+    constraints: &[ParamConstraint],
+    args: &[ParamAff],
+    params: &Params,
+) -> EvalResult<Params> {
+    let values = args
+        .iter()
+        .map(|p| affine(p, params))
+        .collect::<EvalResult<Vec<_>>>()?;
+    parameters(decls, constraints, &values)
+}
+
+fn child_depth(depth: usize) -> EvalResult<usize> {
+    if depth > 256 {
+        return Err(invalid("recursive domain or morphism definition"));
+    }
+    Ok(depth + 1)
 }
 
 fn specialize_expr(expr: &mut PresburgerExpr, params: &Params) -> EvalResult<()> {
@@ -57,11 +78,8 @@ impl Evaluator<'_> {
             }
             Ref { id, param_args } => {
                 let def = self.program.poly(*id);
-                let values = param_args
-                    .iter()
-                    .map(|p| affine(p, params))
-                    .collect::<EvalResult<Vec<_>>>()?;
-                self.resolve_poly(&def.expr, &parameters(&def.params, &values)?)?
+                let args = callee_params(&def.params, &def.param_constraints, param_args, params)?;
+                self.resolve_poly(&def.expr, &args)?
             }
             Universe(s) => NncPoly::universe(self.ctx, space(*s)),
             Empty(s) => NncPoly::empty(self.ctx, space(*s)),
@@ -135,24 +153,133 @@ impl Evaluator<'_> {
             MinkowskiDiff(a, b) => resolve(a)?.minkowski_diff(&resolve(b)?)?,
         })
     }
+    pub(super) fn resolve_morphism(&self, expr: &AffExpr, params: &Params) -> EvalResult<Morphism> {
+        Ok(self
+            .resolve_geometry(Step::Aff(expr, 0), params)?
+            .morphism())
+    }
+
     pub(super) fn resolve_dom(
         &self,
         expr: &DomExpr,
         params: &Params,
     ) -> EvalResult<(LatticeId, Dom)> {
-        use DomExpr::*;
-        let resolve = |e| self.resolve_dom(e, params);
-        Ok(match expr {
-            ShiftCoset { var, .. } => {
-                return Err(super::invalid(&format!("unbound coset shift `{var}`")));
+        Ok(self.resolve_geometry(Step::Dom(expr, 0), params)?.domain())
+    }
+
+    // Domains and morphisms can refer to one another. Visit operands in order
+    // and build their parent last, without growing the native stack at each edge.
+    fn resolve_geometry<'a>(&'a self, root: Step<'a>, params: &Params) -> EvalResult<Operands> {
+        use Step::{Aff, Dom, FinishAff, FinishDom, LeaveScope};
+        use poly_ir::{AffExpr as A, DomExpr as D};
+        let mut work = vec![root];
+        let mut scopes = Vec::new();
+        let mut values = Operands::default();
+        while let Some(step) = work.pop() {
+            let args = scopes.last().unwrap_or(params);
+            match step {
+                LeaveScope => {
+                    scopes.pop();
+                }
+                FinishDom(expr) => {
+                    let d = self.build_domain(expr, args, &mut values)?;
+                    values.domains.push(d);
+                }
+                FinishAff(expr) => {
+                    let m = values.build_morphism(expr, args)?;
+                    values.morphisms.push(m);
+                }
+                Dom(expr, depth) => {
+                    let next = child_depth(depth)?;
+                    if let D::Ref { id, param_args } = expr {
+                        let Some(def) = self.program.doms.get(id.0) else {
+                            return Err(invalid("unknown domain"));
+                        };
+                        scopes.push(callee_params(
+                            &def.params,
+                            &def.param_constraints,
+                            param_args,
+                            args,
+                        )?);
+                        work.extend([LeaveScope, Dom(&def.expr, next)]);
+                        continue;
+                    }
+                    work.push(FinishDom(expr));
+                    match expr {
+                        D::Intersect(a, b) | D::Union(a, b) | D::Subtract(a, b) => {
+                            work.extend([Dom(b, next), Dom(a, next)]);
+                        }
+                        D::Sublattice { dom, .. } | D::Translate { dom, .. } => {
+                            work.push(Dom(dom, next));
+                        }
+                        D::Image { aff, dom } | D::Preimage { aff, dom } => {
+                            work.extend([Dom(dom, next), Aff(aff, next)]);
+                        }
+                        _ => {}
+                    }
+                }
+                Aff(expr, depth) => {
+                    let next = child_depth(depth)?;
+                    work.push(FinishAff(expr));
+                    match expr {
+                        A::Ref { id, param_args } => {
+                            let Some(def) = self.program.affs.get(id.0) else {
+                                return Err(invalid("unknown morphism"));
+                            };
+                            scopes.push(callee_params(
+                                &def.params,
+                                &def.param_constraints,
+                                param_args,
+                                args,
+                            )?);
+                            work.extend([
+                                LeaveScope,
+                                Aff(&def.expr, next),
+                                Dom(&def.target, next),
+                                Dom(&def.source, next),
+                            ]);
+                        }
+                        A::Identity(dom) => work.push(Dom(dom, next)),
+                        A::QuasiAffine { source, target, .. } => {
+                            work.extend([Dom(target, next), Dom(source, next)]);
+                        }
+                        A::Piecewise {
+                            source,
+                            target,
+                            arms,
+                        } => {
+                            for (d, a) in arms.iter().rev() {
+                                work.extend([Aff(a, next), Dom(d, next)]);
+                            }
+                            work.extend([Dom(target, next), Dom(source, next)]);
+                        }
+                        A::Then(a, b) => work.extend([Aff(b, next), Aff(a, next)]),
+                        A::Inverse(a) | A::OntoImage(a) => work.push(Aff(a, next)),
+                        A::Restrict {
+                            aff,
+                            subdomain: dom,
+                        }
+                        | A::WithTarget { aff, target: dom } => {
+                            work.extend([Dom(dom, next), Aff(aff, next)]);
+                        }
+                    }
+                }
             }
-            Ref { id, param_args } => {
-                let def = self.program.dom(*id);
-                let values = param_args
-                    .iter()
-                    .map(|p| affine(p, params))
-                    .collect::<EvalResult<Vec<_>>>()?;
-                self.resolve_dom(&def.expr, &parameters(&def.params, &values)?)?
+        }
+        Ok(values)
+    }
+
+    fn build_domain(
+        &self,
+        expr: &DomExpr,
+        params: &Params,
+        values: &mut Operands,
+    ) -> EvalResult<(LatticeId, Dom)> {
+        use DomExpr::*;
+        Ok(match expr {
+            Ref { .. } => unreachable!("references evaluate their definition directly"),
+            ShiftCoset { var, .. } => {
+                return Err(invalid(&format!("unbound coset shift `{var}`")));
             }
             Presburger { lattice, pred, .. } => {
                 let mut concrete = pred.clone();
@@ -167,8 +294,8 @@ impl Evaluator<'_> {
                     )?,
                 )
             }
-            Sublattice { dom, sublattice } => {
-                let (_, d) = resolve(dom)?;
+            Sublattice { sublattice, .. } => {
+                let (_, d) = values.domain();
                 (
                     *sublattice,
                     d.restrict_to_sublattice(&self.program.lattice(*sublattice).lattice)?,
@@ -187,27 +314,31 @@ impl Evaluator<'_> {
                 *l,
                 Dom::universe(self.ctx, self.program.lattice(*l).lattice.clone()),
             ),
-            Intersect(a, b) => {
-                let (l, d) = resolve(a)?;
-                (l, d.intersect(&resolve(b)?.1)?)
+            Intersect(..) | Union(..) | Subtract(..) => {
+                let (_, rhs) = values.domain();
+                let (lattice, lhs) = values.domain();
+                let d = match expr {
+                    Intersect(..) => lhs.intersect(&rhs)?,
+                    Union(..) => lhs.union(&rhs)?,
+                    _ => lhs.subtract(&rhs)?,
+                };
+                (lattice, d)
             }
-            Union(a, b) => {
-                let (l, d) = resolve(a)?;
-                (l, d.union(&resolve(b)?.1)?)
+            Translate { shift, .. } => {
+                let (lattice, d) = values.domain();
+                (lattice, d.translate(shift)?)
             }
-            Subtract(a, b) => {
-                let (l, d) = resolve(a)?;
-                (l, d.subtract(&resolve(b)?.1)?)
+            Image { aff, .. } => {
+                let (_, target) = self.program.aff_lattices(aff);
+                (target, values.morphism().image_of(&values.domain().1)?)
             }
-            Translate { dom, shift } => {
-                let (l, d) = resolve(dom)?;
-                (l, d.translate(shift)?)
-            }
-            Image { .. } | Preimage { .. } => {
-                return Err(crate::invalid("morphism domain not yet implemented"));
+            Preimage { aff, .. } => {
+                let (source, _) = self.program.aff_lattices(aff);
+                (source, values.morphism().preimage(&values.domain().1)?)
             }
         })
     }
+
     pub(super) fn fourier(
         &mut self,
         expr: &PolyExpr,
@@ -243,5 +374,75 @@ impl Evaluator<'_> {
         self.brion_cache
             .push((expr.clone(), params.clone(), compiled));
         Ok(&self.brion_cache.last().unwrap().2)
+    }
+}
+
+enum Step<'a> {
+    Dom(&'a DomExpr, usize),
+    Aff(&'a AffExpr, usize),
+    FinishDom(&'a DomExpr),
+    FinishAff(&'a AffExpr),
+    LeaveScope,
+}
+
+// Each completed expression leaves exactly one value on its corresponding stack.
+#[derive(Default)]
+struct Operands {
+    domains: Vec<(LatticeId, Dom)>,
+    morphisms: Vec<Morphism>,
+}
+
+impl Operands {
+    fn domain(&mut self) -> (LatticeId, Dom) {
+        self.domains.pop().expect("resolved domain operand")
+    }
+
+    fn morphism(&mut self) -> Morphism {
+        self.morphisms.pop().expect("resolved morphism operand")
+    }
+
+    fn endpoints(&mut self) -> (Dom, Dom) {
+        let (_, target) = self.domain();
+        (self.domain().1, target)
+    }
+
+    fn build_morphism(&mut self, expr: &AffExpr, params: &Params) -> EvalResult<Morphism> {
+        use AffExpr::*;
+        Ok(match expr {
+            Ref { .. } => {
+                let (src, dst) = self.endpoints();
+                let m = self.morphism();
+                if !m.source().is_equal(&src)? {
+                    return Err(invalid("morphism source does not match declaration"));
+                }
+                m.with_target(dst)?
+            }
+            Identity(_) => Morphism::identity(&self.domain().1)?,
+            QuasiAffine { outputs, mode, .. } => {
+                let (src, dst) = self.endpoints();
+                let mut concrete = outputs.clone();
+                for output in &mut concrete {
+                    specialize_expr(output, params)?;
+                }
+                Morphism::from_quasi_affine(src, dst, &concrete, *mode)?
+            }
+            Piecewise { arms, .. } => {
+                let mut resolved = Vec::with_capacity(arms.len());
+                for _ in arms {
+                    resolved.push((self.domain().1, self.morphism()));
+                }
+                resolved.reverse();
+                let (src, dst) = self.endpoints();
+                Morphism::piecewise(src, dst, &resolved)?
+            }
+            Then(..) => {
+                let second = self.morphism();
+                self.morphism().then(&second)?
+            }
+            Inverse(_) => self.morphism().inverse()?,
+            Restrict { .. } => self.morphism().restrict(&self.domain().1)?,
+            OntoImage(_) => self.morphism().onto_image()?,
+            WithTarget { .. } => self.morphism().with_target(self.domain().1)?,
+        })
     }
 }
