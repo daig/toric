@@ -361,7 +361,7 @@ fn diagnostics_include_both_witnesses() {
             .replace("packs(TruncOct, BCC)", "packs(2 * TruncOct, BCC)"),
         fs::read_to_string(example(3))
             .unwrap()
-            .replace("dp[i-1,j]", "dp[i-2,j]")
+            .replace("dp[i - 1, j]", "dp[i - 2, j]")
     );
     fs::write(&file, &source).unwrap();
     let result = cli("check", &file, &[]);
@@ -369,7 +369,7 @@ fn diagnostics_include_both_witnesses() {
     let diagnostic = String::from_utf8(result.stderr).unwrap();
     for (needle, message) in [
         ("packs(2 * TruncOct", "witness overlap point"),
-        ("dp[i-2,j]", "witness coordinates"),
+        ("dp[i - 2, j]", "witness coordinates"),
     ] {
         let line = source
             .lines()
@@ -643,4 +643,188 @@ fn inspect_and_explain_cli() {
         stderr.contains("= help: refine parameter context"),
         "{stderr}"
     );
+}
+
+#[test]
+fn poly_test_examples_and_compiled_rust_tests() {
+    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let report = success(cli("test", &examples_dir, &[]));
+    assert!(
+        report.contains("Summary: 7 test(s) passed, 9 static_assert!s verified across 7 file(s)."),
+        "{report}"
+    );
+
+    let scratch = Scratch::new();
+    let failing = scratch.0.join("failing_test.poly");
+    fs::write(
+        &failing,
+        "test \"good\" {\n    assert_eq!(2 + 2, 4);\n}\ntest \"bad near\" {\n    assert_near!(1.0, 2.0, 1e-3);\n}\n",
+    )
+    .unwrap();
+    let failed = cli("test", &failing, &[]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(stderr.contains("PASS"), "{stderr}");
+    assert!(stderr.contains("FAIL"), "{stderr}");
+    assert!(stderr.contains("failing_test.poly:5:5"), "{stderr}");
+    assert!(
+        stderr.contains("|left - right| = 1e0 > tol = 1e-3"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Summary: 1 passed; 1 failed."), "{stderr}");
+
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    for idx in [4, 5, 6] {
+        let rs_path = scratch.0.join(format!("test_bin_{idx}.rs"));
+        let bin_path = scratch.0.join(format!("test_bin_{idx}"));
+        success(cli(
+            "build",
+            &example(idx),
+            &["--tests", "-o", rs_path.to_str().unwrap()],
+        ));
+        let compile_out = Command::new(&compiler)
+            .args(["--edition", "2024", "--test", "-O", "-D", "warnings"])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .unwrap();
+        success(compile_out);
+        let test_out = Command::new(&bin_path).output().unwrap();
+        assert!(
+            test_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&test_out.stdout)
+        );
+        let stdout = String::from_utf8(test_out.stdout).unwrap();
+        assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
+    }
+}
+
+#[test]
+fn multi_file_imports_and_cross_file_diagnostics() {
+    let scratch = Scratch::new();
+    let sub = scratch.0.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(
+        sub.join("common.poly"),
+        "poly BaseTri = conv([0, 0], [1, 0], [0, 1]);\nfn need_two[t: Int | t >= 2]() -> Int {\n    t\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        scratch.0.join("left.poly"),
+        "import \"sub/common.poly\";\nfn left_area() -> Float {\n    vol(BaseTri)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        scratch.0.join("right.poly"),
+        "import \"./sub/common.poly\";\nfn right_val() -> Int {\n    need_two[4]()\n}\n",
+    )
+    .unwrap();
+    let main = scratch.0.join("main.poly");
+    fs::write(
+        &main,
+        "import \"left.poly\";\nimport \"right.poly\";\ntest \"diamond import\" {\n    assert_near!(left_area(), 0.5);\n    assert_eq!(right_val(), 4);\n}\n",
+    )
+    .unwrap();
+    let report = success(cli("test", &main, &[]));
+    assert!(report.contains("PASS"), "{report}");
+
+    let bad_main = scratch.0.join("bad_main.poly");
+    fs::write(
+        &bad_main,
+        "import \"sub/common.poly\";\nfn bad_caller[n: Int | n >= 1]() -> Int {\n    need_two[n]()\n}\n",
+    )
+    .unwrap();
+    let failed = cli("check", &bad_main, &[]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(stderr.contains("bad_main.poly:3:5"), "{stderr}");
+    assert!(stderr.contains("::: "), "{stderr}");
+    assert!(stderr.contains("common.poly:2:"), "{stderr}");
+
+    let cyc_a = scratch.0.join("cyc_a.poly");
+    let cyc_b = scratch.0.join("cyc_b.poly");
+    fs::write(&cyc_a, "import \"cyc_b.poly\";\n").unwrap();
+    fs::write(&cyc_b, "import \"cyc_a.poly\";\n").unwrap();
+    let cyc_out = cli("check", &cyc_a, &[]);
+    assert!(!cyc_out.status.success());
+    assert!(
+        String::from_utf8(cyc_out.stderr)
+            .unwrap()
+            .contains("import cycle detected")
+    );
+}
+
+#[test]
+fn expression_run_repl_and_fmt_cli() {
+    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let fmt_check = success(cli("fmt", &examples_dir, &["--check"]));
+    assert!(
+        fmt_check.contains("All 7 file(s) formatted."),
+        "{fmt_check}"
+    );
+
+    near(
+        run(4, &["hausdorff_vol(2 * Perm3)"]).parse().unwrap(),
+        12.0 * 3.0_f64.sqrt(),
+    );
+    assert_eq!(run(6, &["E8.kissing_number()"]), "240");
+    let pair = run(
+        6,
+        &["let (ip, n) = orthogonal_subband_check(); (re(ip), n)"],
+    );
+    assert_eq!(pair, "(0, 2)");
+
+    let script = "\
+:help
+:type two_tap_baseband()
+:inspect SimpGrid
+let u = two_tap_baseband()
+norm(u + u.modulate([1 / 2]))
+fn add_one(k: Int) -> Int {
+    k + 1
+}
+add_one(41)
+unknown_ident + 1
+add_one(99)
+test \"repl inline test\" {
+    assert_eq!(add_one(5), 6);
+}
+:quit
+";
+    let mut out = Vec::new();
+    poly_cli::run_repl_session(
+        Some(&example(6)),
+        poly_typeck::TypeckOptions::default(),
+        std::io::Cursor::new(script),
+        &mut out,
+        false,
+    )
+    .unwrap();
+    let transcript = String::from_utf8(out).unwrap();
+    for needle in [
+        "REPL commands:",
+        "two_tap_baseband() : Bandlimited<Band, Z^1, Win>",
+        "dom SimpGrid[t | t >= 2]",
+        "u = Bandlimited (Z^1)",
+        "2 : Float",
+        "42 : Int",
+        "error:",
+        "100 : Int",
+        "PASS repl inline test",
+    ] {
+        assert!(transcript.contains(needle), "{transcript}");
+    }
+
+    let scratch = Scratch::new();
+    let messy = scratch.0.join("messy.poly");
+    fs::write(
+        &messy,
+        "// header\npoly P={ [x,y]:R^2 | 0<=x<=1 and 0<=y<=1 };\nfn f(x:Int)->Int{x+1}\n",
+    )
+    .unwrap();
+    assert!(!cli("fmt", &messy, &["--check"]).status.success());
+    assert!(success(cli("fmt", &messy, &[])).contains("Formatted 1 of 1 file(s)."));
+    assert!(success(cli("fmt", &messy, &["--check"])).contains("All 1 file(s) formatted."));
 }

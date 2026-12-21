@@ -1,15 +1,19 @@
 // Exact rational metric for the hexagonal lattice.
-space Hex2 = Space<2>::with_gram([[1, 1/2], [1/2, 1]]);
+space Hex2 = Space<2>::with_gram([[1, 1 / 2], [1 / 2, 1]]);
 lattice A2 = Lattice::standard(Hex2);
 lattice Dual = A2.dual();
-lattice Fine = Dual.scale(1/2);
+lattice Fine = Dual.scale(1 / 2);
 poly Hex = voronoi(A2);
 static_assert!(tiles(Hex, A2, level = 1));
 // Doubling the cell in two dimensions quadruples the tiling multiplicity.
 static_assert!(tiles(2 * Hex, A2, level = 4));
 
-fn volume() -> Float { vol(Hex) }
-fn transform(xi: Hex2) -> Complex { fourier(Hex)(xi) }
+fn volume() -> Float {
+    vol(Hex)
+}
+fn transform(xi: Hex2) -> Complex {
+    fourier(Hex)(xi)
+}
 
 poly W = [-2..=2]^2 in Hex2;
 dom Samples = W @ Dual;
@@ -26,4 +30,12 @@ fn product() -> Bandlimited<Hex + Hex, Fine, W> {
 }
 fn dealiased(x: Hex2) -> Complex {
     product().eval(x)
+}
+
+test "hexagonal a2 nyquist sampling" {
+    let hex_area = sqrt(3.0) / 2.0;
+    assert_near!(volume(), hex_area);
+    assert_near!(transform([0, 0]), hex_area);
+    assert_near!(reconstruct([0, 0]), hex_area);
+    assert_near!(dealiased([0, 0]), 0.75);
 }

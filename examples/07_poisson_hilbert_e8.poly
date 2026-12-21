@@ -5,10 +5,10 @@
 
 // 1. Parametric Fourier stretch + modulation (Robins Lemmas 3.3-3.4):
 poly BaseTri = conv([0, 0], [1, 0], [0, 1]);
-poly StaticTri3 = 3 * BaseTri + [1, -1/2];
+poly StaticTri3 = 3 * BaseTri + [1, -1 / 2];
 
 fn scaled_shifted_fourier[t: Int | t >= 1](xi: R^2) -> Complex {
-    fourier(t * BaseTri + [1, -1/2])(xi)
+    fourier(t * BaseTri + [1, -1 / 2])(xi)
 }
 
 fn similarity_fourier_residual(xi: R^2) -> Float {
@@ -32,13 +32,17 @@ fn dynamic_dispatch(scale_in: Int) -> Int {
 }
 
 // 3. Paley-Wiener Bandlimited<P, L, W> Hilbert space & cross-band dealiasing (Robins Thm. 15.2):
-poly Band = [-1/4..=1/4];
+poly Band = [-1 / 4..=1 / 4];
 poly Win = [-2..=2];
 dom WinZ = Win @ Z^1;
-lattice Fine = (Z^1).scale(1/2);
+lattice Fine = (Z^1).scale(1 / 2);
 
 fn two_tap_baseband() -> Bandlimited<Band, Z^1, Win> {
-    let samples = for [n] in WinZ => if 0 <= n <= 1 { 1 } else { 0 };
+    let samples = for [n] in WinZ => if 0 <= n <= 1 {
+        1
+    } else {
+        0
+    };
     bandlimited(Band, samples)
 }
 
@@ -46,7 +50,7 @@ fn two_tap_baseband() -> Bandlimited<Band, Z^1, Win> {
 // are strictly orthogonal under Parseval's inner product, and satisfy Pythagoras:
 fn orthogonal_subband_check() -> (Complex, Float) {
     let u = two_tap_baseband();
-    let v = u.modulate([1/2]);
+    let v = u.modulate([1 / 2]);
     (u.inner(v), norm(u + v))
 }
 
@@ -72,6 +76,26 @@ fn bcc_invariants() -> (Int, Float) {
     (BCC.kissing_number(), BCC.packing_radius())
 }
 
-fn e8_kissing() -> Int { E8.kissing_number() }
-fn e8_lambda1() -> Float { E8.lambda1() }
-fn e8_density() -> Float { packing_density(E8) }
+fn e8_kissing() -> Int {
+    E8.kissing_number()
+}
+fn e8_lambda1() -> Float {
+    E8.lambda1()
+}
+fn e8_density() -> Float {
+    packing_density(E8)
+}
+
+test "similarity fourier, hilbert space, and e8 invariants" {
+    assert_near!(similarity_fourier_residual([0.27, -0.41]), 0.0);
+    assert_eq!(dynamic_dispatch(1), 0);
+    assert_eq!(dynamic_dispatch(4), 40);
+    assert_eq!(dynamic_dispatch(100), 343400);
+    let (ip, total_norm) = orthogonal_subband_check();
+    assert_near!(ip, 0.0);
+    assert_near!(total_norm, 2.0);
+    assert_near!(cross_band_hilbert_residual([0.37]), 0.0);
+    assert_eq!(e8_kissing(), 240);
+    assert_near!(e8_lambda1(), sqrt(2.0));
+    assert_near!(e8_density(), pi^4 / 384.0);
+}

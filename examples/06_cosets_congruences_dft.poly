@@ -6,7 +6,9 @@ lattice L2 = Lattice::from_cols([[1, 1], [1, 4]]);
 coset C = Z^2 / L2;
 type CD = C.dual();
 
-fn coset_order() -> Int { card(C) }
+fn coset_order() -> Int {
+    card(C)
+}
 
 fn sample_signal() -> C => Complex {
     for g in C => complex(1.0 + norm_sq(g), 0.5 * dot(g, [1.0, -1.0]))
@@ -33,13 +35,15 @@ fn dft_parseval_conv_residual() -> Float {
 
 // Presburger domain comprehensions & verified checkerboard partition:
 #[layout(coset(2 * Z^2))]
-dom Grid[N: Int | N >= 1]  = [0..N]^2 @ Z^2;
-dom Red[N: Int | N >= 1]   = { [i, j] in Z^2 | 0 <= i < N and 0 <= j < N and (i + j) % 2 == 0 };
+dom Grid[N: Int | N >= 1] = [0..N]^2 @ Z^2;
+dom Red[N: Int | N >= 1] = { [i, j] in Z^2 | 0 <= i < N and 0 <= j < N and (i + j) % 2 == 0 };
 dom Black[N: Int | N >= 1] = { [i, j] in Z^2 | 0 <= i < N and 0 <= j < N and (i + j) % 2 != 0 };
 
 static_assert!(partition(Grid[N], [Red[N], Black[N]]));
 
-fn red_count[N: Int | N >= 1]() -> Int { card(Red) }
+fn red_count[N: Int | N >= 1]() -> Int {
+    card(Red)
+}
 
 fn checkerboard_alternating[N: Int | N >= 1]() -> Int {
     let board = match x in Grid {
@@ -52,8 +56,7 @@ fn checkerboard_alternating[N: Int | N >= 1]() -> Int {
 // Periodic-weight O(1) Discrete Brion reduction over N x N lattice points via coset_sum:
 fn periodic_transform[N: Int | N >= 1](xi: R^2) -> Complex {
     let taps = sample_signal();
-    coset_sum g in C =>
-        taps[g] * (closed_sum x in (Grid - g) @ L2 => e2pi(dot(x + g.offset(), xi)))
+    coset_sum g in C => taps[g] * (closed_sum x in (Grid - g) @ L2 => e2pi(dot(x + g.offset(), xi)))
 }
 
 fn periodic_residual(xi: R^2) -> Float {
@@ -61,4 +64,13 @@ fn periodic_residual(xi: R^2) -> Float {
     let fast = periodic_transform[7](xi);
     let direct = sum n in Grid[7] => taps[C(n)] * e2pi(dot(n, xi));
     norm(fast - direct)
+}
+
+test "pontryagin coset dft, congruences, and periodic brion" {
+    assert_eq!(coset_order(), 3);
+    assert_near!(dft_parseval_conv_residual(), 0.0);
+    assert_eq!(red_count[1000001](), 500001000001);
+    assert_eq!(checkerboard_alternating[7](), 1);
+    assert_eq!(checkerboard_alternating[8](), 0);
+    assert_near!(periodic_residual([0.19, -0.31]), 0.0);
 }

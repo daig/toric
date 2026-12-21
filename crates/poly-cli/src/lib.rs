@@ -1,16 +1,28 @@
 #![forbid(unsafe_code)]
 
-use poly_eval::{TableValue, Value};
+mod repl;
+pub use repl::run_repl_session;
+
+use poly_eval::{EvalError, TableValue, Value};
 use poly_geom::Complex;
 use poly_ir::{Program, Ty};
+use poly_syntax::{SourceMap, append_eval_snippet, format_source, parse_file};
 use poly_typeck::TypeckOptions;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::IsTerminal,
+    path::{Path, PathBuf},
+};
 
 const HELP: &str = "Usage:
   poly check <file.poly> [--max-ops <u64>]
   poly inspect <file.poly> [--item <name>] [--max-ops <u64>]
+  poly test <file-or-dir>... [--max-ops <u64>]
+  poly run <file.poly> '<expr>' [--max-ops <u64>]
   poly run <file.poly> --fn <name> [--params p0,p1,...] [--arg <val>]... [--max-ops <u64>]
-  poly build <file.poly> [-o <out.rs>] [--no-prelude] [--max-ops <u64>]
+  poly repl [<file.poly>] [--max-ops <u64>]
+  poly fmt [--check] <file-or-dir>...
+  poly build <file.poly> [-o <out.rs>] [--no-prelude] [--tests] [--max-ops <u64>]
   poly help | --help
 
 Arguments: integers, floats, complex numbers (1+2i), booleans, or vectors ([1,2]).
@@ -19,12 +31,16 @@ Pass negative values directly after --arg.";
 #[derive(Default)]
 struct Options {
     file: PathBuf,
+    files: Vec<PathBuf>,
     item: Option<String>,
     function: Option<String>,
+    expr: Option<String>,
     params: Option<String>,
     args: Vec<String>,
     output: Option<PathBuf>,
     no_prelude: bool,
+    tests: bool,
+    check: bool,
     typeck: TypeckOptions,
 }
 
@@ -37,7 +53,7 @@ fn parse_options(command: &str, mut args: impl Iterator<Item = String>) -> Resul
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match flag.as_str() {
-            "--max-ops" if !max_ops_seen => {
+            "--max-ops" if command != "fmt" && !max_ops_seen => {
                 options.typeck.max_operations = parse(&next()?, "operation limit")?;
                 max_ops_seen = true;
             }
@@ -46,6 +62,9 @@ fn parse_options(command: &str, mut args: impl Iterator<Item = String>) -> Resul
             }
             "--fn" if command == "run" && options.function.is_none() => {
                 options.function = Some(next()?);
+            }
+            "--expr" if command == "run" && options.expr.is_none() => {
+                options.expr = Some(next()?);
             }
             "--params" if command == "run" && options.params.is_none() => {
                 options.params = Some(next()?);
@@ -57,19 +76,81 @@ fn parse_options(command: &str, mut args: impl Iterator<Item = String>) -> Resul
             "--no-prelude" if command == "build" && !options.no_prelude => {
                 options.no_prelude = true;
             }
+            "--tests" if command == "build" && !options.tests => {
+                options.tests = true;
+            }
+            "--check" if command == "fmt" && !options.check => {
+                options.check = true;
+            }
+            _ if !flag.starts_with('-') && matches!(command, "test" | "fmt") => {
+                options.files.push(flag.into());
+            }
             _ if !flag.starts_with('-') && options.file.as_os_str().is_empty() => {
                 options.file = flag.into();
+            }
+            _ if !flag.starts_with('-') && command == "run" && options.expr.is_none() => {
+                options.expr = Some(flag);
             }
             _ => return Err(format!("unexpected argument {flag}\n{HELP}")),
         }
     }
-    if options.file.as_os_str().is_empty() {
-        return Err(format!("missing input file\n{HELP}"));
-    }
-    if command == "run" && options.function.is_none() {
-        return Err("run requires --fn <name>".into());
-    }
+    validate_options(command, &options)?;
     Ok(options)
+}
+
+fn validate_options(command: &str, options: &Options) -> Result<(), String> {
+    match command {
+        "test" | "fmt" if options.files.is_empty() => {
+            return Err(format!("missing input path(s)\n{HELP}"));
+        }
+        "check" | "inspect" | "run" | "build" if options.file.as_os_str().is_empty() => {
+            return Err(format!("missing input file\n{HELP}"));
+        }
+        "run" => match (&options.function, &options.expr) {
+            (None, None) => return Err("run requires '<expr>' or --fn <name>".into()),
+            (Some(_), Some(_)) => return Err("cannot combine --fn with an expression".into()),
+            (None, Some(_)) if options.params.is_some() || !options.args.is_empty() => {
+                return Err("--params and --arg require --fn".into());
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
+fn discover_poly_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for path in paths {
+        collect_poly_files(path, &mut out)?;
+    }
+    if out.is_empty() {
+        return Err("no .poly files found".into());
+    }
+    Ok(out)
+}
+
+fn collect_poly_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Err(format!("{}: no such file or directory", path.display()));
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .map(|entry| entry.map(|e| e.path()).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            collect_poly_files(&entry, out)?;
+        } else if entry.extension().is_some_and(|ext| ext == "poly") {
+            out.push(entry);
+        }
+    }
+    Ok(())
 }
 
 fn parse<T: std::str::FromStr>(text: &str, expected: &str) -> Result<T, String> {
@@ -156,7 +237,7 @@ fn format_table(program: &Program, table: &TableValue) -> String {
     )
 }
 
-fn format_value(program: &Program, value: &Value) -> String {
+pub(crate) fn format_value(program: &Program, value: &Value) -> String {
     match value {
         Value::Int(v) => v.to_string(),
         Value::Float(v) => v.to_string(),
@@ -199,6 +280,14 @@ fn format_value(program: &Program, value: &Value) -> String {
     }
 }
 
+pub(crate) fn render_type_errors(map: &SourceMap, errors: &[poly_typeck::TypeError]) -> String {
+    errors
+        .iter()
+        .map(|e| map.render_type_error(e))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Execute a command using arguments following the executable name.
 pub fn run_cli<I, S>(args: I) -> Result<String, String>
 where
@@ -210,49 +299,177 @@ where
     if matches!(command.as_str(), "--help" | "-h" | "help") {
         return Ok(HELP.into());
     }
-    if !matches!(command.as_str(), "check" | "inspect" | "run" | "build") {
+    if !matches!(
+        command.as_str(),
+        "check" | "inspect" | "test" | "run" | "repl" | "fmt" | "build"
+    ) {
         return Err(format!("unknown command {command}\n{HELP}"));
     }
     let options = parse_options(&command, args)?;
-    let path = options.file.display().to_string();
-    let source = fs::read_to_string(&options.file).map_err(|e| format!("{path}: {e}"))?;
-    let program = poly_syntax::parse_program(&source).map_err(|errors| {
-        errors
-            .iter()
-            .map(|e| poly_syntax::render_syntax_error(&source, &path, e))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-    let ctx = isl::Context::new();
-    let render = |errors: Vec<poly_typeck::TypeError>| {
-        errors
-            .iter()
-            .map(|e| poly_syntax::render_type_error(&source, &path, e))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    if command == "build" {
-        let rust = poly_codegen::emit_rust(
-            &ctx,
-            &program,
-            poly_codegen::CodegenOptions {
-                typeck: options.typeck,
-                emit_tests: false,
-                emit_runtime_prelude: !options.no_prelude,
-            },
-        )
-        .map_err(|e| match e {
-            poly_codegen::CodegenError::Typeck(errors) => render(errors),
-            other => other.to_string(),
-        })?;
-        if let Some(out) = options.output {
-            fs::write(&out, rust).map_err(|e| format!("{}: {e}", out.display()))?;
-            return Ok(format!("Wrote {}", out.display()));
-        }
-        return Ok(rust);
-    }
-    let checked = poly_typeck::check_program(&ctx, &program, options.typeck).map_err(render)?;
     match command.as_str() {
+        "fmt" => run_fmt(&options),
+        "test" => run_test(&options),
+        "repl" => run_repl(&options),
+        "build" => run_build(&options),
+        "check" | "inspect" | "run" => run_single_file(&command, &options),
+        _ => unreachable!(),
+    }
+}
+
+fn run_repl(options: &Options) -> Result<String, String> {
+    let initial = (!options.file.as_os_str().is_empty()).then_some(options.file.as_path());
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        let mut stdout = std::io::stdout();
+        run_repl_session(initial, options.typeck, stdin.lock(), &mut stdout, true)?;
+        Ok(String::new())
+    } else {
+        let mut out = Vec::new();
+        run_repl_session(initial, options.typeck, stdin.lock(), &mut out, false)?;
+        Ok(String::from_utf8(out)
+            .map_err(|e| e.to_string())?
+            .trim_end()
+            .to_owned())
+    }
+}
+
+fn run_fmt(options: &Options) -> Result<String, String> {
+    let files = discover_poly_files(&options.files)?;
+    let mut unformatted = Vec::new();
+    let mut changed = 0_usize;
+    for file in &files {
+        let display = file.display().to_string();
+        let source = fs::read_to_string(file).map_err(|e| format!("{display}: {e}"))?;
+        let formatted = format_source(&source).map_err(|errors| {
+            errors
+                .iter()
+                .map(|e| poly_syntax::render_syntax_error(&source, &display, e))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+        if formatted != source {
+            if options.check {
+                unformatted.push(display);
+            } else {
+                fs::write(file, formatted).map_err(|e| format!("{display}: {e}"))?;
+                changed += 1;
+            }
+        }
+    }
+    if options.check {
+        if unformatted.is_empty() {
+            Ok(format!("All {} file(s) formatted.", files.len()))
+        } else {
+            Err(format!("would reformat:\n  {}", unformatted.join("\n  ")))
+        }
+    } else {
+        Ok(format!("Formatted {changed} of {} file(s).", files.len()))
+    }
+}
+
+fn run_test(options: &Options) -> Result<String, String> {
+    let files = discover_poly_files(&options.files)?;
+    let ctx = isl::Context::new();
+    let mut lines = Vec::new();
+    let mut passed = 0_usize;
+    let mut failed = 0_usize;
+    let mut static_asserts = 0_usize;
+    for file in &files {
+        let display = file.display().to_string();
+        let (program, map) = parse_file(file)?;
+        let checked = poly_typeck::check_program(&ctx, &program, options.typeck)
+            .map_err(|e| render_type_errors(&map, &e))?;
+        static_asserts += program.total_static_asserts();
+        let results = poly_eval::eval_all_tests_with_max_ops(
+            &ctx,
+            &checked.elaborated,
+            options.typeck.max_operations,
+        );
+        for (idx, (name, result)) in results.into_iter().enumerate() {
+            match result {
+                Ok(()) => {
+                    passed += 1;
+                    lines.push(format!("PASS {display} :: {name}"));
+                }
+                Err(EvalError::AssertionFailed { span, message }) => {
+                    failed += 1;
+                    let diag = map.render_diagnostic(span, "assertion failed", &message);
+                    lines.push(format!("FAIL {display} :: {name}\n{}", diag.trim_end()));
+                }
+                Err(other) => {
+                    failed += 1;
+                    let span = checked.elaborated.tests[idx].span;
+                    let diag = map.render_diagnostic(span, "runtime error", &other.to_string());
+                    lines.push(format!("FAIL {display} :: {name}\n{}", diag.trim_end()));
+                }
+            }
+        }
+    }
+    let summary = if failed == 0 {
+        format!(
+            "Summary: {passed} test(s) passed, {static_asserts} static_assert!s verified across {} file(s).",
+            files.len()
+        )
+    } else {
+        format!("Summary: {passed} passed; {failed} failed.")
+    };
+    lines.push(summary);
+    let output = lines.join("\n");
+    if failed == 0 { Ok(output) } else { Err(output) }
+}
+
+fn run_build(options: &Options) -> Result<String, String> {
+    let (program, map) = parse_file(&options.file)?;
+    let ctx = isl::Context::new();
+    let rust = poly_codegen::emit_rust(
+        &ctx,
+        &program,
+        poly_codegen::CodegenOptions {
+            typeck: options.typeck,
+            emit_tests: options.tests,
+            emit_runtime_prelude: !options.no_prelude,
+        },
+    )
+    .map_err(|e| match e {
+        poly_codegen::CodegenError::Typeck(errors) => render_type_errors(&map, &errors),
+        other => other.to_string(),
+    })?;
+    if let Some(out) = &options.output {
+        fs::write(out, rust).map_err(|e| format!("{}: {e}", out.display()))?;
+        return Ok(format!("Wrote {}", out.display()));
+    }
+    Ok(rust)
+}
+
+fn run_single_file(command: &str, options: &Options) -> Result<String, String> {
+    let (program, mut map) = parse_file(&options.file)?;
+    let ctx = isl::Context::new();
+    if command == "run"
+        && let Some(expr) = &options.expr
+    {
+        let (extended, entry) = append_eval_snippet(&program, &mut map, "<cli>", expr)?;
+        let checked = poly_typeck::check_program(&ctx, &extended, options.typeck)
+            .map_err(|e| render_type_errors(&map, &e))?;
+        return poly_eval::eval_function_with_max_ops(
+            &ctx,
+            &checked.elaborated,
+            &entry,
+            &[],
+            &[],
+            options.typeck.max_operations,
+        )
+        .map(|v| format_value(&checked.elaborated, &v))
+        .map_err(|e| match e {
+            EvalError::AssertionFailed { span, message } => map
+                .render_diagnostic(span, "assertion failed", &message)
+                .trim_end()
+                .to_owned(),
+            other => other.to_string(),
+        });
+    }
+    let checked = poly_typeck::check_program(&ctx, &program, options.typeck)
+        .map_err(|e| render_type_errors(&map, &e))?;
+    match command {
         "inspect" => poly_codegen::inspect_program(
             &ctx,
             &program,
@@ -263,11 +480,11 @@ where
         .map(|s| s.trim_end().to_owned())
         .map_err(|e| e.to_string()),
         "check" => check_summary(&ctx, &program, &checked, options.typeck),
-        _ => run_entry(&ctx, &checked, &options),
+        _ => run_entry(&ctx, &checked, options),
     }
 }
 
-fn check_summary(
+pub(crate) fn check_summary(
     ctx: &isl::Context,
     program: &Program,
     checked: &poly_typeck::CheckedProgram,

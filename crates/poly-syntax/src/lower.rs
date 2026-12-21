@@ -2788,24 +2788,44 @@ impl Lower {
         }
         self.named_call(n, name, param_args, args)
     }
+    fn runtime_pair(&mut self, lhs: &Node, rhs: &Node) -> Result<(Expr, Expr)> {
+        if matches!(lhs.kind, Kind::List(_)) && !matches!(rhs.kind, Kind::List(_)) {
+            let b = self.runtime(rhs, None)?;
+            let promoted = self.promote(b.clone());
+            let hint = self
+                .expr_ty(&promoted)
+                .filter(|t| matches!(t, Ty::VecR { .. }));
+            Ok((self.runtime(lhs, hint.as_ref())?, b))
+        } else {
+            let a = self.runtime(lhs, None)?;
+            let promoted = self.promote(a.clone());
+            let hint = self
+                .expr_ty(&promoted)
+                .filter(|t| matches!(t, Ty::VecR { .. }));
+            Ok((a, self.runtime(rhs, hint.as_ref())?))
+        }
+    }
     #[allow(clippy::many_single_char_names)]
     fn assertion(&mut self, n: &Node, name: &str, args: &[Node]) -> Result<Expr> {
         use poly_ir::AssertKind;
         let assertion = match (name.trim_end_matches('!'), args) {
             ("assert", [cond]) => AssertKind::Bool(Box::new(self.runtime(cond, Some(&Ty::Bool))?)),
-            ("assert_eq", [lhs, rhs]) => AssertKind::Eq(
-                Box::new(self.runtime(lhs, None)?),
-                Box::new(self.runtime(rhs, None)?),
-            ),
-            ("assert_near", [lhs, rhs, ..]) if args.len() <= 3 => AssertKind::Near {
-                lhs: Box::new(self.runtime(lhs, None)?),
-                rhs: Box::new(self.runtime(rhs, None)?),
-                tol: Box::new(if let Some(t) = args.get(2) {
-                    self.runtime(t, Some(&Ty::Float))?
-                } else {
-                    Expr::with_span(ExprKind::FloatLit(1e-10), n.span)
-                }),
-            },
+            ("assert_eq", [lhs, rhs]) => {
+                let (a, b) = self.runtime_pair(lhs, rhs)?;
+                AssertKind::Eq(Box::new(a), Box::new(b))
+            }
+            ("assert_near", [lhs, rhs, ..]) if args.len() <= 3 => {
+                let (a, b) = self.runtime_pair(lhs, rhs)?;
+                AssertKind::Near {
+                    lhs: Box::new(a),
+                    rhs: Box::new(b),
+                    tol: Box::new(if let Some(t) = args.get(2) {
+                        self.runtime(t, Some(&Ty::Float))?
+                    } else {
+                        Expr::with_span(ExprKind::FloatLit(1e-10), n.span)
+                    }),
+                }
+            }
             (op, _) => {
                 let count = match op {
                     "assert" => "1 argument",
@@ -2992,18 +3012,29 @@ impl Lower {
             (name, [arg]) if self.kernels.contains_key(name) => {
                 self.fourier_eval(self.kernels[name].clone(), arg)?
             }
-            _ => ExprKind::Call {
-                func: name.into(),
-                param_args: if let Some(f) = self.program.function(name) {
-                    self.reference_args(param_args, &f.params, n)?
+            _ => {
+                let (param_args, arg_hints) = if let Some(f) = self.program.function(name) {
+                    let hints: Vec<Option<Ty>> = f
+                        .args
+                        .iter()
+                        .map(|d| matches!(d.ty, Ty::VecR { .. }).then(|| d.ty.clone()))
+                        .collect();
+                    let params = f.params.clone();
+                    (self.reference_args(param_args, &params, n)?, hints)
                 } else {
-                    param_args
-                },
-                args: args
+                    (param_args, Vec::new())
+                };
+                let args = args
                     .iter()
-                    .map(|a| self.runtime(a, None))
-                    .collect::<Result<_>>()?,
-            },
+                    .enumerate()
+                    .map(|(i, a)| self.runtime(a, arg_hints.get(i).and_then(Option::as_ref)))
+                    .collect::<Result<_>>()?;
+                ExprKind::Call {
+                    func: name.into(),
+                    param_args,
+                    args,
+                }
+            }
         };
         Ok(Expr::with_span(kind, n.span))
     }

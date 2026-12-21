@@ -689,7 +689,14 @@ impl Resolver<'_> {
         args: &[ParamAff],
     ) -> Result<poly_ir::Ty> {
         let env = self.args(params, args, &self.env())?;
-        self.type_in(ty, &env)
+        let resolved = self.type_in(ty, &env)?;
+        if args.iter().all(|a| {
+            a.terms.is_empty() || (a.constant == 0 && a.terms.len() == 1 && a.terms[0].1 == 1)
+        }) {
+            Ok(ty.substitute_params(params, args))
+        } else {
+            Ok(resolved)
+        }
     }
 
     pub fn instantiate_predicate(

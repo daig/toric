@@ -128,3 +128,20 @@ Stress-testing `poly` across all 15 chapters of Sinai Robins' *Fourier Analysis 
 2. **Interval/Box Polytopes, Layout & Window Inference, Destructuring, & Parameter Elision (`poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`):**
    - Added closed `[a..=b]`, half-open `[a..b]`, power `[-1..=1]^3` / `[0..N]^2`, and custom-space `[-2..=2]^2 in Hex2` box literals supporting rational and Stage-1 affine endpoints.
    - Added `#[layout(...)] dom` (`DomDef.default_layout`) and expected-layout propagation from return/`let` types, 2-arg `bandlimited(P, samples)` inferring `(L, W)` through `DomDef` aliases, tuple & vector/index `let` destructuring (`let (a, b) = ...;`, `let [x, y] = ...;`, `_` wildcards) plus `v[0]` and `.x/.y/.z/.w` coordinate access (`ExprKind::VecCoord`), name-matched Stage-1 `[N]` elision on function calls, and tail-iterative `Let`/`If` evaluation in `poly-eval`.
+
+---
+
+## 9. v2.1 Pass C — Self-Contained `test` Blocks & `assert_near!`, Multi-File `import` + `SourceMap`, Expression `poly run` + `poly repl`, & Comment-Preserving `poly fmt` (Completed)
+
+1. **First-Class `test "name" { ... }` Blocks & Metric Assertions (`poly-ir`, `poly-typeck`, `poly-eval`, `poly-codegen`, `poly-syntax`, `poly-cli`):**
+   - Added unit type `()`, multi-statement `{ stmt; stmt; }` blocks, top-level `test "..." { ... }` declarations (`TestDef`), and builtin assertions `assert!(cond)`, `assert_eq!(lhs, rhs)`, and `assert_near!(lhs, rhs[, tol = 1e-10])` (`AssertKind::{Bool, Eq, Near}`), polymorphic across real scalars, `Complex` ($|a - b|$), and custom-Gram `VecR`/`Index`/`Coset` ($\|a - b\|_G$), with custom-space `[...]` vector literal inference through declared function parameters and assertion pairs.
+   - Added `poly test <file-or-dir>...` verifying all `static_assert!` proofs and executing all `test` blocks across files/directories with source-span `AssertionFailed` diagnostics, plus `poly build --tests` emitting standalone Rust `#[test]` functions (with `#[allow(dead_code)]` helper hygiene so normal `poly build` remains warning-free under `rustc -D warnings`), showcased across all seven `examples/01..07.poly` files.
+
+2. **Multi-File `import "path.poly";` & Global-Offset `SourceMap` (`poly-syntax`, `poly-cli`):**
+   - Added relative-path `import "rel/path.poly";` (`poly_syntax::parse_file` and transactional `append_declarations`), deduplicating diamond imports via canonical paths and detecting import cycles with the full import chain.
+   - Added global byte-offset `SourceMap` so cross-file multi-span diagnostics render both primary error spans (`--> main.poly:line:col`) and secondary cross-file declaration spans (`::: lib.poly:line:col`) uniformly across all CLI commands.
+
+3. **Expression-Style `poly run`, Interactive `poly repl`, & Canonical `poly fmt` (`poly-typeck`, `poly-syntax`, `poly-cli`):**
+   - Added return-type inference for synthetic `__poly_eval_entry*` functions in `poly-typeck` (`poly_syntax::append_eval_snippet`), powering `poly run <file.poly> '<expr>'` alongside `--fn <name>`.
+   - Added `poly repl [<file.poly>]` (`run_repl_session`) supporting multi-line input, persistent declarations & local `let` bindings, arbitrary expression evaluation (`<value> : <type>`), `:help`, `:load`, `:type`, `:inspect`, `:clear`, and `:quit`.
+   - Added comment-preserving, idempotent `poly fmt [--check] <file-or-dir>...` (`poly_syntax::format_source`) preserving inline set comprehensions `{ [x, y]: R^2 | ... }`, standalone/trailing comments, and semantic IR equivalence across all workspace examples.
