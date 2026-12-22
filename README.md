@@ -1,6 +1,6 @@
 # `toric` — Geometric & Spectral Index-Set Programming Language
 
-A statically verified, first-class index-set programming language built on the pure-Rust `isl` polyhedral engine (`#![forbid(unsafe_code)]`, Rust 2024 edition), compiling verified geometric and spectral programs to standalone, zero-dependency safe Rust.
+A statically verified, first-class index-set programming language built on the pure-Rust [`isl`](isl) polyhedral engine submodule (`#![forbid(unsafe_code)]`, Rust 2024 edition), compiling verified geometric and spectral programs to standalone, zero-dependency safe Rust.
 
 See [`docs/TUTORIAL.md`](docs/TUTORIAL.md) for a hands-on introduction, [`docs/LANGUAGE_DESIGN.md`](docs/LANGUAGE_DESIGN.md) for the mathematical foundations (inspired by Dex and Sinai Robins' *Fourier Analysis on Polytopes and the Geometry of Numbers*, `arXiv:2104.06407v7`) and architectural choices, and [`docs/DEV_LOG.md`](docs/DEV_LOG.md) for v1–v3.0 engineering notes.
 
@@ -29,6 +29,9 @@ While simpler index-set and tensor abstractions can be modeled as libraries insi
 ## Quickstart
 
 ```sh
+# Ensure the `isl` git submodule is initialized (or clone with `--recurse-submodules`)
+git submodule update --init
+
 # Run the full test suite (unit, property, differential rustc, and CLI example tests)
 cargo test --offline
 

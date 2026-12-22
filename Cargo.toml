@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["isl"]
 members = [
     "crates/toric-geom",
     "crates/toric-ir",
@@ -17,7 +18,7 @@ rust-version = "1.88"
 license = "MIT"
 
 [workspace.dependencies]
-isl = { path = ".." }
+isl = { path = "isl" }
 toric-geom = { path = "crates/toric-geom" }
 toric-ir = { path = "crates/toric-ir" }
 toric-typeck = { path = "crates/toric-typeck" }
