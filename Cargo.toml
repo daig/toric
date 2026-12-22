@@ -1,13 +1,13 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/poly-geom",
-    "crates/poly-ir",
-    "crates/poly-typeck",
-    "crates/poly-eval",
-    "crates/poly-codegen",
-    "crates/poly-syntax",
-    "crates/poly-cli",
+    "crates/toric-geom",
+    "crates/toric-ir",
+    "crates/toric-typeck",
+    "crates/toric-eval",
+    "crates/toric-codegen",
+    "crates/toric-syntax",
+    "crates/toric-cli",
 ]
 
 [workspace.package]
@@ -18,12 +18,12 @@ license = "MIT"
 
 [workspace.dependencies]
 isl = { path = ".." }
-poly-geom = { path = "crates/poly-geom" }
-poly-ir = { path = "crates/poly-ir" }
-poly-typeck = { path = "crates/poly-typeck" }
-poly-eval = { path = "crates/poly-eval" }
-poly-codegen = { path = "crates/poly-codegen" }
-poly-syntax = { path = "crates/poly-syntax" }
+toric-geom = { path = "crates/toric-geom" }
+toric-ir = { path = "crates/toric-ir" }
+toric-typeck = { path = "crates/toric-typeck" }
+toric-eval = { path = "crates/toric-eval" }
+toric-codegen = { path = "crates/toric-codegen" }
+toric-syntax = { path = "crates/toric-syntax" }
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"

@@ -1,0 +1,18 @@
+[package]
+name = "toric-eval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Exact reference interpreter for toric-ir programs (differential testing oracle for toric-codegen)"
+
+[dependencies]
+isl = { workspace = true }
+toric-geom = { workspace = true }
+toric-ir = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

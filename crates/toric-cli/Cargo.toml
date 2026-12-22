@@ -1,0 +1,23 @@
+[package]
+name = "toric-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CLI driver (check, inspect, test, run, repl, fmt, build) for the toric geometric & spectral index-set language"
+
+[[bin]]
+name = "toric"
+path = "src/main.rs"
+
+[dependencies]
+isl = { workspace = true }
+toric-codegen = { workspace = true }
+toric-eval = { workspace = true }
+toric-geom = { workspace = true }
+toric-ir = { workspace = true }
+toric-syntax = { workspace = true }
+toric-typeck = { workspace = true }
+
+[lints]
+workspace = true

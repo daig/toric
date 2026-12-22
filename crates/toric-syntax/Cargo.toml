@@ -1,0 +1,19 @@
+[package]
+name = "toric-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lexer, parser, span diagnostics, and surface-to-Core-IR lowering for the .toric language"
+
+[dependencies]
+isl = { workspace = true }
+toric-geom = { workspace = true }
+toric-ir = { workspace = true }
+toric-typeck = { workspace = true }
+
+[dev-dependencies]
+toric-eval = { workspace = true }
+
+[lints]
+workspace = true

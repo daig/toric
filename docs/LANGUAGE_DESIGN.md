@@ -2,7 +2,7 @@
 
 > **Status:** Foundational design reference (pre-implementation).
 > **Foundation:** Pure-Rust `isl` (`#![forbid(unsafe_code)]`, exact arbitrary-precision Presburger & rational polyhedral engine).
-> **Note on Concrete Syntax:** The surface syntax used throughout this document (working name **`poly`**) is an illustrative, coherent baseline intended to evolve as we build and test real programs. The **semantic ontology, type invariants, and five architectural decisions** documented here are the core reference for implementation.
+> **Note on Concrete Syntax:** The surface syntax used throughout this document (**`toric`**) is an illustrative, coherent baseline intended to evolve as we build and test real programs. The **semantic ontology, type invariants, and five architectural decisions** documented here are the core reference for implementation.
 
 ---
 
@@ -96,7 +96,7 @@ The first five examples directly formalize core constructions from Robins (`arXi
 
 Lattices can be defined by basis columns or modular congruences. Primal and dual lattices are distinct types, and commensurate lattice quotients `L_fine / L_coarse` bridge `isl` geometry with Dex-style finite algebraic index sets (`Ix`):
 
-```poly
+```toric
 // Basis lattice (Robins Ex. 6.12) — canonicalized via HNF (`IntMat::left_hermite`)
 lattice L2 = Lattice::from_cols([[1, 1], [1, 4]]); // det(L2) == 3
 lattice L2_dual = L2.dual();                       // (1/3)*[[4, -1], [-1, 1]], det == 1/3
@@ -122,7 +122,7 @@ fn polyphase_split[N: Int | N >= 1](
 
 For the rational triangle $\mathcal{P} = \mathrm{conv}\big((0,0), (\frac{1}{2}, 0), (0, \frac{1}{2})\big)$ (Robins Ex. 11.12), integer point counts in $t\mathcal{P} \cap \mathbb{Z}^2$ form a period-2 quasi-polynomial in $t$, and exponential/polynomial sums collapse via Discrete Brion (Thm. 10.1–10.2) from $O(t^2)$ loops to $O(1)$ vertex-cone expressions:
 
-```poly
+```toric
 const P: Poly<2> = poly { [x, y] : R^2 | x >= 0 and y >= 0 and 2*x + 2*y <= 1 };
 
 dom Tri[t: Int | t >= 1]     = (t * P) @ Z^2;
@@ -148,7 +148,7 @@ fn integer_point_transform[t: Int | t >= 1](xi: R^2) -> Complex {
 
 Continuous Brion (Thm. 8.2–8.3) evaluates $\hat{1}_{\mathcal{P}}(\xi)$ in $O(|V|)$ via vertex tangent cones, but has removable `0 / 0` singularities on hyperplanes orthogonal to edges ($\langle w_k, \xi \rangle = 0$). Robins' Combinatorial Divergence Theorem (Ch. 12.3, Thm. 12.4) stratifies $\mathbb{R}^d$ over rooted chains of the face poset $S(\mathbf{T}) = F_k^\perp \setminus F_{k-1}^\perp$, eliminating every singularity:
 
-```poly
+```toric
 const Delta: Poly<2> = poly { [x, y] : R^2 | x >= 0 and y >= 0 and 3*x + 2*y <= 6 };
 
 // First-class compiler intrinsic `fourier : Poly<D> -> (R^D -> Complex)`:
@@ -164,7 +164,7 @@ let gen  = hat_delta([0.7, 1.3]); // generic ξ             -> Ch. 8 Brion 3-ver
 
 By Siegel's formula (Thm. 5.4) and Theorem 15.5, translates of $\mathcal{P}$ under $\mathcal{L}$ form a valid **packing** iff $\mathrm{int}(\mathcal{P} - \mathcal{P}) \cap \mathcal{L} = \{0\}$, and a **$k$-multi-tiling** (Kolountzakis Thm. 5.5 / Extremal Bodies Thm. 5.7) when $\mathcal{P}$ tiles at multiplicity $k = \mathrm{vol}(\mathcal{P}) / \det \mathcal{L}$:
 
-```poly
+```toric
 // Truncated octahedron (Robins Ex. 5.4 / Fig. 5.6), vol == 32:
 const TruncOct: Poly<3> = poly {
     [x, y, z] : R^3 |
@@ -185,7 +185,7 @@ static_assert!(tiles(TruncOct, L_rec, level = 1));
 When a geometric obligation fails (e.g., testing `packs(TruncOct, L_too_tight)`), `isl`'s `sample_point()` extracts a **concrete counterexample witness**:
 ```text
 error[geo]: `TruncOct` does not pack under `L_too_tight`
-  --> sampling.poly:14:16
+  --> sampling.toric:14:16
    | nonzero lattice vector m = [2, 2, 0] ∈ L_too_tight lies in interior(TruncOct - TruncOct)
    | witness overlap point: [1, 1, 0] ∈ interior(TruncOct) ∩ interior(TruncOct + [2, 2, 0])
 ```
@@ -194,7 +194,7 @@ error[geo]: `TruncOct` does not pack under `L_too_tight`
 
 Combining Examples 1–4 expresses Robins' Higher-Dimensional Sampling Formula (Thm. 15.5) and bandwidth growth under multiplication (Lemma 15.2) directly in the type system:
 
-```poly
+```toric
 struct Bandlimited<const P: Poly<D>, const L: Lattice<D>, const W: Poly<D>>
 where
     packs(P, L.dual()) // Static multidimensional Nyquist criterion!
@@ -232,7 +232,7 @@ impl<P, L, W> Bandlimited<P, L, W> where packs(P, L.dual()) {
 
 For spatial PDEs, DP, and structured linear algebra, piecewise domain splits and self-referential recurrences are statically verified by `isl`:
 
-```poly
+```toric
 dom Grid[N: Int | N >= 3]     = poly { [i, j] : R^2 | 0 <= i < N and 0 <= j < N } @ Z^2;
 dom Interior[N: Int | N >= 3] = poly { [i, j] : R^2 | 1 <= i < N and 1 <= j < N } @ Z^2;
 dom Boundary[N: Int | N >= 3] = Grid[N] \ Interior[N];

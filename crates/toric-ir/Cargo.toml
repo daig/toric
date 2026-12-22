@@ -1,0 +1,13 @@
+[package]
+name = "toric-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "3-stage typed Core IR for the toric geometric & spectral index-set language"
+
+[dependencies]
+toric-geom = { workspace = true }
+
+[lints]
+workspace = true

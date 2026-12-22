@@ -1,0 +1,19 @@
+[package]
+name = "toric-geom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Continuous NNC polyhedra, rational-Gram Euclidean lattices, and spectral/Ehrhart primitives on top of isl"
+
+[dependencies]
+isl = { workspace = true }
+num-bigint = { workspace = true }
+num-integer = { workspace = true }
+num-traits = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true
