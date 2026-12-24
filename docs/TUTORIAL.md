@@ -622,6 +622,9 @@ fn trig_moment[N: Int | N >= 1](alpha: Float) -> Float {
 
 Instead of falling back to an O(t²) or O(N) loop, `toric` differentiates (**polarizes**) each vertex cone's rational generating function symbolically, keeping both sums exact and O(1):
 
+![Animated sweep of mixed polynomial-wave sum k cos(2*pi*alpha*k) alongside the live tangent slope of the pure-wave closed form](images/05c-mixed-poly-wave-sum.gif)
+*Polarizing Brion cones turns a mixed polynomial × wave sum into the exact frequency derivative (tangent slope) of the O(1) pure-wave cone formula—whether along `dir` on 2D `Tri` (`spectral_derivative`) or `d/dα` on 1D `Line` (`trig_moment`). At `α = 0.50`, alternating pairs `(2j − (2j + 1))` contribute `−1` each, giving `−N / 2` (`−5` for `N = 10`, and `−500,000` for `N = 1,000,000`) in O(1).*
+
 ```sh
 cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'trig_moment[1000000](0.5)'
 # -500000
