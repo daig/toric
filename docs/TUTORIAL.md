@@ -599,6 +599,9 @@ fn moment[N | N >= 1]() -> Int
       when N >= 2 => (N - 3*N^2 + 2*N^3) / 6
 ```
 
+![Animated step-by-step comparison of discrete i^2 staircase sum on Line with the synthesized O(1) cubic polynomial](images/05b2-polynomial-moment-sum.gif)
+*Because `Line[N] = [0..N) @ Z^1` is half-open (`0 ≤ i < N`), its left-endpoint `i²` staircase sits just below `∫ x² dx = N³ / 3` by `(−3N² + N) / 6` (and at `N = 1`, `0² = 0`, so `inspect` omits the zero chamber and starts at `N >= 2`). Evaluating `moment[N]()` plugs `N` into `(N - 3*N^2 + 2*N^3) / 6` in O(1) with zero loop iterations.*
+
 ```sh
 cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'moment[10]()'
 # 285
