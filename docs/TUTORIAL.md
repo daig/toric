@@ -251,23 +251,26 @@ Four key pieces of syntax appear right here:
 *Left: In physical space, `poly W = [-2..=2]^2 in Hex2` is a 60° rhombus capturing 17 points of `Dual`. Right: Those 17 points decompose cleanly into three interleaved parallelogram subgrids of sizes 3 × 3 = 9, 2 × 2 = 4, and 2 × 2 = 4—which is how the compiler stores `Samples` with zero wasted padding (Section 1.7).*
 
 3. **Table comprehensions (`for ... in ... => ...`):** In `make()`, we need a concrete bandlimited test function to sample on `Dual`. Choosing `inv_fourier(Hex)(n)` gives the textbook "2D hexagonal sinc" whose spectrum is the indicator `1_Hex`. Evaluating `for n in Samples => inv_fourier(Hex)(n)` builds a table indexed directly by `Samples`—no flattening to 1D arrays, no manual index arithmetic. Its type is `Samples => Complex`.
-4. **Type-safe bandlimited fields (`Bandlimited<P, L, W>`):** Now `Hex` plays the role of the **frequency band**, while `Dual` is the **spatial sampling lattice**:
+4. **Type-safe bandlimited fields (`Bandlimited<P, L, W>`):** A `Bandlimited<P, L, W>` value **stores** only the finite discrete table `(W @ L) => Complex` in memory, yet **behaves** like a smooth continuous field `f(x)` across space. Now `Hex` plays the role of the **frequency band**, while `Dual` is the **spatial sampling lattice**:
    - `P = Hex`: the continuous spectral support (where the signal's frequencies live).
    - `L = Dual`: the discrete spatial sampling lattice.
    - `W`: a finite spatial sampling window (a true bandlimited function has infinitely many `Dual` samples across all of ℝ², so `W` selects the 17 samples we store).
 
    Calling `bandlimited(Hex, s)` infers `Dual` and `W` from the sample table `s` and **checks the Nyquist packing condition** `packs(Hex, Dual.dual())`. Why `Dual.dual()`? Sampling a continuous signal in space on lattice `L` repeats its frequency spectrum periodically on the **dual lattice `L.dual()`**. Here `Dual.dual()` is `A2`, and `Hex` packs `A2` with zero overlap—so no frequencies collide!
 
-   Calling `.eval(x)` reconstructs the continuous signal at any point `x: Hex2` by summing the shifted sinc kernels weighted by the stored samples:
+![Space-domain sampling on Dual with zero cross-talk vs frequency-domain periodic tiling on Dual.dual() = A2](images/02c-nyquist-primal-dual-sampling.png)
+*Why `packs(Hex, Dual.dual())` is the Nyquist criterion: sampling on `Dual` in space (left, where each kernel vanishes at all other `Dual` points) repeats the frequency band `Hex` on `Dual.dual() = A2` (right, where `packs(Hex, A2)` guarantees non-overlapping copies).*
+
+   Calling `.eval(x)` reconstructs that continuous field at any real point `x: Hex2`—even between lattice points—by dressing each stored sample pin `s[n]` in a shifted sinc kernel and summing them up:
 
    ```math
    f(x) \approx \det(\mathrm{Dual}) \sum_{n \in \mathrm{Samples}} s[n] \cdot \widehat{\mathbf{1}_{\mathrm{Hex}}}^{\vee}(x - n)
    ```
 
-   Because each kernel `inv_fourier(Hex)(x - n)` peaks at `x = n` and crosses **exact zero** at every other sample point `n' ∈ Dual`, neighboring samples cause zero cross-talk at grid points. (In fact, because our particular test signal `inv_fourier(Hex)` vanishes at all nonzero `Dual` points, `s[n]` is `vol(Hex)` at `n = [0, 0]` and `0` at the other 16 points of `Samples`, so `reconstruct([0, 0])` recovers `vol(Hex)` with zero truncation error, while off-grid points like `reconstruct([0.5, 0.25])` ≈ `0.4412` sum the windowed kernels.)
+   Because each kernel `inv_fourier(Hex)(x - n)` peaks at `x = n` and crosses **exact zero** at every other sample point `n' ∈ Dual`, adding a sample's wave fills in the smooth curve *between* pins without disturbing any other pin's height. (In `make()`, our test signal `inv_fourier(Hex)` happens to be the special single-pin case where `s[n]` is `vol(Hex)` at `[0, 0]` and `0` at the other 16 points—so `reconstruct([0, 0])` recovers `vol(Hex)` exactly, while off-grid points like `reconstruct([0.5, 0.25])` ≈ `0.4412` evaluate the smooth kernel between grid points.)
 
-![Space-domain sampling on Dual with zero cross-talk vs frequency-domain periodic tiling on Dual.dual() = A2](images/02c-nyquist-primal-dual-sampling.png)
-*Why `packs(Hex, Dual.dual())` is the Nyquist criterion: sampling on `Dual` in space (left, where each kernel vanishes at all other `Dual` points) repeats the frequency band `Hex` on `Dual.dual() = A2` (right, where `packs(Hex, A2)` guarantees non-overlapping copies).*
+![Animated reconstruction of a Bandlimited field from 17 discrete sample pins in W @ Dual into a smooth continuous 2D field via shifted hexagonal sinc kernels](images/02b2-bandlimited-field.gif)
+*Anatomy of a general `Bandlimited<Hex, Dual, W>` field: memory stores only 17 discrete sample pins on `W @ Dual` (Stage 1); `.eval(x)` adds each pin's shifted `Hex` sinc kernel without disturbing neighboring pins (Stage 2) so any continuous off-grid coordinate `x` can be queried directly (Stage 3).*
 
 > **Why sample on a hexagon instead of a square (the 13.4% savings)?** Now we can see why `A2` / `Dual` matters in practice. Many real-world 2D signals (such as isotropic images, optics, or MRI scans) are **circularly bandlimited**—they have no frequencies faster than some radius R in any direction, so their frequencies live inside a disk of radius R. To avoid aliasing when sampling in space, the periodic frequency-tile shape `P` must enclose that disk without overlapping its copies. Since a 1-tiling tile's area `vol(P)` equals the required density of spatial samples per unit area (`det(L.dual()) = 1 / det(L)`):
 > - On a **square grid**, the smallest enclosing square has area **4R²**.
