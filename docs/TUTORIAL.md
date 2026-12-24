@@ -441,15 +441,28 @@ test "ehrhart quasi-polynomials and discrete brion" {
 }
 ```
 
-### 2.1 Set-Builder Polytopes and the Three-Stage Model
+### 2.1 Set-Builder Polytopes, Parametric `dom`s, and the Three-Stage Model
 
 ```toric
 poly P = { [x, y]: R^2 | x >= 0 and y >= 0 and 2 * x + 2 * y <= 1 };
 dom Tri[t: Int | t >= 1] = (t * P) @ Z^2;
 dom OpenTri[t: Int | t >= 1] = interior(t * P) @ Z^2;
+static_assert!(subset(OpenTri[t], Tri[t]));
 ```
 
-`P` is the right triangle with corners (0, 0), (1/2, 0), and (0, 1/2). Notice how `toric` separates your program into **three stages**, visible right in the brackets vs. parentheses:
+Three pieces of new syntax appear right here:
+
+1. **Set-builder polytopes (`{ [x, y]: R^2 | ... }`):** Instead of `voronoi(A2)` or a box literal `[-2..=2]^2`, this defines `P` directly by linear inequalities in `R^2`—the right triangle with corners (0, 0), (1/2, 0), and (0, 1/2).
+2. **Parametric `dom` declarations (`dom Name[param: Int | guard] = expr;`):** In Part 1, `dom Samples = W @ Dual;` was a single fixed domain. Adding `[t: Int | t >= 1]` defines a **family** of discrete domains parameterized by any integer `t >= 1` (the `|` guard is an optional precondition—`dom Line[N: Int] = [0..N] @ Z^1;` omits it and puts `N >= 1` on `moment` instead):
+   - `(t * P) @ Z^2` scales `P` up by `t` first, then stamps the square integer grid `Z^2` onto it.
+   - `interior(t * P) @ Z^2` strips away `t * P`'s boundary edges (turning `>=` and `<=` into strict `>` and `<`) *before* intersecting with `Z^2`, keeping only strictly interior grid points.
+   - `static_assert!(subset(OpenTri[t], Tri[t]))` proves at compile time that `OpenTri[t]` is contained in `Tri[t]` for **all** `t >= 1` at once.
+3. **Half-open vs. closed intervals:** In `Line[N]`, `[0..N] @ Z^1` uses half-open `..` (includes `0, 1, ..., N - 1`), whereas Part 1's `[-2..=2]^2` used closed `..=` (includes both endpoints).
+
+![The three objects of Part 2: rational base triangle poly P with half-integer corners, closed Tri vs open interior OpenTri, and half-open 1D domain Line](images/03b-rational-triangle-and-line.png)
+*Left: `poly P` sits inside the unit square with half-integer corners (1/2, 0) and (0, 1/2) (area 1/8). Middle: Closed `Tri[t]` includes boundary lattice points, whereas `OpenTri[t]` keeps only strictly interior points (at t = 5, just (1, 1)). Right: Half-open `Line[N] = [0..N] @ Z^1` captures the N integers 0 … N − 1.*
+
+Notice how those `[t: Int | t >= 1]` brackets reflect `toric`'s **three-stage model**:
 
 | Stage | Syntax | What lives here |
 |---|---|---|
@@ -462,12 +475,7 @@ Why are `[t: Int | t >= 1]` and `(xi: R^2)` written with different brackets?
 - **Stage 1 (`[...]`) holds Presburger parameters**: integer sizes and scale factors that may appear in **linear** bounds (`t >= 1`, `x <= t`, `i % 2 == 0`), using addition, subtraction, constant multiplication, and division/modulo by integer constants (no variable × variable products like `t * i` in domain bounds). Restricting Stage 1 to linear Presburger arithmetic makes compile-time checking **decidable**, so `toric` can prove `static_assert!(subset(OpenTri[t], Tri[t]))` and synthesize closed-form formulas once for **all** `t ≥ 1` simultaneously.
 - **Stage 2 (`(...)`) holds ordinary runtime arguments** (floats, complex numbers, vectors, tables) that cannot change domain shapes at compile time.
 
-Notice one convenient shorthand in the example: inside a definition that already binds `[t: Int | ...]`, referring to `Tri` without brackets automatically passes `[t]` (`card(Tri)` is shorthand for `card(Tri[t])`), whereas `static_assert!` writes `OpenTri[t]` and `Tri[t]` explicitly.
-
-Also notice `[0..N] @ Z^1` in `Line[N]`: half-open `..` includes `0, 1, ..., N - 1`, whereas closed `..=` (used in Part 1's `[-2..=2]^2`) includes both endpoints.
-
-![The three objects of Part 2: rational base triangle poly P with half-integer corners, closed Tri vs open interior OpenTri, and half-open 1D domain Line](images/03b-rational-triangle-and-line.png)
-*Left: `poly P` sits inside the unit square with half-integer corners (1/2, 0) and (0, 1/2) (area 1/8). Middle: Closed `Tri[t]` includes boundary lattice points, whereas `OpenTri[t]` keeps only strictly interior points (at t = 5, just (1, 1)). Right: Half-open `Line[N] = [0..N] @ Z^1` captures the N integers 0 … N − 1.*
+One convenient shorthand in the example: inside a definition that already binds `[t: Int | ...]`, referring to `Tri` without brackets automatically passes `[t]` (`card(Tri)` is shorthand for `card(Tri[t])`), whereas `static_assert!` writes `OpenTri[t]` and `Tri[t]` explicitly.
 
 ### 2.2 Period-2 Ehrhart Quasi-Polynomials & Reciprocity
 
