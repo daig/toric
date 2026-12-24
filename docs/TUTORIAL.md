@@ -169,6 +169,9 @@ error: packing failed
 
 That says: the copy of `2 * Hex` shifted by `[1, -2]` in `A2` collides with the origin copy at the point `[1/2, -1]`.
 
+![Counterexample overlap witness for packs(2 * Hex, A2) showing the origin hexagon, the shifted copy, and their coral-red overlap diamond](images/01d-packs-overlap-witness.png)
+*Why `packs(2 * Hex, A2)` fails: shifting `2 * Hex` by `m = [1, -2]` (straight down in physical space) overlaps the `[0, 0]` copy across a diamond centered at `[1/2, -1]`.*
+
 ### 1.4 Continuous Fourier Transforms: What `fourier(Hex)(xi)` Measures
 
 ```toric
@@ -197,10 +200,7 @@ Intuitively, `fourier(Hex)(ξ)` tests how a **plane wave** of frequency `ξ` ave
 
 Unlike numerical integration, `toric` evaluates `fourier(Hex)(ξ)` via an exact closed-form formula (**Robins's simplex decomposition**, triangulating `Hex` into corners/simplices and automatically resolving the `0 / 0` removable singularities that occur when `ξ` is perpendicular to an edge—so it never divides by zero or produces `NaN`).
 
-Here is why 1-tiling forces those exact dual zeros (**the first big Fourier-polytope surprise**): because `Hex` **1-tiles** `A2`, adding all `A2`-shifted copies of `Hex` produces the flat constant function `1` everywhere in space. Testing an oscillating wave `ξ ≠ 0` against the constant `1` gives `0`—and for any `ξ` in `Dual`, every `A2`-shifted copy of `Hex` sees the exact same wave phase (since `⟨a, ξ⟩ ∈ ℤ` for all `a ∈ A2`), so the integral over a *single* `Hex` must already be `0`.
-
-![1-tiling vs overlapping 2x scale and dual-lattice zeros of the Fourier transform](images/02-tiling-and-nyquist-zeros.png)
-*Left: `Hex` 1-tiles along `A2` with zero overlap, whereas `2 * Hex` overlaps along `A2` (producing a concrete overlap witness when checked with `packs`). Right: Because `Hex` 1-tiles `A2`, its continuous Fourier transform peaks at ξ = 0 and lands on exact zeros at every nonzero point of `Dual`.*
+Here is why 1-tiling forces those exact dual zeros (**the first big Fourier-polytope surprise**): because `Hex` **1-tiles** `A2`, adding all `A2`-shifted copies of `Hex` produces the flat constant function `1` everywhere in space. Testing an oscillating wave `ξ ≠ 0` against the constant `1` gives `0`—and for any `ξ` in `Dual`, every `A2`-shifted copy of `Hex` sees the exact same wave phase (since `⟨a, ξ⟩ ∈ ℤ` for all `a ∈ A2`), so the integral over a *single* `Hex` must already be `0` (just as the animated right panel above shows every `Dual` dot sitting inside a white zero-contour valley).
 
 You can test that directly from the CLI with `toric run` (using the `Dual` basis `[2/3, 2/3]` and `[0, 2]` we derived in Section 1.2):
 
