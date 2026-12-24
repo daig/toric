@@ -1,6 +1,6 @@
 # A Beginner's Tutorial to `toric` (and Fourier Analysis on Polytopes)
 
-This tutorial assumes **no prior knowledge** of the `toric` programming language **or** of Sinai Robins's book *Fourier Analysis on Polytopes and the Geometry of Numbers* (`arXiv:2104.06407v7`). By the end, you will understand two of the book's central mathematical surprises—and how `toric` lets you write them down, inspect their closed-form formulas, and verify them at compile time.
+This tutorial assumes **no prior knowledge** of the `toric` programming language **or** of Sinai Robins's book *Fourier Analysis on Polytopes and the Geometry of Numbers* (`arXiv:2104.06407v7`). By the end, you will understand two of the book's central mathematical surprises—plus how `toric` maps and slices index domains using first-class **index morphisms**—and how to write them down, inspect their closed-form formulas, and verify them at compile time.
 
 All commands below are run from the `toric/` directory. If you prefer a shorter alias, you can run `cargo build -p toric-cli` once and substitute `./target/debug/toric` for `cargo run -p toric-cli --`.
 
@@ -21,15 +21,20 @@ In most programming languages, arrays are indexed by flat integer ranges like `0
 
 ## The Big Idea (in 60 Seconds)
 
-You only need two geometric nouns to follow everything in this tutorial:
+You only need three geometric building blocks to follow everything in this tutorial:
 
-1. A **polytope** $P$ is a flat-sided region in $\mathbb{R}^d$—an interval in 1D, a triangle or hexagon in 2D, a cube or octahedron in 3D.
-2. A **lattice** $\Lambda$ is an evenly spaced grid of points formed by integer combinations of basis vectors—for example, the square grid $\mathbb{Z}^2$ or a triangular/hexagonal grid $A_2$.
+1. A **polytope** (`poly P`) is a continuous flat-sided region in $\mathbb{R}^d$—an interval in 1D, a triangle or hexagon in 2D, a cube or octahedron in 3D.
+2. A **lattice** (`lattice L`) is an infinite evenly spaced grid of points formed by integer combinations of basis vectors—for example, the square grid $\mathbb{Z}^2$ or a triangular/hexagonal grid $A_2$.
+3. A **domain** (`dom D = P @ L`) stamps a lattice inside a polytope, producing a finite discrete index set that tables, loops, and reductions are typed over.
 
-From those two nouns come the two "Fourier polytope" phenomena we will explore:
+![The three geometric building blocks of toric: continuous polytope P, infinite discrete lattice L, and finite discrete domain D = P @ L](images/00-poly-lattice-dom.png)
+*`toric` keeps continuous regions (`poly P`) distinct from discrete grids (`lattice L`), intersecting them via `@` to form finite index domains (`dom D = P @ L`).*
+
+From those building blocks come the three core ideas we will explore:
 
 - **Part 1 — Continuous (Hexagonal Sampling):** Suppose a 2D image's frequencies all lie inside a **hexagon** instead of a square. Because translated copies of a hexagon **tile** the plane with no gaps or overlaps, its continuous Fourier transform automatically drops to **exact zero** at every nonzero point of the paired **dual lattice**. That guarantees perfect reconstruction from hexagonal samples—using **13.4% fewer samples** than a square grid for the same circular bandwidth.
 - **Part 2 — Discrete (Counting & Summing Over Lattice Points):** Suppose you take a triangle with rational corners, scale it by an integer $t$, and count the integer grid points inside it. The answer is not one polynomial—it switches formulas depending on whether $t$ is even or odd (**Ehrhart quasi-polynomials**). Even better, summing polynomials or complex waves over all $t^2$ points collapses to an **$O(1)$ formula** computed purely from the triangle's corners (**Discrete Brion's theorem**).
+- **Part 3 — Morphisms (Mapping, Pulling Back, & Slicing Domains):** Once index domains are first-class types, mappings *between* domains (`aff f: A -> B`) become first-class verified objects too—unlocking zero-copy stencil views (`u.at(f)`), race-free linear adjoints/transposes (`v.push_add(f)`), and $O(1)$ closed-form sums over dynamic fiber slices (`f.fiber(y)`).
 
 ---
 
@@ -91,12 +96,8 @@ space Hex2 = Space<2>::with_gram([[1, 1 / 2], [1 / 2, 1]]);
 
 A standard 2D coordinate system (`R^2`) uses perpendicular unit axes ($e_1 \perp e_2$), so dot products are $x_1 y_1 + x_2 y_2$. On a triangular/hexagonal grid, it is much cleaner to use two unit-length basis vectors separated by **$60^\circ$**:
 
-```text
-          e2
-         /
-        / 60°
-       +-------> e1
-```
+![Comparison of standard orthogonal space R^2 against oblique 60-degree hexagonal space Hex2 and their Gram matrices](images/01a-space-r2-vs-hex2.png)
+*Left: Standard Euclidean `R^2` with orthogonal unit axes ($e_1 \cdot e_2 = 0$). Right: `Hex2` uses $60^\circ$ unit axes whose inner product is $\cos 60^\circ = 1/2$, encoded exactly in the rational Gram matrix `[[1, 1/2], [1/2, 1]]`.*
 
 Their dot products are:
 
@@ -118,8 +119,12 @@ poly Hex = voronoi(A2);
 ```
 
 - `Lattice::standard(Hex2)` is the grid of integer coordinates in `Hex2`—every vertex of an infinite triangular/hexagonal mesh.
-- `A2.dual()` computes the **dual lattice** $\text{Dual} = \{ y \in \text{Hex2} \mid \langle y, a \rangle_{\text{Hex2}} \in \mathbb{Z} \text{ for all } a \in A_2 \}$. In Fourier analysis, whenever one lattice represents *frequency* locations, its dual is the matching *sampling* grid in space (and vice versa).
-- `Dual.scale(1 / 2)` halves the spacing between sample points—we will need that in Section 1.6 to prevent aliasing when multiplying signals.
+- `A2.dual()` computes the **dual lattice** $\text{Dual} = \{ y \in \text{Hex2} \mid \langle y, a \rangle_{\text{Hex2}} \in \mathbb{Z} \text{ for all } a \in A_2 \}$. Geometrically, requiring integer dot products with $e_1$ ($0^\circ$) and $e_2$ ($60^\circ$) rotates the grid by **$30^\circ$** (perpendicular to `A2`'s axes) and stretches its spacing slightly to $2/\sqrt{3} \approx 1.155$. In Fourier analysis, whenever one lattice represents *frequency* locations, its dual is the matching *sampling* grid in space (and vice versa).
+- `Dual.scale(1 / 2)` keeps that $30^\circ$-rotated orientation while halving the spacing between sample points to $1/\sqrt{3} \approx 0.577$ ($4\times$ denser points)—we will need that in Section 1.6 to prevent aliasing when multiplying signals.
+
+![Side-by-side comparison of lattice A2, its 30-degree rotated dual lattice Dual, and the half-spacing lattice Fine](images/01b-lattices-a2-dual-fine.png)
+*The three lattices of Part 1 at the same physical scale: `A2` (spacing $1$), `Dual = A2.dual()` (rotated $30^\circ$ with spacing $2/\sqrt{3} \approx 1.15$), and `Fine = Dual.scale(1/2)` (half spacing $1/\sqrt{3} \approx 0.58$, containing `Dual` as every second row and column).*
+
 - `voronoi(A2)` constructs the **Voronoi cell** of `A2`: the set of all points in `Hex2` that are closer to the origin than to any other point of `A2`. For a square grid that cell is a square; for `A2`, it is a **regular hexagon** of area $\sqrt{3}/2 \approx 0.8660$.
 
 > **Why hexagons beat squares:** Consider a circular frequency disk of radius $R$. A square bounding it has area $4R^2$, while a regular hexagon circumscribing it has area $2\sqrt{3} R^2$. The ratio is $\sqrt{3}/2 \approx 0.866$, so optimal hexagonal sampling needs **13.4% fewer samples** than square sampling for the same circular bandwidth.
@@ -214,8 +219,12 @@ fn reconstruct(x: Hex2) -> Complex {
 
 Four key pieces of syntax appear right here:
 
-1. **Box polytopes:** `[-2..=2]^2 in Hex2` means the closed square $[-2, 2] \times [-2, 2]$ in `Hex2` coordinates (`..=` is inclusive; `..` is half-open, which we'll see in Part 2).
-2. **Discrete domains (`P @ L`):** `dom Samples = W @ Dual;` intersects the continuous window `W` with the discrete lattice `Dual`. Think of `@` as "stamp a grid inside this shape." The result is a finite index set (17 points here).
+1. **Box polytopes:** `[-2..=2]^2 in Hex2` means the closed coordinate box $[-2, 2] \times [-2, 2]$ along `Hex2`'s $60^\circ$ axes—so in physical space `W` is a **$60^\circ$ rhombus** (`..=` is inclusive; `..` is half-open, which we'll see in Part 2).
+2. **Discrete domains (`P @ L`):** `dom Samples = W @ Dual;` intersects the continuous window `W` with the discrete lattice `Dual`. Think of `@` as "stamp a grid inside this shape." The result is a finite index set of **17 points**.
+
+![Window rhombus W in Hex2 capturing 17 Dual lattice points and their automatic split into 3 dense rectangular coset buffers of sizes 9, 4, and 4](images/02b-window-samples-cosets.png)
+*Left: In physical space, `poly W = [-2..=2]^2 in Hex2` is a $60^\circ$ rhombus capturing 17 points of `Dual`. Right: Those 17 points decompose cleanly into three interleaved parallelogram subgrids of sizes $3 \times 3 = 9$, $2 \times 2 = 4$, and $2 \times 2 = 4$—which is how the compiler stores `Samples` with zero wasted padding (Section 1.7).*
+
 3. **Table comprehensions (`for ... in ... => ...`):** `for n in Samples => inv_fourier(Hex)(n)` builds a table indexed directly by `Samples`—no flattening to 1D arrays, no manual index arithmetic. Its type is `Samples => Complex`.
 4. **Type-safe bandlimited fields (`Bandlimited<P, L, W>`):** The type tracks three geometric invariants at once:
    - `P = Hex`: the continuous spectral support (where the function's frequencies live).
@@ -326,7 +335,7 @@ fn make() -> Bandlimited<Hex, Dual, W>
     base_volume: 0.8660254037844386
 ```
 
-Look at that `make()` table plan: even though the 17 points of `Samples` live on a non-square fractional dual lattice, `toric` automatically split them into **3 rectangular buffers of sizes 9, 4, and 4 (100% dense, zero wasted padding!)** and compiled `Hex` into a 4-simplex exact Fourier kernel.
+Look at that `make()` table plan: matching the three color-coded subgrids we saw in Section 1.5, even though the 17 points of `Samples` live on a non-square fractional dual lattice, `toric` automatically split them into **3 rectangular buffers of sizes 9, 4, and 4 (100% dense, zero wasted padding!)** and compiled `Hex` into a 4-simplex exact Fourier kernel.
 
 ---
 
@@ -399,6 +408,9 @@ Because `t` lives in Stage 1 (`[t: Int | t >= 1]`), the compiler can reason abou
 When calling a function like `count[t]()` from inside another definition over the same parameter name `t`, `toric` lets you elide redundant `[t]` arguments (`card(Tri)` means `card(Tri[t])`).
 
 Also notice `[0..N] @ Z^1` in `Line[N]`: half-open `..` includes `0, 1, ..., N - 1`, whereas closed `..=` (used in Part 1's `[-2..=2]^2`) includes both endpoints.
+
+![The three objects of Part 2: rational base triangle poly P with half-integer corners, closed Tri vs open interior OpenTri, and half-open 1D domain Line](images/03b-rational-triangle-and-line.png)
+*Left: `poly P` sits inside the unit square with half-integer corners $(1/2, 0)$ and $(0, 1/2)$ (area $1/8$). Middle: Closed `Tri[t]` includes boundary lattice points, whereas `OpenTri[t]` keeps only strictly interior points (at $t = 5$, just $(1, 1)$). Right: Half-open `Line[N] = [0..N] @ Z^1` captures the $N$ integers $0 \dots N - 1$.*
 
 ### 2.2 Period-2 Ehrhart Quasi-Polynomials & Reciprocity
 
@@ -487,6 +499,126 @@ In `03_robins_ehrhart_brion.toric`:
 
 ---
 
+## Part 3: Moving Indices Around — Morphisms (`aff`), Views, Adjoints, and Fibers
+
+Parts 1 and 2 showed how `toric` represents continuous regions (`poly`), grids (`lattice`), and discrete index sets (`dom`). Once index sets are first-class types, **mappings between index sets** become first-class verified objects too—declared with `aff`.
+
+Let's look at the core patterns from [`examples/08_affine_morphisms_adjoints_cute.toric`](../examples/08_affine_morphisms_adjoints_cute.toric).
+
+### 3.1 First-Class Index Morphisms (`aff`)
+
+Suppose we have an $N \times N$ square grid `Grid[N]` partitioned along its edges:
+
+```toric
+dom Grid[N: Int | N >= 3] = [0..N]^2 @ Z^2;
+dom EastEdge[N: Int | N >= 3] = [N - 1..N, 0..N] @ Z^2;
+dom WestBulk[N: Int | N >= 3] = Grid[N] \ EastEdge[N];
+dom WestEdge[N: Int | N >= 3] = [0..1, 0..N] @ Z^2;
+dom EastBulk[N: Int | N >= 3] = Grid[N] \ WestEdge[N];
+
+// 1. Bijective toroidal shift (wraps EastEdge around to i = 0) and its exact inverse:
+aff wrap_east[N: Int | N >= 3]: Grid[N] -> Grid[N] = match [i, j] in Grid[N] {
+    | EastEdge[N] => [0, j],
+    | WestBulk[N] => [i + 1, j],
+};
+aff wrap_west[N: Int | N >= 3] = wrap_east[N].inv();
+
+// 2. Many-to-one Neumann boundary clamping (collides at i = 0):
+aff clamp_west[N: Int | N >= 3]: Grid[N] -> Grid[N] = match [i, j] in Grid[N] {
+    | WestEdge[N] => [0, j],
+    | EastBulk[N] => [i - 1, j],
+};
+
+// 3. Stride-2 multigrid injection (odd target coordinates have empty fibers):
+aff inject2[N: Int | N >= 3]: Grid[N] -> Grid[2 * N] = [i, j] -> [2 * i, 2 * j];
+
+static_assert!(bijective(wrap_east[N]));
+static_assert!(injective(inject2[N]));
+```
+
+Every `aff` declaration is proved **total**, **single-valued**, and **in-bounds** of its target domain across all valid `N >= 3`—and `match` morphisms additionally verify that their arms form an exact disjoint partition of the source domain.
+
+![Three fundamental index morphisms in toric: bijective toroidal wrap_east, many-to-one boundary clamp_west, and stride-2 multigrid injection inject2](images/06-index-morphisms-aff.png)
+*Three canonical `aff` morphisms: `wrap_east` is 1-to-1 and onto (`bijective`, so `.inv()` exists); `clamp_west` folds two columns onto `i = 0` (many-to-one); `inject2` embeds `Grid[N]` into the even points of `Grid[2*N]` (`injective`, leaving odd points with empty fibers).*
+
+You can compose morphisms (`f.then(g)`), invert bijections (`wrap_east[N].inv()`), and inspect their synthesized formulas directly:
+
+```sh
+cargo run -p toric-cli -- inspect examples/08_affine_morphisms_adjoints_cute.toric --item wrap_east
+```
+
+```text
+aff wrap_east[N | N >= 3]: Grid[N] -> Grid[N]
+  injective: true, surjective: true, bijective: true
+  lattice coordinates [i, j]:
+    when -N + i == -1 and N >= 3 and j >= 0 and N - j >= 1 => [0, j]
+    when N >= 3 and i >= 0 and N - i >= 2 and j >= 0 and N - j >= 1 => [1 + i, j]
+```
+
+### 3.2 Zero-Copy Views (`.at`) & Scatter-Free Linear Adjoints (`.push_add`)
+
+Given a table `u: B => Float` and a morphism `f: A -> B`, `toric` gives you two dual operations without manual index math or atomic write races:
+
+- **Contravariant pullback view (`u.at(f) : A => Float`):** A zero-copy read view where `u.at(f)[p]` reads `u[f(p)]` (chained `.at` calls fuse automatically into a single composed morphism!).
+- **Covariant linear adjoint (`v.push_add(f) : B => Float`):** The exact linear transpose of `.at(f)`. Instead of scattering writes (which races when `f` is many-to-one like `clamp_west`), `toric` inverts `f` symbolically and sums over each target point's preimage fiber `f.fiber(q)`—automatically adding colliding boundary terms and zero-filling empty fibers (like odd points of `inject2`)!
+
+```toric
+fn apply_mixed_stencil[N: Int | N >= 3](u: Grid[N] => Float) -> Grid[N] => Float {
+    let e = u.at(wrap_east[N]);
+    let w = u.at(clamp_west[N]);
+    let sw = w.at(clamp_south[N]); // fuses into u.at(clamp_south.then(clamp_west))
+    for p in Grid[N] => 4.0 * u[p] - e[p] - 2.0 * w[p] - sw[p]
+}
+
+fn adjoint_mixed_stencil[N: Int | N >= 3](v: Grid[N] => Float) -> Grid[N] => Float {
+    let adj_e = v.push_add(wrap_east[N]);
+    let adj_w = v.push_add(clamp_west[N]);
+    let adj_sw = v.push_add(clamp_south[N].then(clamp_west[N]));
+    for q in Grid[N] => 4.0 * v[q] - adj_e[q] - 2.0 * adj_w[q] - adj_sw[q]
+}
+```
+
+By construction, $\langle L u, v \rangle = \langle u, L^* v \rangle$ holds to machine precision across mixed toroidal, clamped, and multigrid operators:
+
+```sh
+cargo run -p toric-cli -- run examples/08_affine_morphisms_adjoints_cute.toric 'stencil_and_multigrid_adjoint_residual[5]()'
+# 0.000000000000007105427357601002
+```
+
+### 3.3 Correlated Fibers (`f.fiber(y)`): Dynamic Slices in $O(1)$
+
+For any morphism `f: A -> B` and runtime target index `y: Index<B>`, **`f.fiber(y)`** is the exact preimage domain $\{ x \in A \mid f(x) = y \}$. Under the hood, `toric` promotes the runtime coordinates of `y` into scoped **Stage-1 Presburger parameters**, so `card(f.fiber(y))` and `closed_sum x in f.fiber(y) => ...` still collapse to **loop-free $O(1)$ formulas**!
+
+```toric
+dom ConvDom[N: Int | N >= 3] = [0..2 * N - 1] @ Z^1;
+aff pair_sum[N: Int | N >= 3]: Grid[N] -> ConvDom[N] = [i, j] -> [i + j];
+
+// Number of pairs (i, j) in Grid[N] with i + j == y (compiled to O(1) per y):
+fn partition_tent[N: Int | N >= 3]() -> ConvDom[N] => Int {
+    for y in ConvDom[N] => card(pair_sum[N].fiber(y))
+}
+
+// Polynomial moment over a single diagonal slice — runs in O(1) even at N = 10,000!
+fn single_fiber_moment[N: Int | N >= 3](y: Index<ConvDom[N]>) -> Int {
+    closed_sum [i, j] in pair_sum[N].fiber(y) => i * j + y.0
+}
+```
+
+![Left: pullback view u.at(f) vs scatter-free adjoint v.push_add(f) on clamp_west. Right: diagonal correlated fibers of pair_sum.fiber(y) producing the 1, 2, 3, 4, 3, 2, 1 tent distribution in O(1)](images/07-pullback-pushadd-fibers.png)
+*Left: `u.at(f)` pulls values backward along `f`, whereas `v.push_add(f)` sums each target's fiber race-free (`v₀ + v₁` at clamped index `0`, `0` at empty-fiber index `3`). Right: `pair_sum[4].fiber(y)` slices `Grid[4]` along the anti-diagonals $i + j = y$, whose cardinalities `1, 2, 3, 4, 3, 2, 1` and polynomial/exponential moments compile to loop-free $O(1)$ chamber formulas.*
+
+Run both directly from the CLI:
+
+```sh
+cargo run -p toric-cli -- run examples/08_affine_morphisms_adjoints_cute.toric 'partition_tent[4]()'
+# Table (7 entries) { [0]: 1, [1]: 2, [2]: 3, [3]: 4, [4]: 3, [5]: 2, [6]: 1 }
+
+cargo run -p toric-cli -- run examples/08_affine_morphisms_adjoints_cute.toric 'single_fiber_moment[10000](pair_sum[10000](5000, 4999))'
+# 166716660000
+```
+
+---
+
 ## Everyday `toric` CLI Workflow
 
 | Command | What it does |
@@ -518,8 +650,9 @@ rustc --edition 2024 --test -O -D warnings /tmp/robins.rs -o /tmp/robins_test
 | **Lattices** | `Z^2`, `Lattice::standard(S)`, `L.dual()`, `L.scale(1/2)` | Discrete grids and dual/scaled lattices |
 | **Polytopes** | `{ [x, y]: R^2 \| ... }`, `conv(...)`, `[-2..=2]^2 in Hex2`, `voronoi(L)` | Continuous flat-sided regions |
 | **Polytope ops** | `P + Q` (Minkowski sum), `t * P`, `interior(P)`, `boundary(P)`, `polar(P)` | Exact geometric algebra |
-| **Domains** | `P @ L`, `[0..N] @ Z^1`, `A \| B`, `A & B`, `A \ B` | Discrete lattice index sets |
-| **Proofs** | `static_assert!(packs/tiles/subset/disjoint/partition/...)` | Zero-cost compile-time checks with witnesses |
+| **Domains** | `P @ L`, `[0..N] @ Z^1`, `A \| B`, `A & B`, `A \ B`, `f.fiber(y)` | Discrete lattice index sets and dynamic preimage slices |
+| **Morphisms** | `aff f: A -> B = ...`, `f.inv()`, `f.then(g)`, `u.at(f)`, `v.push_add(f)` | Verified index maps, zero-copy views, and scatter-free adjoints |
+| **Proofs** | `static_assert!(packs/tiles/subset/partition/bijective/injective/...)` | Zero-cost compile-time checks with witnesses |
 | **Tables** | `dom => Elem`, `for p in D => e`, `match p in D { \| Piece => e }` | First-class domain-indexed tables |
 | **Reductions** | `card(D)`, `sum p in D => e`, `closed_sum p in D => e` | Exact counting, loops, and $O(1)$ Brion/Ehrhart sums |
 | **Spectral** | `fourier(P)(xi)`, `inv_fourier(P)(x)`, `Bandlimited<P, L, W>`, `f.mul_onto(g, L)` | Exact continuous transforms and alias-free sampling |
@@ -541,4 +674,4 @@ All eight flagship examples in [`examples/`](../examples/) are verified by `tori
 | [`05_permutohedron_stokes_polar.toric`](../examples/05_permutohedron_stokes_polar.toric) | Lower-dimensional Hausdorff measures/Fourier (`permutohedron`), `polar`, Pick's theorem, and `facet_sum` Stokes' theorem |
 | [`06_cosets_congruences_dft.toric`](../examples/06_cosets_congruences_dft.toric) | Finite quotient groups (`coset C = Z^2 / L2`), Pontryagin DFT, congruence domains, and periodic `coset_sum` Brion collapse |
 | [`07_poisson_hilbert_e8.toric`](../examples/07_poisson_hilbert_e8.toric) | Parametric Fourier scaling, runtime-to-Stage-1 `#[param] let`, `Bandlimited` Hilbert-space algebra, and 8D $E_8$ invariants |
-| [`08_affine_morphisms_adjoints_cute.toric`](../examples/08_affine_morphisms_adjoints_cute.toric) | First-class piecewise quasi-affine morphisms (`aff`), zero-copy `.at(f)` views, scatter-free `.push_add(f)` adjoints, $O(1)$ `f.fiber(y)` partitions, and CuTe `#[layout(custom(m))]` / `#[schedule(s)]` |
+| [`08_affine_morphisms_adjoints_cute.toric`](../examples/08_affine_morphisms_adjoints_cute.toric) | *(Part 3 of this tutorial, plus more)* 5-point stencil halo synthesis, cross-lattice `ambient` maps, and CuTe `#[layout(custom(m))]` / `#[schedule(s)]` |
