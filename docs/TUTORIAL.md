@@ -479,7 +479,16 @@ One convenient shorthand in the example: inside a definition that already binds 
 
 ### 2.2 Period-2 Ehrhart Quasi-Polynomials & Reciprocity
 
-Ask `toric inspect` what it synthesized for `examples/03_robins_ehrhart_brion.toric`:
+```toric
+fn count[t: Int | t >= 1]() -> Int {
+    card(Tri)
+}
+fn open_count[t: Int | t >= 1]() -> Int {
+    card(OpenTri)
+}
+```
+
+Ask `toric inspect` what it synthesized for `Tri` and `OpenTri`:
 
 ```sh
 cargo run -p toric-cli -- inspect examples/03_robins_ehrhart_brion.toric
@@ -539,15 +548,30 @@ cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'count[1000
 
 ### 2.3 `closed_sum`: Summing Over 10¹² Lattice Points in O(1)
 
+```toric
+fn transform[t: Int | t >= 1](xi: R^2) -> Complex {
+    closed_sum n in Tri => e2pi(dot(n, xi))
+}
+
+dom Line[N: Int] = [0..N] @ Z^1;
+fn moment[N: Int | N >= 1]() -> Int {
+    closed_sum [i] in Line => i^2
+}
+
+fn spectral_derivative[t: Int | t >= 1](dir: R^2, xi: R^2) -> Complex {
+    closed_sum n in Tri => dot(n, dir) * e2pi(dot(n, xi))
+}
+fn trig_moment[N: Int | N >= 1](alpha: Float) -> Float {
+    closed_sum [k] in Line => k * cos(tau * alpha * k)
+}
+```
+
 `toric` has two reduction keywords:
 
 - `sum n in D => body` loops over every point of `D`.
 - `closed_sum n in D => body` **refuses to compile** unless the compiler can collapse the sum symbolically using Barvinok/Ehrhart polynomials or **Discrete Brion's theorem**.
 
-In `03_robins_ehrhart_brion.toric`:
-
-- `e2pi(x)` is shorthand for e<sup>2πix</sup> (and `tau` is 2π).
-- `transform[1000000]([0, 0])` sums e<sup>2πi⟨n, ξ⟩</sup> over all **125 billion** integer points of `Tri[1000000]` in a fraction of a millisecond by summing just **3 vertex tangent cones**:
+In the snippet above, `e2pi(x)` is shorthand for e<sup>2πix</sup> and `tau` is 2π. Calling `transform[1000000]([0, 0])` sums e<sup>2πi⟨n, ξ⟩</sup> over all **125 billion** integer points of `Tri[1000000]` in a fraction of a millisecond by summing just **3 vertex tangent cones**:
 
 ![Discrete Brion's theorem decomposing a sum over O(t^2) lattice points in t*P into 3 vertex tangent cones](images/05-discrete-brion-cones.png)
 *Discrete Brion's theorem expresses a polynomial or exponential lattice sum over `Tri[t]` (O(t²) points) as an exact O(1) combination of three local vertex tangent-cone sums.*
@@ -563,10 +587,12 @@ Wait: how can adding **three infinite cones** equal a **finite** triangle—and 
 
 What can you put inside `closed_sum`? It accepts polynomials in the loop index (`dot`, `^k` up to degree 12), linear exponential/trig phases (`e2pi`, `exp`, `cos`, `sin`), and any loop-invariant outer expressions (which `toric` hoists out automatically)—including products like `dot(n, dir) * e2pi(...)` or `k * cos(...)` via polarized Brion cones. If you write a non-analytic integrand (such as reading a runtime table `tbl[n]` or a quadratic phase `cos(n[0]^2)`), `closed_sum` rejects it at compile time and highlights the exact subexpression that prevented O(1) collapse.
 
-  ```sh
-  cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'transform[1000000]([0, 0])'
-  # 125000750001+0i
-  ```
+You can run `transform`, inspect `moment`'s synthesized formula, and evaluate `trig_moment` in O(1):
+
+```sh
+cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'transform[1000000]([0, 0])'
+# 125000750001+0i
+```
 
 - `moment[N]` collapses ∑<sub>0 ≤ i &lt; N</sub> i² into the exact formula `toric inspect` prints:
   ```text
