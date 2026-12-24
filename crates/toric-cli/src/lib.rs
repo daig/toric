@@ -23,7 +23,8 @@ const HELP: &str = "Usage:
   toric repl [<file.toric>] [--max-ops <u64>]
   toric fmt [--check] <file-or-dir>...
   toric build <file.toric> [-o <out.rs>] [--no-prelude] [--tests] [--max-ops <u64>]
-  toric help | --help
+  toric help | --help | -h
+  toric --version | -V
 
 Arguments: integers, floats, complex numbers (1+2i), booleans, or vectors ([1,2]).
 Pass negative values directly after --arg.";
@@ -298,6 +299,9 @@ where
     let command = args.next().unwrap_or_else(|| "--help".into());
     if matches!(command.as_str(), "--help" | "-h" | "help") {
         return Ok(HELP.into());
+    }
+    if matches!(command.as_str(), "--version" | "-V") {
+        return Ok(format!("toric {}", env!("CARGO_PKG_VERSION")));
     }
     if !matches!(
         command.as_str(),

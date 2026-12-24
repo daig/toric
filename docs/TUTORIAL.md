@@ -2,7 +2,7 @@
 
 This tutorial assumes **no prior knowledge** of the `toric` programming language **or** of Sinai Robins's book *Fourier Analysis on Polytopes and the Geometry of Numbers* (`arXiv:2104.06407v7`). By the end, you will understand two of the book's central mathematical surprises—and how `toric` lets you write them down, inspect their closed-form formulas, and verify them at compile time.
 
-All commands below are run from the `toric/` directory. If you prefer a shorter alias, you can run `cargo build --offline -p toric-cli` once and substitute `./target/debug/toric` for `cargo run --offline -p toric-cli --`.
+All commands below are run from the `toric/` directory. If you prefer a shorter alias, you can run `cargo build -p toric-cli` once and substitute `./target/debug/toric` for `cargo run -p toric-cli --`.
 
 ---
 
@@ -169,24 +169,24 @@ Here is the **first big Fourier-polytope surprise**: because `Hex` **1-tiles** s
 You can test that directly from the CLI with `toric run` (which even evaluates arbitrary expressions against the file):
 
 ```sh
-cargo run --offline -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'volume()'
+cargo run -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'volume()'
 # 0.8660254037844386        (= sqrt(3) / 2)
 
-cargo run --offline -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([0, 0])'
+cargo run -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([0, 0])'
 # 0.8660254037844386+0i     (DC = area of Hex)
 
 # Dual has basis vectors [2/3, 2/3] and [0, 2]; also [4/3, -2/3] = 2*[2/3, 2/3] - [0, 2]:
-cargo run --offline -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([2/3, 2/3])'
+cargo run -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([2/3, 2/3])'
 # 0.00000000000000008326672684688674+0.00000000000000005551115123125783i
 
-cargo run --offline -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([0, 2])'
+cargo run -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([0, 2])'
 # -0.000000000000000004006172263299091-0.000000000000000006938893903907228i
 
-cargo run --offline -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([4/3, -2/3])'
+cargo run -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([4/3, -2/3])'
 # 0.00000000000000005379569532707301-0.000000000000000013877787807814457i
 
 # By contrast, [1, 0] is NOT in Dual — so the transform does not vanish there:
-cargo run --offline -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([1, 0])'
+cargo run -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform([1, 0])'
 # 0.11699562530103041-0.000000000000000027755575615628914i
 ```
 
@@ -265,7 +265,7 @@ test "hexagonal a2 nyquist sampling" {
 `assert_near!` works on `Float`, `Complex`, and vectors (with an optional third tolerance argument; the default is `1e-10`). Run `check`, `test`, and `inspect`:
 
 ```sh
-cargo run --offline -p toric-cli -- check examples/02_hexagonal_a2_sampling.toric
+cargo run -p toric-cli -- check examples/02_hexagonal_a2_sampling.toric
 ```
 
 ```text
@@ -273,7 +273,7 @@ Verified 1 spaces, 3 lattices, 2 polytopes, 1 domains, 0 morphisms, 2 static_ass
 ```
 
 ```sh
-cargo run --offline -p toric-cli -- test examples/02_hexagonal_a2_sampling.toric
+cargo run -p toric-cli -- test examples/02_hexagonal_a2_sampling.toric
 ```
 
 ```text
@@ -281,7 +281,7 @@ PASS examples/02_hexagonal_a2_sampling.toric :: hexagonal a2 nyquist sampling
 Summary: 1 test(s) passed, 2 static_assert!s verified across 1 file(s).
 ```
 
-And `toric inspect` lets you look inside the compiler's exact geometric objects, storage layouts, and Fourier kernels (here is an excerpt from `cargo run --offline -p toric-cli -- inspect examples/02_hexagonal_a2_sampling.toric`):
+And `toric inspect` lets you look inside the compiler's exact geometric objects, storage layouts, and Fourier kernels (here is an excerpt from `cargo run -p toric-cli -- inspect examples/02_hexagonal_a2_sampling.toric`):
 
 ```text
 lattice A2 (in Hex2)
@@ -396,7 +396,7 @@ Also notice `[0..N] @ Z^1` in `Line[N]`: half-open `..` includes `0, 1, ..., N -
 Ask `toric inspect` what it synthesized for `examples/03_robins_ehrhart_brion.toric`:
 
 ```sh
-cargo run --offline -p toric-cli -- inspect examples/03_robins_ehrhart_brion.toric
+cargo run -p toric-cli -- inspect examples/03_robins_ehrhart_brion.toric
 ```
 
 ```text
@@ -431,15 +431,15 @@ Look closely at those two formulas—this is **Robins Example 11.12**, and it is
 You can verify both instantly:
 
 ```sh
-cargo run --offline -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'count[10]()'
+cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'count[10]()'
 # 21
-cargo run --offline -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'open_count[10]()'
+cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'open_count[10]()'
 # 6
-cargo run --offline -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'count[11]()'
+cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'count[11]()'
 # 21
-cargo run --offline -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'open_count[11]()'
+cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'open_count[11]()'
 # 10
-cargo run --offline -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'count[1000000]()'
+cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'count[1000000]()'
 # 125000750001
 ```
 
@@ -456,7 +456,7 @@ In `03_robins_ehrhart_brion.toric`:
 - `transform[1000000]([0, 0])` sums $e^{2\pi i \langle n, \xi \rangle}$ over all **125 billion** integer points of `Tri[1000000]` in a fraction of a millisecond by summing just **3 vertex tangent cones**:
 
   ```sh
-  cargo run --offline -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'transform[1000000]([0, 0])'
+  cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'transform[1000000]([0, 0])'
   # 125000750001+0i
   ```
 
@@ -488,7 +488,7 @@ In `03_robins_ehrhart_brion.toric`:
 Try compiling Part 2 to native optimized Rust and running its tests:
 
 ```sh
-cargo run --offline -p toric-cli -- build examples/03_robins_ehrhart_brion.toric --tests -o /tmp/robins.rs
+cargo run -p toric-cli -- build examples/03_robins_ehrhart_brion.toric --tests -o /tmp/robins.rs
 rustc --edition 2024 --test -O -D warnings /tmp/robins.rs -o /tmp/robins_test
 /tmp/robins_test
 ```
@@ -527,5 +527,3 @@ All eight flagship examples in [`examples/`](../examples/) are verified by `tori
 | [`06_cosets_congruences_dft.toric`](../examples/06_cosets_congruences_dft.toric) | Finite quotient groups (`coset C = Z^2 / L2`), Pontryagin DFT, congruence domains, and periodic `coset_sum` Brion collapse |
 | [`07_poisson_hilbert_e8.toric`](../examples/07_poisson_hilbert_e8.toric) | Parametric Fourier scaling, runtime-to-Stage-1 `#[param] let`, `Bandlimited` Hilbert-space algebra, and 8D $E_8$ invariants |
 | [`08_affine_morphisms_adjoints_cute.toric`](../examples/08_affine_morphisms_adjoints_cute.toric) | First-class piecewise quasi-affine morphisms (`aff`), zero-copy `.at(f)` views, scatter-free `.push_add(f)` adjoints, $O(1)$ `f.fiber(y)` partitions, and CuTe `#[layout(custom(m))]` / `#[schedule(s)]` |
-
-For the language design rationale and internals, see [`docs/LANGUAGE_DESIGN.md`](LANGUAGE_DESIGN.md) and [`docs/DEV_LOG.md`](DEV_LOG.md).

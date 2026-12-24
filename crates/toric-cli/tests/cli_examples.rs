@@ -420,6 +420,14 @@ fn argument_parsing_and_library_entry() {
         );
     }
     assert!(run_cli(["--help"]).unwrap().contains("Usage"));
+    assert_eq!(
+        run_cli(["--version"]).unwrap(),
+        format!("toric {}", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        run_cli(["-V"]).unwrap(),
+        format!("toric {}", env!("CARGO_PKG_VERSION"))
+    );
     assert!(run_cli(["check", file, "--max-ops", "bad"]).is_err());
     assert!(run_cli(["run", file, "--fn", "identity"]).is_err());
     assert!(

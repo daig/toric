@@ -16,6 +16,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
+repository = "https://github.com/daig/toric"
+readme = "README.md"
+keywords = ["polyhedral", "lattice", "fourier", "ehrhart", "compiler"]
+categories = ["compilers", "mathematics", "science"]
 
 [workspace.dependencies]
 isl = { path = "isl" }

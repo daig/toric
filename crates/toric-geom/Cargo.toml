@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
 description = "Continuous NNC polyhedra, rational-Gram Euclidean lattices, and spectral/Ehrhart primitives on top of isl"
 
 [dependencies]

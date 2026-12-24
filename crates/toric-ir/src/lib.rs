@@ -463,7 +463,7 @@ pub struct ParamStaticAssert {
     pub span: Span,
 }
 
-/// Decoupled physical storage layout strategy (Decision 4 in `LANGUAGE_DESIGN.md`).
+/// Decoupled physical storage layout strategy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum LayoutHint {
     /// Coset-split + skewed `FixedBox` affine indexing (default).

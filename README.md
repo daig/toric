@@ -2,7 +2,7 @@
 
 A statically verified, first-class index-set programming language built on the pure-Rust [`isl`](isl) polyhedral engine submodule (`#![forbid(unsafe_code)]`, Rust 2024 edition), compiling verified geometric and spectral programs to standalone, zero-dependency safe Rust.
 
-See [`docs/TUTORIAL.md`](docs/TUTORIAL.md) for a hands-on introduction, [`docs/LANGUAGE_DESIGN.md`](docs/LANGUAGE_DESIGN.md) for the mathematical foundations (inspired by Dex and Sinai Robins' *Fourier Analysis on Polytopes and the Geometry of Numbers*, `arXiv:2104.06407v7`) and architectural choices, and [`docs/DEV_LOG.md`](docs/DEV_LOG.md) for v1–v3.0 engineering notes.
+See [`docs/TUTORIAL.md`](docs/TUTORIAL.md) for a hands-on introduction to the language and its mathematical foundations (inspired by Dex and Sinai Robins' *Fourier Analysis on Polytopes and the Geometry of Numbers*, `arXiv:2104.06407v7`).
 
 ## Defining Features — And Why `toric` Stands Alone
 
@@ -28,25 +28,27 @@ While simpler index-set and tensor abstractions can be modeled as libraries insi
 
 ## Quickstart
 
+Requires Rust >= 1.88 (`rustc` on `PATH` is also used when compiling `toric build` output).
+
 ```sh
 # Ensure the `isl` git submodule is initialized (or clone with `--recurse-submodules`)
 git submodule update --init
 
 # Run the full test suite (unit, property, differential rustc, and CLI example tests)
-cargo test --offline
+cargo test
 
 # Check a .toric program or execute self-contained `test` blocks across all examples
-cargo run --offline -p toric-cli -- check examples/01_bcc_shannon_dealiasing.toric
-cargo run --offline -p toric-cli -- test examples
+cargo run -p toric-cli -- check examples/01_bcc_shannon_dealiasing.toric
+cargo run -p toric-cli -- test examples
 
 # Inspect synthesized Ehrhart polynomials, Brion cone plans, layouts, and schedules
-cargo run --offline -p toric-cli -- inspect examples/08_affine_morphisms_adjoints_cute.toric
+cargo run -p toric-cli -- inspect examples/08_affine_morphisms_adjoints_cute.toric
 
 # Evaluate a function in a .toric program (O(1) Discrete Brion at t = 1,000,000!)
-cargo run --offline -p toric-cli -- run examples/03_robins_ehrhart_brion.toric --fn count --params 1000000
+cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric --fn count --params 1000000
 
 # Compile a .toric program to standalone, zero-dependency, safe Rust
-cargo run --offline -p toric-cli -- build examples/04_wavefront_and_packed_tri.toric -o /tmp/wavefront.rs
+cargo run -p toric-cli -- build examples/04_wavefront_and_packed_tri.toric -o /tmp/wavefront.rs
 rustc --edition 2024 --crate-type lib -O /tmp/wavefront.rs -o /tmp/libwavefront.rlib
 ```
 
