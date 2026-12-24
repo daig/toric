@@ -657,7 +657,14 @@ dom WestEdge[N: Int | N >= 3] = [0..1, 0..N] @ Z^2;
 dom EastBulk[N: Int | N >= 3] = Grid[N] \ WestEdge[N];
 dom SouthEdge[N: Int | N >= 3] = [0..N, 0..1] @ Z^2;
 dom NorthBulk[N: Int | N >= 3] = Grid[N] \ SouthEdge[N];
+```
 
+![Three complementary edge-and-bulk partitions of a 4x4 grid: EastEdge vs WestBulk, WestEdge vs EastBulk, and SouthEdge vs NorthBulk](images/05d-grid-edges-bulks.png)
+*Each edge/bulk pair carves `Grid[N]` into two disjoint complementary subdomains: peeling off the rightmost column `EastEdge[N]` leaves `WestBulk[N]` (every point with room to step east), peeling off `WestEdge[N]` leaves `EastBulk[N]`, and peeling off `SouthEdge[N]` leaves `NorthBulk[N]`.*
+
+Using those subdomains, we can declare piecewise index morphisms with `match`:
+
+```toric
 // 1. Bijective toroidal shift (wraps EastEdge around to i = 0) and its exact inverse:
 aff wrap_east[N: Int | N >= 3]: Grid[N] -> Grid[N] = match [i, j] in Grid[N] {
     | EastEdge[N] => [0, j],
