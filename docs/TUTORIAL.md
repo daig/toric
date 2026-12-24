@@ -738,6 +738,9 @@ fn adjoint_mixed_stencil[N: Int | N >= 3](v: Grid[N] => Float) -> Grid[N] => Flo
 }
 ```
 
+![Animated 4-stage comparison of forward zero-copy .at stencil views and scatter-free .push_add adjoint gathers across interior, wrapped east-edge, clamped west-edge, and south-west corner cells](images/06b-views-and-adjoints.gif)
+*Forward `.at` views pull neighbor values into `p` with zero temporary buffers (fusing `w.at(clamp_south)` into a single south-then-west read), while `.push_add` reverses every data-flow arrow into a race-free gather over `q`'s preimage—flipping directions in the interior, filling `0.0` at empty east-edge fibers, and summing 2-cell and 4-cell clamped boundary fibers automatically.*
+
 By construction, the inner-product adjoint identity ⟨L u, v⟩ = ⟨u, L* v⟩ holds to machine precision across mixed toroidal, clamped, and multigrid operators:
 
 ```sh
