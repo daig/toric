@@ -14,7 +14,7 @@ In most programming languages, arrays are indexed by flat integer ranges like `0
 
 - **Prove geometric claims at compile time** (`static_assert!(tiles(Hex, A2, level = 1))`) and print concrete counterexample points when a claim is false.
 - **Prevent aliasing in the type system** (`Bandlimited<Hex, Dual, W>`).
-- **Replace huge loops with exact $O(1)$ math** (Ehrhart quasi-polynomials and Discrete Brion sums).
+- **Replace huge loops with exact O(1) math** (Ehrhart quasi-polynomials and Discrete Brion sums).
 - **Compile verified programs to standalone, safe Rust** (`#![forbid(unsafe_code)]`).
 
 ---
@@ -23,8 +23,8 @@ In most programming languages, arrays are indexed by flat integer ranges like `0
 
 You only need three geometric building blocks to follow everything in this tutorial:
 
-1. A **polytope** (`poly P`) is a continuous flat-sided region in $\mathbb{R}^d$—an interval in 1D, a triangle or hexagon in 2D, a cube or octahedron in 3D.
-2. A **lattice** (`lattice L`) is an infinite evenly spaced grid of points formed by integer combinations of basis vectors—for example, the square grid $\mathbb{Z}^2$ or a triangular/hexagonal grid $A_2$.
+1. A **polytope** (`poly P`) is a continuous flat-sided region in ℝ<sup>d</sup>—an interval in 1D, a triangle or hexagon in 2D, a cube or octahedron in 3D.
+2. A **lattice** (`lattice L`) is an infinite evenly spaced grid of points formed by integer combinations of basis vectors—for example, the square grid ℤ² or a triangular/hexagonal grid A₂.
 3. A **domain** (`dom D = P @ L`) stamps a lattice inside a polytope, producing a finite discrete index set that tables, loops, and reductions are typed over.
 
 ![The three geometric building blocks of toric: continuous polytope P, infinite discrete lattice L, and finite discrete domain D = P @ L](images/00-poly-lattice-dom.png)
@@ -33,12 +33,12 @@ You only need three geometric building blocks to follow everything in this tutor
 From those building blocks come the three core ideas we will explore:
 
 - **Part 1 — Continuous (Hexagonal Sampling):** Suppose a 2D image's frequencies all lie inside a **hexagon** instead of a square. Because translated copies of a hexagon **tile** the plane with no gaps or overlaps, its continuous Fourier transform automatically drops to **exact zero** at every nonzero point of the paired **dual lattice**. That guarantees perfect reconstruction from hexagonal samples—using **13.4% fewer samples** than a square grid for the same circular bandwidth.
-- **Part 2 — Discrete (Counting & Summing Over Lattice Points):** Suppose you take a triangle with rational corners, scale it by an integer $t$, and count the integer grid points inside it. The answer is not one polynomial—it switches formulas depending on whether $t$ is even or odd (**Ehrhart quasi-polynomials**). Even better, summing polynomials or complex waves over all $t^2$ points collapses to an **$O(1)$ formula** computed purely from the triangle's corners (**Discrete Brion's theorem**).
-- **Part 3 — Morphisms (Mapping, Pulling Back, & Slicing Domains):** Once index domains are first-class types, mappings *between* domains (`aff f: A -> B`) become first-class verified objects too—unlocking zero-copy stencil views (`u.at(f)`), race-free linear adjoints/transposes (`v.push_add(f)`), and $O(1)$ closed-form sums over dynamic fiber slices (`f.fiber(y)`).
+- **Part 2 — Discrete (Counting & Summing Over Lattice Points):** Suppose you take a triangle with rational corners, scale it by an integer `t`, and count the integer grid points inside it. The answer is not one polynomial—it switches formulas depending on whether `t` is even or odd (**Ehrhart quasi-polynomials**). Even better, summing polynomials or complex waves over all `t²` points collapses to an **O(1) formula** computed purely from the triangle's corners (**Discrete Brion's theorem**).
+- **Part 3 — Morphisms (Mapping, Pulling Back, & Slicing Domains):** Once index domains are first-class types, mappings *between* domains (`aff f: A -> B`) become first-class verified objects too—unlocking zero-copy stencil views (`u.at(f)`), race-free linear adjoints/transposes (`v.push_add(f)`), and O(1) closed-form sums over dynamic fiber slices (`f.fiber(y)`).
 
 ---
 
-## Part 1: Hexagonal ($A_2$) Sampling & Dealiasing
+## Part 1: Hexagonal (A₂) Sampling & Dealiasing
 
 We will walk through [`examples/02_hexagonal_a2_sampling.toric`](../examples/02_hexagonal_a2_sampling.toric), which is only 41 lines long:
 
@@ -94,16 +94,16 @@ Let's read it from top to bottom.
 space Hex2 = Space<2>::with_gram([[1, 1 / 2], [1 / 2, 1]]);
 ```
 
-A standard 2D coordinate system (`R^2`) uses perpendicular unit axes ($e_1 \perp e_2$), so dot products are $x_1 y_1 + x_2 y_2$. On a triangular/hexagonal grid, it is much cleaner to use two unit-length basis vectors separated by **$60^\circ$**:
+A standard 2D coordinate system (`R^2`) uses perpendicular unit axes (e₁ ⊥ e₂), so dot products are x₁y₁ + x₂y₂. On a triangular/hexagonal grid, it is much cleaner to use two unit-length basis vectors separated by **60°**:
 
 ![Comparison of standard orthogonal space R^2 against oblique 60-degree hexagonal space Hex2 and their Gram matrices](images/01a-space-r2-vs-hex2.png)
-*Left: Standard Euclidean `R^2` with orthogonal unit axes ($e_1 \cdot e_2 = 0$). Right: `Hex2` uses $60^\circ$ unit axes whose inner product is $\cos 60^\circ = 1/2$, encoded exactly in the rational Gram matrix `[[1, 1/2], [1/2, 1]]`.*
+*Left: Standard Euclidean `R^2` with orthogonal unit axes (e₁ · e₂ = 0). Right: `Hex2` uses 60° unit axes whose inner product is cos 60° = 1/2, encoded exactly in the rational Gram matrix `[[1, 1/2], [1/2, 1]]`.*
 
 Their dot products are:
 
-- $e_1 \cdot e_1 = 1$
-- $e_2 \cdot e_2 = 1$
-- $e_1 \cdot e_2 = \cos 60^\circ = \frac{1}{2}$
+- e₁ · e₁ = 1
+- e₂ · e₂ = 1
+- e₁ · e₂ = cos 60° = 1/2
 
 Putting those dot products into a matrix gives the **Gram matrix** `G = [[1, 1/2], [1/2, 1]]`. Notice `1 / 2` in a `space` declaration is **exact rational arithmetic**, not `0.5` floating point—there is zero rounding error in any geometric proof.
 
@@ -119,18 +119,24 @@ poly Hex = voronoi(A2);
 ```
 
 - `Lattice::standard(Hex2)` is the grid of integer coordinates in `Hex2`—every vertex of an infinite triangular/hexagonal mesh.
-- `A2.dual()` computes the **dual lattice** $\text{Dual} = \{ y \in \text{Hex2} \mid \langle y, a \rangle_{\text{Hex2}} \in \mathbb{Z} \text{ for all } a \in A_2 \}$. Geometrically, requiring integer dot products with $e_1$ ($0^\circ$) and $e_2$ ($60^\circ$) rotates the grid by **$30^\circ$** (perpendicular to `A2`'s axes) and stretches its spacing slightly to $2/\sqrt{3} \approx 1.155$. In Fourier analysis, whenever one lattice represents *frequency* locations, its dual is the matching *sampling* grid in space (and vice versa).
-- `Dual.scale(1 / 2)` keeps that $30^\circ$-rotated orientation while halving the spacing between sample points to $1/\sqrt{3} \approx 0.577$ ($4\times$ denser points)—we will need that in Section 1.6 to prevent aliasing when multiplying signals.
+- `A2.dual()` computes the **dual lattice**:
+
+  ```math
+  \mathrm{Dual} = \{ y \in \mathrm{Hex2} \mid \langle y, a \rangle_{\mathrm{Hex2}} \in \mathbb{Z} \text{ for all } a \in A_2 \}
+  ```
+
+  Geometrically, requiring integer dot products with e₁ (0°) and e₂ (60°) rotates the grid by **30°** (perpendicular to `A2`'s axes) and stretches its spacing slightly to 2/√3 ≈ 1.155. In Fourier analysis, whenever one lattice represents *frequency* locations, its dual is the matching *sampling* grid in space (and vice versa).
+- `Dual.scale(1 / 2)` keeps that 30°-rotated orientation while halving the spacing between sample points to 1/√3 ≈ 0.577 (4× denser points)—we will need that in Section 1.6 to prevent aliasing when multiplying signals.
 
 ![Side-by-side comparison of lattice A2, its 30-degree rotated dual lattice Dual, and the half-spacing lattice Fine](images/01b-lattices-a2-dual-fine.png)
-*The three lattices of Part 1 at the same physical scale: `A2` (spacing $1$), `Dual = A2.dual()` (rotated $30^\circ$ with spacing $2/\sqrt{3} \approx 1.15$), and `Fine = Dual.scale(1/2)` (half spacing $1/\sqrt{3} \approx 0.58$, containing `Dual` as every second row and column).*
+*The three lattices of Part 1 at the same physical scale: `A2` (spacing 1), `Dual = A2.dual()` (rotated 30° with spacing 2/√3 ≈ 1.15), and `Fine = Dual.scale(1/2)` (half spacing 1/√3 ≈ 0.58, containing `Dual` as every second row and column).*
 
-- `voronoi(A2)` constructs the **Voronoi cell** of `A2`: the set of all points in `Hex2` that are closer to the origin than to any other point of `A2`. For a square grid that cell is a square; for `A2`, it is a **regular hexagon** of area $\sqrt{3}/2 \approx 0.8660$.
+- `voronoi(A2)` constructs the **Voronoi cell** of `A2`: the set of all points in `Hex2` that are closer to the origin than to any other point of `A2`. For a square grid that cell is a square; for `A2`, it is a **regular hexagon** of area √3 / 2 ≈ 0.8660.
 
-> **Why hexagons beat squares:** Consider a circular frequency disk of radius $R$. A square bounding it has area $4R^2$, while a regular hexagon circumscribing it has area $2\sqrt{3} R^2$. The ratio is $\sqrt{3}/2 \approx 0.866$, so optimal hexagonal sampling needs **13.4% fewer samples** than square sampling for the same circular bandwidth.
+> **Why hexagons beat squares:** Consider a circular frequency disk of radius R. A square bounding it has area 4R², while a regular hexagon circumscribing it has area 2√3 R². The ratio is √3 / 2 ≈ 0.866, so optimal hexagonal sampling needs **13.4% fewer samples** than square sampling for the same circular bandwidth.
 
 ![A2 lattice with 60-degree basis vectors, its Voronoi hexagon Hex, and area comparison against a square](images/01-hexagonal-a2-voronoi.png)
-*Left: The $A_2$ lattice generated by $60^\circ$ unit vectors $e_1, e_2$ and its regular hexagonal Voronoi cell `Hex`. Right: Circumscribing the same circular frequency band with a hexagon uses 13.4% less area than a square.*
+*Left: The A₂ lattice generated by 60° unit vectors e₁, e₂ and its regular hexagonal Voronoi cell `Hex`. Right: Circumscribing the same circular frequency band with a hexagon uses 13.4% less area than a square.*
 
 ### 1.3 Compile-Time Proofs: `static_assert!` and Counterexample Witnesses
 
@@ -168,14 +174,16 @@ fn transform(xi: Hex2) -> Complex {
 }
 ```
 
-In `toric`, `fourier(P)` computes the exact continuous Fourier transform of the indicator function $\mathbf{1}_P$ (which is $1$ inside $P$ and $0$ outside), using Robins's simplex-decomposition formula (with removable singularities handled automatically):
+In `toric`, `fourier(P)` computes the exact continuous Fourier transform of the indicator function <b>1</b><sub>P</sub> (which is 1 inside `P` and 0 outside), using Robins's simplex-decomposition formula (with removable singularities handled automatically):
 
-$$\widehat{\mathbf{1}_{\text{Hex}}}(\xi) = \int_{\text{Hex}} e^{-2\pi i \langle x, \xi \rangle_{\text{Hex2}}} \, dx.$$
+```math
+\widehat{\mathbf{1}_{\mathrm{Hex}}}(\xi) = \int_{\mathrm{Hex}} e^{-2\pi i \langle x, \xi \rangle_{\mathrm{Hex2}}} \, dx
+```
 
-Here is the **first big Fourier-polytope surprise**: because `Hex` **1-tiles** space along `A2`, summing its shifted copies gives the constant function $1$ everywhere. Taking the Fourier transform proves that $\widehat{\mathbf{1}_{\text{Hex}}}(\xi)$ equals $\operatorname{vol}(\text{Hex}) = \sqrt{3}/2$ at $\xi = 0$, and **must vanish identically** at every nonzero point of `Dual`.
+Here is the **first big Fourier-polytope surprise**: because `Hex` **1-tiles** space along `A2`, summing its shifted copies gives the constant function 1 everywhere. Taking the Fourier transform proves that `fourier(Hex)(ξ)` equals `vol(Hex) = √3 / 2` at `ξ = [0, 0]`, and **must vanish identically** at every nonzero point of `Dual`.
 
 ![1-tiling vs overlapping 2x scale and dual-lattice zeros of the Fourier transform](images/02-tiling-and-nyquist-zeros.png)
-*Left: `Hex` 1-tiles along `A2` with zero overlap, whereas `2 * Hex` overlaps along `A2` (producing a concrete overlap witness when checked with `packs`). Right: Because `Hex` 1-tiles `A2`, its continuous Fourier transform peaks at $\xi = 0$ and lands on exact zeros at every nonzero point of `Dual`.*
+*Left: `Hex` 1-tiles along `A2` with zero overlap, whereas `2 * Hex` overlaps along `A2` (producing a concrete overlap witness when checked with `packs`). Right: Because `Hex` 1-tiles `A2`, its continuous Fourier transform peaks at ξ = 0 and lands on exact zeros at every nonzero point of `Dual`.*
 
 You can test that directly from the CLI with `toric run` (which even evaluates arbitrary expressions against the file):
 
@@ -201,7 +209,7 @@ cargo run -p toric-cli -- run examples/02_hexagonal_a2_sampling.toric 'transform
 # 0.11699562530103041-0.000000000000000027755575615628914i
 ```
 
-Every nonzero dual lattice point is zero to machine precision ($\sim 10^{-16}$). Because `inv_fourier(Hex)(n)` is orthogonal to shifted copies of itself on `Dual`, the samples carry zero cross-talk—that is the multidimensional Nyquist–Shannon sampling theorem in action.
+Every nonzero dual lattice point is zero to machine precision (~10⁻¹⁶). Because `inv_fourier(Hex)(n)` is orthogonal to shifted copies of itself on `Dual`, the samples carry zero cross-talk—that is the multidimensional Nyquist–Shannon sampling theorem in action.
 
 ### 1.5 Sampling Domains, Tables, and `Bandlimited<P, L, W>`
 
@@ -219,11 +227,11 @@ fn reconstruct(x: Hex2) -> Complex {
 
 Four key pieces of syntax appear right here:
 
-1. **Box polytopes:** `[-2..=2]^2 in Hex2` means the closed coordinate box $[-2, 2] \times [-2, 2]$ along `Hex2`'s $60^\circ$ axes—so in physical space `W` is a **$60^\circ$ rhombus** (`..=` is inclusive; `..` is half-open, which we'll see in Part 2).
+1. **Box polytopes:** `[-2..=2]^2 in Hex2` means the closed coordinate box [−2, 2] × [−2, 2] along `Hex2`'s 60° axes—so in physical space `W` is a **60° rhombus** (`..=` is inclusive; `..` is half-open, which we'll see in Part 2).
 2. **Discrete domains (`P @ L`):** `dom Samples = W @ Dual;` intersects the continuous window `W` with the discrete lattice `Dual`. Think of `@` as "stamp a grid inside this shape." The result is a finite index set of **17 points**.
 
 ![Window rhombus W in Hex2 capturing 17 Dual lattice points and their automatic split into 3 dense rectangular coset buffers of sizes 9, 4, and 4](images/02b-window-samples-cosets.png)
-*Left: In physical space, `poly W = [-2..=2]^2 in Hex2` is a $60^\circ$ rhombus capturing 17 points of `Dual`. Right: Those 17 points decompose cleanly into three interleaved parallelogram subgrids of sizes $3 \times 3 = 9$, $2 \times 2 = 4$, and $2 \times 2 = 4$—which is how the compiler stores `Samples` with zero wasted padding (Section 1.7).*
+*Left: In physical space, `poly W = [-2..=2]^2 in Hex2` is a 60° rhombus capturing 17 points of `Dual`. Right: Those 17 points decompose cleanly into three interleaved parallelogram subgrids of sizes 3 × 3 = 9, 2 × 2 = 4, and 2 × 2 = 4—which is how the compiler stores `Samples` with zero wasted padding (Section 1.7).*
 
 3. **Table comprehensions (`for ... in ... => ...`):** `for n in Samples => inv_fourier(Hex)(n)` builds a table indexed directly by `Samples`—no flattening to 1D arrays, no manual index arithmetic. Its type is `Samples => Complex`.
 4. **Type-safe bandlimited fields (`Bandlimited<P, L, W>`):** The type tracks three geometric invariants at once:
@@ -245,7 +253,7 @@ fn dealiased(x: Hex2) -> Complex {
 }
 ```
 
-In Fourier analysis, multiplying two signals pointwise in space **convolves** their spectra in frequency space. If `f` has frequencies inside `Hex`, then `f * f` has frequencies inside the **Minkowski sum** `Hex + Hex` (all pairwise sums $a + b$ with $a, b \in \text{Hex}$), which is a hexagon **twice as wide**.
+In Fourier analysis, multiplying two signals pointwise in space **convolves** their spectra in frequency space. If `f` has frequencies inside `Hex`, then `f * f` has frequencies inside the **Minkowski sum** `Hex + Hex` (all pairwise sums `a + b` with `a, b ∈ Hex`), which is a hexagon **twice as wide**.
 
 What happens if you try to store `f * f` back on the original `Dual` lattice (`f.mul_onto(f, Dual)`)? In a normal language, you silently get corrupted **aliased** numbers. In `toric`, the compiler stops you with a proof failure and a concrete overlap witness:
 
@@ -261,7 +269,7 @@ error: packing failed
    = help: sample on a finer lattice (smaller spacing / larger dual lattice) or shrink the spectral support
 ```
 
-Following the compiler's hint, `f.mul_onto(f, Fine)` resamples onto `Fine = Dual.scale(1 / 2)`, whose dual is `2 * A2`. Since `Hex + Hex = 2 * Hex` packs `2 * A2`, the return type `Bandlimited<Hex + Hex, Fine, W>` verifies cleanly—and `dealiased([0, 0])` evaluates to $(\sqrt{3}/2)^2 = 3/4 = 0.75$!
+Following the compiler's hint, `f.mul_onto(f, Fine)` resamples onto `Fine = Dual.scale(1 / 2)`, whose dual is `2 * A2`. Since `Hex + Hex = 2 * Hex` packs `2 * A2`, the return type `Bandlimited<Hex + Hex, Fine, W>` verifies cleanly—and `dealiased([0, 0])` evaluates to (√3 / 2)² = 3/4 = 0.75!
 
 ![Minkowski sum spectral doubling and dealiasing by resampling onto Fine](images/03-minkowski-dealiasing.png)
 *Multiplying `f * f` doubles the frequency support to `Hex + Hex`. Keeping the `Dual` lattice causes adjacent copies to overlap (aliasing), which `toric` rejects; resampling onto `Fine` doubles the dual frequency spacing to `2 * A2` so the doubled spectra pack cleanly again.*
@@ -339,7 +347,7 @@ Look at that `make()` table plan: matching the three color-coded subgrids we saw
 
 ---
 
-## Part 2: The Discrete Twin — Counting a Trillion Points in $O(1)$
+## Part 2: The Discrete Twin — Counting a Trillion Points in O(1)
 
 Part 1 showed the continuous side of Robins's book. Now look at its discrete counterpart in [`examples/03_robins_ehrhart_brion.toric`](../examples/03_robins_ehrhart_brion.toric) (also 41 lines):
 
@@ -395,7 +403,7 @@ dom Tri[t: Int | t >= 1] = (t * P) @ Z^2;
 dom OpenTri[t: Int | t >= 1] = interior(t * P) @ Z^2;
 ```
 
-`P` is the right triangle with corners $(0, 0)$, $(\tfrac{1}{2}, 0)$, and $(0, \tfrac{1}{2})$. Notice how `toric` separates your program into **three stages**, visible right in the brackets vs. parentheses:
+`P` is the right triangle with corners (0, 0), (1/2, 0), and (0, 1/2). Notice how `toric` separates your program into **three stages**, visible right in the brackets vs. parentheses:
 
 | Stage | Syntax | What lives here |
 |---|---|---|
@@ -403,14 +411,14 @@ dom OpenTri[t: Int | t >= 1] = interior(t * P) @ Z^2;
 | **Stage 1** (symbolic integers) | square brackets `[t: Int \| t >= 1]` | Presburger integer parameters with proved preconditions |
 | **Stage 2** (runtime values) | parentheses `(xi: R^2)` | Floating-point/complex values, tables, and loops |
 
-Because `t` lives in Stage 1 (`[t: Int | t >= 1]`), the compiler can reason about `Tri[t]` and `OpenTri[t]` for **all** $t \ge 1$ at once—including proving `static_assert!(subset(OpenTri[t], Tri[t]))` without picking a concrete value of `t`.
+Because `t` lives in Stage 1 (`[t: Int | t >= 1]`), the compiler can reason about `Tri[t]` and `OpenTri[t]` for **all** `t ≥ 1` at once—including proving `static_assert!(subset(OpenTri[t], Tri[t]))` without picking a concrete value of `t`.
 
 When calling a function like `count[t]()` from inside another definition over the same parameter name `t`, `toric` lets you elide redundant `[t]` arguments (`card(Tri)` means `card(Tri[t])`).
 
 Also notice `[0..N] @ Z^1` in `Line[N]`: half-open `..` includes `0, 1, ..., N - 1`, whereas closed `..=` (used in Part 1's `[-2..=2]^2`) includes both endpoints.
 
 ![The three objects of Part 2: rational base triangle poly P with half-integer corners, closed Tri vs open interior OpenTri, and half-open 1D domain Line](images/03b-rational-triangle-and-line.png)
-*Left: `poly P` sits inside the unit square with half-integer corners $(1/2, 0)$ and $(0, 1/2)$ (area $1/8$). Middle: Closed `Tri[t]` includes boundary lattice points, whereas `OpenTri[t]` keeps only strictly interior points (at $t = 5$, just $(1, 1)$). Right: Half-open `Line[N] = [0..N] @ Z^1` captures the $N$ integers $0 \dots N - 1$.*
+*Left: `poly P` sits inside the unit square with half-integer corners (1/2, 0) and (0, 1/2) (area 1/8). Middle: Closed `Tri[t]` includes boundary lattice points, whereas `OpenTri[t]` keeps only strictly interior points (at t = 5, just (1, 1)). Right: Half-open `Line[N] = [0..N] @ Z^1` captures the N integers 0 … N − 1.*
 
 ### 2.2 Period-2 Ehrhart Quasi-Polynomials & Reciprocity
 
@@ -443,14 +451,18 @@ dom OpenTri[t | t >= 1] (on Z^2)
 
 Look closely at those two formulas—this is **Robins Example 11.12**, and it is astonishing:
 
-- Because `P` has **half-integer** corners ($\tfrac{1}{2}$), scaling it by `t` puts the corners on $\mathbb{Z}^2$ only when `t` is even. So `card(Tri[t])` splits into **two chambers**: one for `t % 2 == 0`, one for `t % 2 == 1`!
-- Now plug **$t \mapsto -t$** into `Tri`'s formulas:
-  - Even: $\frac{8 + 6(-t) + (-t)^2}{8} = \frac{8 - 6t + t^2}{8}$ — **literally `OpenTri`'s formula!**
-  - Odd: $\frac{3 + 4(-t) + (-t)^2}{8} = \frac{3 - 4t + t^2}{8}$ — **literally `OpenTri`'s formula!**
-  That is **Ehrhart–Macdonald reciprocity**: $L_{P^\circ}(t) = (-1)^d L_P(-t)$.
+- Because `P` has **half-integer** corners (1/2), scaling it by `t` puts the corners on ℤ² only when `t` is even. So `card(Tri[t])` splits into **two chambers**: one for `t % 2 == 0`, one for `t % 2 == 1`!
+- Now plug **t ↦ −t** into `Tri`'s two formulas—both turn directly into `OpenTri`'s formulas:
+
+  ```math
+  \text{Even } t:\quad \frac{8 + 6(-t) + (-t)^2}{8} = \frac{8 - 6t + t^2}{8}, \qquad
+  \text{Odd } t:\quad \frac{3 + 4(-t) + (-t)^2}{8} = \frac{3 - 4t + t^2}{8}
+  ```
+
+  That is **Ehrhart–Macdonald reciprocity**: L<sub>P°</sub>(t) = (−1)<sup>d</sup> L<sub>P</sub>(−t).
 
 ![Scaled rational triangle t*P on Z^2 for t = 2, 3, 4, 5 showing period-2 parity and the first interior point at t = 5](images/04-ehrhart-period2-reciprocity.png)
-*Because `P` has half-integer corners, `t * P` aligns with $\mathbb{Z}^2$ when `t` is even ($t = 2, 4$) and cuts halfway between grid lines when `t` is odd ($t = 3, 5$). At $t = 5$, the first strict interior point $(1, 1)$ appears (`OpenTri[5]` has cardinality 1).*
+*Because `P` has half-integer corners, `t * P` aligns with ℤ² when `t` is even (t = 2, 4) and cuts halfway between grid lines when `t` is odd (t = 3, 5). At t = 5, the first strict interior point (1, 1) appears (`OpenTri[5]` has cardinality 1).*
 
 You can verify both instantly:
 
@@ -467,7 +479,7 @@ cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'count[1000
 # 125000750001
 ```
 
-### 2.3 `closed_sum`: Summing Over $10^{12}$ Lattice Points in $O(1)$
+### 2.3 `closed_sum`: Summing Over 10¹² Lattice Points in O(1)
 
 `toric` has two reduction keywords:
 
@@ -476,18 +488,18 @@ cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'count[1000
 
 In `03_robins_ehrhart_brion.toric`:
 
-- `e2pi(x)` is shorthand for $e^{2\pi i x}$ (and `tau` is $2\pi$).
-- `transform[1000000]([0, 0])` sums $e^{2\pi i \langle n, \xi \rangle}$ over all **125 billion** integer points of `Tri[1000000]` in a fraction of a millisecond by summing just **3 vertex tangent cones**:
+- `e2pi(x)` is shorthand for e<sup>2πix</sup> (and `tau` is 2π).
+- `transform[1000000]([0, 0])` sums e<sup>2πi⟨n, ξ⟩</sup> over all **125 billion** integer points of `Tri[1000000]` in a fraction of a millisecond by summing just **3 vertex tangent cones**:
 
 ![Discrete Brion's theorem decomposing a sum over O(t^2) lattice points in t*P into 3 vertex tangent cones](images/05-discrete-brion-cones.png)
-*Discrete Brion's theorem expresses a polynomial or exponential lattice sum over `Tri[t]` ($O(t^2)$ points) as an exact $O(1)$ combination of three local vertex tangent-cone sums.*
+*Discrete Brion's theorem expresses a polynomial or exponential lattice sum over `Tri[t]` (O(t²) points) as an exact O(1) combination of three local vertex tangent-cone sums.*
 
   ```sh
   cargo run -p toric-cli -- run examples/03_robins_ehrhart_brion.toric 'transform[1000000]([0, 0])'
   # 125000750001+0i
   ```
 
-- `moment[N]` collapses $\sum_{i=0}^{N-1} i^2$ into the exact formula `toric inspect` prints:
+- `moment[N]` collapses ∑<sub>0 ≤ i &lt; N</sub> i² into the exact formula `toric inspect` prints:
   ```text
   fn moment[N | N >= 1]() -> Int
     - closed_sum Line[N]
@@ -495,7 +507,7 @@ In `03_robins_ehrhart_brion.toric`:
       sum:
         when N >= 2 => (N - 3*N^2 + 2*N^3) / 6
   ```
-- `trig_moment[1000000](0.5)` evaluates $\sum_{k=0}^{999999} k \cos(\pi k) = -500000$ in $O(1)$ without looping a million times!
+- `trig_moment[1000000](0.5)` evaluates ∑<sub>0 ≤ k &lt; 1000000</sub> k cos(πk) = −500000 in O(1) without looping a million times!
 
 ---
 
@@ -507,7 +519,7 @@ Let's look at the core patterns from [`examples/08_affine_morphisms_adjoints_cut
 
 ### 3.1 First-Class Index Morphisms (`aff`)
 
-Suppose we have an $N \times N$ square grid `Grid[N]` partitioned along its edges:
+Suppose we have an N × N square grid `Grid[N]` partitioned along its edges:
 
 ```toric
 dom Grid[N: Int | N >= 3] = [0..N]^2 @ Z^2;
@@ -578,16 +590,16 @@ fn adjoint_mixed_stencil[N: Int | N >= 3](v: Grid[N] => Float) -> Grid[N] => Flo
 }
 ```
 
-By construction, $\langle L u, v \rangle = \langle u, L^* v \rangle$ holds to machine precision across mixed toroidal, clamped, and multigrid operators:
+By construction, ⟨L u, v⟩ = ⟨u, L* v⟩ holds to machine precision across mixed toroidal, clamped, and multigrid operators:
 
 ```sh
 cargo run -p toric-cli -- run examples/08_affine_morphisms_adjoints_cute.toric 'stencil_and_multigrid_adjoint_residual[5]()'
 # 0.000000000000007105427357601002
 ```
 
-### 3.3 Correlated Fibers (`f.fiber(y)`): Dynamic Slices in $O(1)$
+### 3.3 Correlated Fibers (`f.fiber(y)`): Dynamic Slices in O(1)
 
-For any morphism `f: A -> B` and runtime target index `y: Index<B>`, **`f.fiber(y)`** is the exact preimage domain $\{ x \in A \mid f(x) = y \}$. Under the hood, `toric` promotes the runtime coordinates of `y` into scoped **Stage-1 Presburger parameters**, so `card(f.fiber(y))` and `closed_sum x in f.fiber(y) => ...` still collapse to **loop-free $O(1)$ formulas**!
+For any morphism `f: A -> B` and runtime target index `y: Index<B>`, **`f.fiber(y)`** is the exact preimage domain `{ x ∈ A | f(x) = y }`. Under the hood, `toric` promotes the runtime coordinates of `y` into scoped **Stage-1 Presburger parameters**, so `card(f.fiber(y))` and `closed_sum x in f.fiber(y) => ...` still collapse to **loop-free O(1) formulas**!
 
 ```toric
 dom ConvDom[N: Int | N >= 3] = [0..2 * N - 1] @ Z^1;
@@ -605,7 +617,7 @@ fn single_fiber_moment[N: Int | N >= 3](y: Index<ConvDom[N]>) -> Int {
 ```
 
 ![Left: pullback view u.at(f) vs scatter-free adjoint v.push_add(f) on clamp_west. Right: diagonal correlated fibers of pair_sum.fiber(y) producing the 1, 2, 3, 4, 3, 2, 1 tent distribution in O(1)](images/07-pullback-pushadd-fibers.png)
-*Left: `u.at(f)` pulls values backward along `f`, whereas `v.push_add(f)` sums each target's fiber race-free (`v₀ + v₁` at clamped index `0`, `0` at empty-fiber index `3`). Right: `pair_sum[4].fiber(y)` slices `Grid[4]` along the anti-diagonals $i + j = y$, whose cardinalities `1, 2, 3, 4, 3, 2, 1` and polynomial/exponential moments compile to loop-free $O(1)$ chamber formulas.*
+*Left: `u.at(f)` pulls values backward along `f`, whereas `v.push_add(f)` sums each target's fiber race-free (`v₀ + v₁` at clamped index `0`, `0` at empty-fiber index `3`). Right: `pair_sum[4].fiber(y)` slices `Grid[4]` along the anti-diagonals `i + j = y`, whose cardinalities `1, 2, 3, 4, 3, 2, 1` and polynomial/exponential moments compile to loop-free O(1) chamber formulas.*
 
 Run both directly from the CLI:
 
@@ -654,9 +666,9 @@ rustc --edition 2024 --test -O -D warnings /tmp/robins.rs -o /tmp/robins_test
 | **Morphisms** | `aff f: A -> B = ...`, `f.inv()`, `f.then(g)`, `u.at(f)`, `v.push_add(f)` | Verified index maps, zero-copy views, and scatter-free adjoints |
 | **Proofs** | `static_assert!(packs/tiles/subset/partition/bijective/injective/...)` | Zero-cost compile-time checks with witnesses |
 | **Tables** | `dom => Elem`, `for p in D => e`, `match p in D { \| Piece => e }` | First-class domain-indexed tables |
-| **Reductions** | `card(D)`, `sum p in D => e`, `closed_sum p in D => e` | Exact counting, loops, and $O(1)$ Brion/Ehrhart sums |
+| **Reductions** | `card(D)`, `sum p in D => e`, `closed_sum p in D => e` | Exact counting, loops, and O(1) Brion/Ehrhart sums |
 | **Spectral** | `fourier(P)(xi)`, `inv_fourier(P)(x)`, `Bandlimited<P, L, W>`, `f.mul_onto(g, L)` | Exact continuous transforms and alias-free sampling |
-| **Shorthands** | `tau` ($2\pi$), `e2pi(x)` ($e^{2\pi i x}$), `x^k`, `norm_sq(x)` | Concise math operators |
+| **Shorthands** | `tau` (2π), `e2pi(x)` (e<sup>2πix</sup>), `x^k`, `norm_sq(x)` | Concise math operators |
 | **Tests** | `test "name" { assert!(...); assert_eq!(a, b); assert_near!(a, b[, tol]); }` | Self-contained numeric & geometric tests |
 
 ---
@@ -668,10 +680,10 @@ All eight flagship examples in [`examples/`](../examples/) are verified by `tori
 | Example | What it introduces next |
 |---|---|
 | [`01_bcc_shannon_dealiasing.toric`](../examples/01_bcc_shannon_dealiasing.toric) | 3D body-centered cubic (BCC) truncated-octahedron Voronoi packing/tiling and Shannon dealiasing |
-| [`02_hexagonal_a2_sampling.toric`](../examples/02_hexagonal_a2_sampling.toric) | *(Part 1 of this tutorial)* 2D hexagonal $A_2$ metric, Voronoi cell, 4-multi-tiling, and `Bandlimited` |
-| [`03_robins_ehrhart_brion.toric`](../examples/03_robins_ehrhart_brion.toric) | *(Part 2 of this tutorial)* Period-2 Ehrhart quasi-polynomials, reciprocity, and $O(1)$ `closed_sum` |
+| [`02_hexagonal_a2_sampling.toric`](../examples/02_hexagonal_a2_sampling.toric) | *(Part 1 of this tutorial)* 2D hexagonal A₂ metric, Voronoi cell, 4-multi-tiling, and `Bandlimited` |
+| [`03_robins_ehrhart_brion.toric`](../examples/03_robins_ehrhart_brion.toric) | *(Part 2 of this tutorial)* Period-2 Ehrhart quasi-polynomials, reciprocity, and O(1) `closed_sum` |
 | [`04_wavefront_and_packed_tri.toric`](../examples/04_wavefront_and_packed_tri.toric) | Causal tiled recurrences (`#[tile(4, 4)] rec dp`) and zero-padding `#[layout(packed)]` triangular tables |
 | [`05_permutohedron_stokes_polar.toric`](../examples/05_permutohedron_stokes_polar.toric) | Lower-dimensional Hausdorff measures/Fourier (`permutohedron`), `polar`, Pick's theorem, and `facet_sum` Stokes' theorem |
 | [`06_cosets_congruences_dft.toric`](../examples/06_cosets_congruences_dft.toric) | Finite quotient groups (`coset C = Z^2 / L2`), Pontryagin DFT, congruence domains, and periodic `coset_sum` Brion collapse |
-| [`07_poisson_hilbert_e8.toric`](../examples/07_poisson_hilbert_e8.toric) | Parametric Fourier scaling, runtime-to-Stage-1 `#[param] let`, `Bandlimited` Hilbert-space algebra, and 8D $E_8$ invariants |
+| [`07_poisson_hilbert_e8.toric`](../examples/07_poisson_hilbert_e8.toric) | Parametric Fourier scaling, runtime-to-Stage-1 `#[param] let`, `Bandlimited` Hilbert-space algebra, and 8D E₈ invariants |
 | [`08_affine_morphisms_adjoints_cute.toric`](../examples/08_affine_morphisms_adjoints_cute.toric) | *(Part 3 of this tutorial, plus more)* 5-point stencil halo synthesis, cross-lattice `ambient` maps, and CuTe `#[layout(custom(m))]` / `#[schedule(s)]` |
